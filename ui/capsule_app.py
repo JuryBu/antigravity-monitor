@@ -2800,8 +2800,19 @@ class AntigravityCapsuleApp:
                 acc_txt += f" {pool_prefix}周{snap.account.weekly_pct:.0f}%"
             if snap.history_range != "30m" and range_short:
                 acc_txt += f"·{range_short}"
-            if snap.account.online and bool(getattr(snap.account, "will_exhaust_before_reset", False)):
-                bar_acc_fg = t["orange"]
+            if snap.account.online:
+                fh_p = snap.account.five_hour_pct
+                wk_p = snap.account.weekly_pct
+                wk_pr = getattr(snap.account, "weekly_pace_ratio", None)
+                if (fh_p is not None and float(fh_p) <= 0.0) or (wk_p is not None and float(wk_p) <= 0.0):
+                    bar_acc_fg = t["red"]
+                elif (
+                    bool(getattr(snap.account, "will_exhaust_before_reset", False))
+                    or (fh_p is not None and float(fh_p) < 35.0)
+                    or (wk_p is not None and float(wk_p) < 20.0)
+                    or (wk_pr is not None and float(wk_pr) >= 1.5)
+                ):
+                    bar_acc_fg = t["orange"]
         self._lbl_bar_acc.configure(text=acc_txt, fg=bar_acc_fg)
 
         has_24h = getattr(snap, "rolling_24h_steps", None) is not None
@@ -3052,9 +3063,14 @@ class AntigravityCapsuleApp:
                     if o_wk_pace is not None and float(o_wk_pace) >= 1.5:
                         o_wk += " · 周耗偏快"
                     o_parts.append(o_wk)
-                o_warn = bool(getattr(other_pool, "will_exhaust_before_reset", False)) or (
-                    getattr(other_pool, "weekly_pace_ratio", None) is not None
-                    and float(getattr(other_pool, "weekly_pace_ratio", 0.0)) >= 1.5
+                o_warn = (
+                    bool(getattr(other_pool, "will_exhaust_before_reset", False))
+                    or (
+                        getattr(other_pool, "weekly_pace_ratio", None) is not None
+                        and float(getattr(other_pool, "weekly_pace_ratio", 0.0)) >= 1.5
+                    )
+                    or (other_pool.weekly_pct is not None and float(other_pool.weekly_pct) < 20.0)
+                    or (other_pool.five_hour_pct is not None and float(other_pool.five_hour_pct) < 35.0)
                 )
                 self._lbl_pool_secondary.configure(
                     text=f"{o_name} {' · '.join(o_parts)}",
@@ -3751,7 +3767,12 @@ class AntigravityCapsuleApp:
                     if will_exh and eta_str:
                         lines.append(f"    ⚡ 重置前可能用完: 当前约 {burn_h:.1f}%/小时，预计约 {eta_str} 后用完 5 小时额度，早于下次重置时间")
                     elif eta_str:
-                        lines.append(f"    当前消耗速度: 约 {burn_h:.1f}%/小时，按此节奏预计可持续约 {eta_str}")
+                        cap_note = (
+                            "（实际受周额封顶）"
+                            if (pwk is not None and p5h is not None and float(pwk) + 1.0 < float(p5h))
+                            else ""
+                        )
+                        lines.append(f"    当前消耗速度: 约 {burn_h:.1f}%/小时，按此节奏 5 小时额度预计可持续约 {eta_str}{cap_note}")
                     else:
                         lines.append(f"    当前消耗速度: 约 {burn_h:.1f}%/小时")
                 else:
@@ -3768,6 +3789,10 @@ class AntigravityCapsuleApp:
                 elif bjw:
                     rstw_tail = f"（北京时间 {bjw} 重置）"
                 lines.append(f"    本周余量: {pwk:.1f}%{rstw_tail}")
+                if p5h is not None and float(pwk) + 1.0 < float(p5h):
+                    lines.append(
+                        f"    受周额封顶: 本周余量 ({pwk:.1f}%) 低于 5 小时余量 ({p5h:.1f}%)，实际可用上限以周额为准"
+                    )
                 if wk_pace is not None and float(wk_pace) >= 1.5:
                     used_pct = max(0.0, 100.0 - float(pwk))
                     elapsed_pct = 0.0

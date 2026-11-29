@@ -917,6 +917,7 @@ def compute_adaptive_steps_v2(
 
     # 6. 5h / weekly quota headroom estimation, low-quota tightening & ample-quota soft reminder
     quota_headroom_steps: Optional[int] = None
+    headroom_capped_by_weekly = False
     steps_per_pct_5h: Optional[float] = None
     if (
         burn_pct_per_hour is not None
@@ -935,6 +936,18 @@ def compute_adaptive_steps_v2(
         and int(last_1h_steps or 0) >= 5
     ):
         steps_per_pct_wk = float(last_1h_steps) / float(weekly_burn_pct_per_hour)
+
+    if live_weekly_pct is not None:
+        wk_val = float(live_weekly_pct)
+        if wk_val <= 0.0:
+            if quota_headroom_steps is not None or steps_per_pct_wk is not None:
+                quota_headroom_steps = 0
+                headroom_capped_by_weekly = True
+        elif steps_per_pct_wk is not None:
+            est_wk = max(0, min(50000, int(round(max(0.0, wk_val) * steps_per_pct_wk))))
+            if quota_headroom_steps is None or est_wk < quota_headroom_steps:
+                quota_headroom_steps = est_wk
+                headroom_capped_by_weekly = True
 
     low_5h = live_5h_pct is not None and float(live_5h_pct) <= 15.0
     low_wk = live_weekly_pct is not None and float(live_weekly_pct) <= 10.0
@@ -1028,9 +1041,22 @@ def compute_adaptive_steps_v2(
             f"近期冷启动/大输入较多，实际算力消耗约折合 {effective_weighted_steps} 步"
         )
     if quota_headroom_steps is not None:
-        detail_lines.append(
-            f"按当前消耗速度，5 小时余量预计还可跑约 {quota_headroom_steps} 步"
-        )
+        if headroom_capped_by_weekly:
+            detail_lines.append(
+                f"受本周余量封顶，按当前消耗速度预计还可跑约 {quota_headroom_steps} 步"
+            )
+        elif (
+            live_weekly_pct is not None
+            and live_5h_pct is not None
+            and float(live_weekly_pct) + 1.0 < float(live_5h_pct)
+        ):
+            detail_lines.append(
+                f"按当前消耗速度，5 小时余量预计还可跑约 {quota_headroom_steps} 步（实际受本周余量封顶）"
+            )
+        else:
+            detail_lines.append(
+                f"按当前消耗速度，5 小时余量预计还可跑约 {quota_headroom_steps} 步"
+            )
     if soft_over_limit:
         detail_lines.append("当前 24 小时步数较多，但剩余额度充裕且状态健康，可放心继续")
 

@@ -1788,6 +1788,77 @@ def _freshness_sort_key(c: ConversationSummary) -> Tuple[int, float, int, float]
     return (2, float(rem) - size_bonus * 0.8, -c.context_tokens, -c.latest_timestamp)
 
 
+_FIVE_HOUR_MAX_RESET_WINDOW_SEC: float = 6.0 * 3600.0  # 5h window + 1h clock-skew guard
+
+
+def _is_reset_beyond_five_hour_window(reset_iso: Optional[str], now_ts: float) -> bool:
+    """Return True when resetTime lies >6h in the future (cannot belong to a 5-hour quota window)."""
+    if not reset_iso:
+        return False
+    r_ts = parse_iso_timestamp(reset_iso)
+    if r_ts is None:
+        return False
+    return (r_ts - now_ts) > _FIVE_HOUR_MAX_RESET_WINDOW_SEC
+
+
+def _is_five_hour_clamped_by_weekly(
+    pool: QuotaPoolInfo,
+    now_ts: float,
+    *,
+    summary_5h_pct: Optional[float] = None,
+    summary_5h_reset: Optional[str] = None,
+) -> bool:
+    """Detect when GetUserStatus's model-level quotaInfo was clamped to the tighter weekly limit.
+
+    Antigravity's GetUserStatus returns effective model quota = min(5h, weekly) plus the binding
+    window's resetTime. Whenever weekly remaining falls below 5h remaining, GetUserStatus reports
+    the weekly fraction & weekly resetTime (e.g. 16% / 3d13h) on every model, whereas native
+    RetrieveUserQuotaSummary exposes the independent 5h bucket (e.g. 98% / 4h36m).
+    """
+    if _is_reset_beyond_five_hour_window(pool.five_hour_reset_at, now_ts):
+        return True
+    if pool.five_hour_reset_at and pool.weekly_reset_at:
+        fh_ts = parse_iso_timestamp(pool.five_hour_reset_at)
+        wk_ts = parse_iso_timestamp(pool.weekly_reset_at)
+        if fh_ts is not None and wk_ts is not None and abs(fh_ts - wk_ts) <= 120.0:
+            if summary_5h_reset:
+                s5_ts = parse_iso_timestamp(summary_5h_reset)
+                if s5_ts is not None and abs(s5_ts - fh_ts) > 300.0:
+                    return True
+            elif (
+                summary_5h_pct is not None
+                and pool.weekly_pct is not None
+                and summary_5h_pct > pool.weekly_pct + 1.0
+            ):
+                return True
+    if (
+        summary_5h_pct is not None
+        and pool.weekly_pct is not None
+        and pool.five_hour_pct is not None
+        and summary_5h_pct > pool.weekly_pct + 1.0
+        and abs(pool.five_hour_pct - pool.weekly_pct) <= 2.0
+        and pool.five_hour_pct < summary_5h_pct - 1.0
+    ):
+        # Guard against falsely reverting a freshly unclamped 5h value back to stale cache:
+        # if pool.five_hour_reset_at is clearly an independent in-window 5h reset (>5m away from weekly_reset_at),
+        # GetUserStatus is already reporting the real 5h bucket (NOT clamped by weekly).
+        if pool.five_hour_reset_at and pool.weekly_reset_at:
+            fh_ts = parse_iso_timestamp(pool.five_hour_reset_at)
+            wk_ts = parse_iso_timestamp(pool.weekly_reset_at)
+            if fh_ts is not None and wk_ts is not None and abs(fh_ts - wk_ts) > 300.0:
+                return False
+        return True
+    return False
+
+
+def _is_reset_matching_weekly(reset_iso: Optional[str], weekly_reset_iso: Optional[str]) -> bool:
+    if not reset_iso or not weekly_reset_iso:
+        return False
+    r_ts = parse_iso_timestamp(reset_iso)
+    w_ts = parse_iso_timestamp(weekly_reset_iso)
+    return r_ts is not None and w_ts is not None and abs(r_ts - w_ts) <= 120.0
+
+
 def compute_quota_pool_velocity(
     pool: QuotaPoolInfo,
     samples: List[Tuple[float, Optional[float], Optional[float], str, str]],
@@ -1811,27 +1882,39 @@ def compute_quota_pool_velocity(
         idx_val: int,
         idx_rst: int,
         cur_pct: Optional[float],
+        *,
+        max_reset_horizon_sec: Optional[float] = None,
     ) -> Tuple[Optional[float], Optional[int]]:
-        pts = [
-            (float(s[0]), float(s[idx_val]), str(s[idx_rst] or ""))
-            for s in samples
-            if len(s) >= 5 and s[idx_val] is not None and math.isfinite(float(s[idx_val]))
-        ]
+        pts: List[Tuple[float, float, str]] = []
+        for s in samples:
+            if len(s) < 5 or s[idx_val] is None or not math.isfinite(float(s[idx_val])):
+                continue
+            s_ts = float(s[0])
+            s_rst = str(s[idx_rst] or "")
+            if max_reset_horizon_sec is not None and s_rst:
+                r_chk = parse_iso_timestamp(s_rst)
+                if r_chk is not None and (r_chk - s_ts) > max_reset_horizon_sec:
+                    continue
+            pts.append((s_ts, float(s[idx_val]), s_rst))
         if len(pts) < 2:
             return None, None
         pts.sort(key=lambda x: x[0])
         seg_rev = [pts[-1]]
+        anchor_r = pts[-1][2]
         for i in range(len(pts) - 2, -1, -1):
-            _nt, newer_v, newer_r = seg_rev[-1]
+            _nt, newer_v, _newer_r = seg_rev[-1]
             _ot, older_v, older_r = pts[i]
             if newer_v > older_v + 0.20:
                 break
-            if newer_r and older_r and newer_r != older_r:
-                # Tolerate upstream ±1~2s resetTime jitter; only treat >120s shift as a new reset cycle
-                t_new_r = parse_iso_timestamp(newer_r)
-                t_old_r = parse_iso_timestamp(older_r)
-                if t_new_r is None or t_old_r is None or abs(t_new_r - t_old_r) > 120.0:
-                    break
+            if older_r:
+                if anchor_r and anchor_r != older_r:
+                    # Tolerate upstream ±1~2s resetTime jitter; only treat >120s shift as a new reset cycle
+                    t_new_r = parse_iso_timestamp(anchor_r)
+                    t_old_r = parse_iso_timestamp(older_r)
+                    if t_new_r is None or t_old_r is None or abs(t_new_r - t_old_r) > 120.0:
+                        break
+                elif not anchor_r:
+                    anchor_r = older_r
             seg_rev.append(pts[i])
         seg = list(reversed(seg_rev))
         if len(seg) < 2:
@@ -1871,15 +1954,21 @@ def compute_quota_pool_velocity(
         if pool.weekly_fraction is not None
         else pool.weekly_pct
     )
-    burn_5h, eta_5h = _calc_window_burn(1, 3, cur_fh_hi)
-    pool.burn_pct_per_hour = burn_5h
-    pool.eta_exhaust_sec = eta_5h
-    pool.will_exhaust_before_reset = bool(
-        eta_5h is not None
-        and fh_reset_in is not None
-        and fh_reset_in > 0
-        and eta_5h < fh_reset_in
-    )
+    fh_is_clamped_fallback = fh_reset_in is not None and fh_reset_in > _FIVE_HOUR_MAX_RESET_WINDOW_SEC
+    if fh_is_clamped_fallback:
+        pool.burn_pct_per_hour = None
+        pool.eta_exhaust_sec = None
+        pool.will_exhaust_before_reset = False
+    else:
+        burn_5h, eta_5h = _calc_window_burn(1, 3, cur_fh_hi, max_reset_horizon_sec=_FIVE_HOUR_MAX_RESET_WINDOW_SEC)
+        pool.burn_pct_per_hour = burn_5h
+        pool.eta_exhaust_sec = eta_5h
+        pool.will_exhaust_before_reset = bool(
+            eta_5h is not None
+            and fh_reset_in is not None
+            and 0 < fh_reset_in <= _FIVE_HOUR_MAX_RESET_WINDOW_SEC
+            and eta_5h < fh_reset_in
+        )
 
     burn_wk, eta_wk = _calc_window_burn(2, 4, cur_wk_hi)
     pool.weekly_burn_pct_per_hour = burn_wk
@@ -3512,10 +3601,11 @@ class AntigravityMonitorEngine:
         self._last_account_poll: float = 0.0
         self._last_titles_poll_ts: float = 0.0
         self._last_weekly_poll_ts: float = 0.0
+        self._last_weekly_ok_ts: float = 0.0
         self._last_weekly_email: str = ""
         self._last_weekly_pools: Dict[
             str,
-            Tuple[Optional[float], Optional[str], Optional[float], Optional[str], Optional[float], Optional[str]],
+            Tuple[Optional[float], Optional[str], Optional[float], Optional[str], Optional[float], Optional[float]],
         ] = {}
         self._cockpit_weekly_cache_key: Tuple[Any, ...] = ()
         self._cockpit_weekly_cache_rows: Dict[str, Tuple[Any, float, Any]] = {}
@@ -4963,6 +5053,7 @@ class AntigravityMonitorEngine:
             self._active_hub_creation_ft = 0
             self._last_weekly_email = ""
             self._last_weekly_poll_ts = 0.0
+            self._last_weekly_ok_ts = 0.0
             self._last_weekly_pools = {}
             self._any_hub_pid_alive = False
             self._account_rpc_fail_count = 0
@@ -9769,17 +9860,22 @@ class AntigravityMonitorEngine:
                 while len(self._quota_sample_rings) > 32:
                     self._quota_sample_rings.popitem(last=False)
                 if record_sample:
+                    fh_clamped_sample = _is_reset_beyond_five_hour_window(pool.five_hour_reset_at, now_ts)
                     fh_hi = (
-                        round(pool.five_hour_fraction * 100.0, 6)
-                        if pool.five_hour_fraction is not None
-                        else pool.five_hour_pct
+                        None
+                        if fh_clamped_sample
+                        else (
+                            round(pool.five_hour_fraction * 100.0, 6)
+                            if pool.five_hour_fraction is not None
+                            else pool.five_hour_pct
+                        )
                     )
                     wk_hi = (
                         round(pool.weekly_fraction * 100.0, 6)
                         if pool.weekly_fraction is not None
                         else pool.weekly_pct
                     )
-                    fh_rst = str(pool.five_hour_reset_at or "")
+                    fh_rst = "" if fh_clamped_sample else str(pool.five_hour_reset_at or "")
                     wk_rst = str(pool.weekly_reset_at or "")
                     if fh_hi is not None or wk_hi is not None:
                         should_add = False
@@ -10046,36 +10142,91 @@ class AntigravityMonitorEngine:
         # read-only Cockpit SQLite ONLY when older Antigravity builds lack the RPC or return no weekly pool.
         if info.online and live_email:
             email_low = live_email.lower()
-            if email_low != self._last_weekly_email.lower() or (now - self._last_weekly_poll_ts >= 30.0):
+            same_email = email_low == self._last_weekly_email.lower()
+            # When GetUserStatus is clamped by a tighter weekly limit (e.g. reset >6h or cached weekly < 5h),
+            # tighten RetrieveUserQuotaSummary polling from 30s to 10s (~1-6ms localhost RPC) so the true 5h
+            # bucket stays fresh and never flickers back to the weekly-clamped GetUserStatus value.
+            is_weekly_clamped_hint = any(
+                _is_reset_beyond_five_hour_window(pl.five_hour_reset_at, now)
+                for pl in info.pools.values()
+            ) or (
+                same_email
+                and any(
+                    (ct[0] is not None and ct[2] is not None and float(ct[0]) + 1.0 < float(ct[2]))
+                    for ct in self._last_weekly_pools.values()
+                )
+            )
+            summary_refresh_interval = 10.0 if is_weekly_clamped_hint else 30.0
+            has_expired_cached_reset = False
+            if same_email and self._last_weekly_pools:
+                for ct in self._last_weekly_pools.values():
+                    for r_iso in (ct[1], ct[3]):
+                        if r_iso:
+                            r_ts = parse_iso_timestamp(r_iso)
+                            if r_ts is not None and r_ts <= now:
+                                has_expired_cached_reset = True
+                                break
+                    if has_expired_cached_reset:
+                        break
+            need_summary_refresh = (
+                (not same_email)
+                or has_expired_cached_reset
+                or (now - self._last_weekly_poll_ts >= summary_refresh_interval)
+            )
+            use_cached_overlay = not need_summary_refresh
+            if need_summary_refresh:
                 got_live_weekly = False
+                got_cockpit_weekly = False
                 if self._active_hub_port > 0 and self._active_hub_token:
                     got_live_weekly = self._poll_live_quota_summary(
                         self._active_hub_port,
                         self._active_hub_token,
                         info,
+                        now_ts=now,
                     )
                 if not got_live_weekly and self.cockpit_quota_db.is_file():
-                    self._enrich_weekly_from_cockpit(info, live_email, now)
-                self._last_weekly_email = email_low
-                self._last_weekly_poll_ts = now
-                self._last_weekly_pools = {
-                    pn: (
-                        pl.weekly_pct,
-                        pl.weekly_reset_at,
-                        pl.five_hour_pct,
-                        pl.five_hour_reset_at,
-                        pl.weekly_fraction,
-                        pl.five_hour_fraction,
-                    )
-                    for pn, pl in info.pools.items()
-                }
-            else:
+                    got_cockpit_weekly = bool(self._enrich_weekly_from_cockpit(info, live_email, now))
+                if got_live_weekly or got_cockpit_weekly:
+                    self._last_weekly_email = email_low
+                    self._last_weekly_poll_ts = now
+                    self._last_weekly_ok_ts = now
+                    self._last_weekly_pools = {
+                        pn: (
+                            pl.weekly_pct,
+                            pl.weekly_reset_at,
+                            pl.five_hour_pct,
+                            pl.five_hour_reset_at,
+                            pl.weekly_fraction,
+                            pl.five_hour_fraction,
+                        )
+                        for pn, pl in info.pools.items()
+                    }
+                else:
+                    # Transient RPC failure: NEVER overwrite healthy same-email cache with weekly-clamped values!
+                    # Keep fresh cache (<=120s) for fallback overlay and retry after a short 5s backoff.
+                    if same_email and self._last_weekly_pools and self._last_weekly_ok_ts > 0.0 and (now - self._last_weekly_ok_ts) <= 120.0:
+                        use_cached_overlay = True
+                    else:
+                        self._last_weekly_email = email_low
+                        self._last_weekly_pools = {}
+                        self._last_weekly_ok_ts = 0.0
+                    self._last_weekly_poll_ts = now - summary_refresh_interval + 5.0
+            if use_cached_overlay:
                 for pn, cached_tup in self._last_weekly_pools.items():
                     wk_pct, wk_rst, fh_pct, fh_rst = cached_tup[:4]
                     wk_frac = cached_tup[4] if len(cached_tup) >= 6 else None
                     fh_frac = cached_tup[5] if len(cached_tup) >= 6 else None
+                    # Ignore expired cached 5h cycle so a freshly reset 5h bucket is never reverted to stale %
+                    fh_rst_expired = False
+                    if fh_rst:
+                        fh_rst_ts = parse_iso_timestamp(fh_rst)
+                        if fh_rst_ts is not None and fh_rst_ts <= now:
+                            fh_rst_expired = True
+                    eff_fh_pct = None if fh_rst_expired else fh_pct
+                    eff_fh_frac = None if fh_rst_expired else fh_frac
+                    eff_fh_rst = None if fh_rst_expired else fh_rst
                     pool = info.pools.get(pn)
-                    if pool is None and (wk_pct is not None or fh_pct is not None):
+                    if pool is None and (wk_pct is not None or eff_fh_pct is not None):
                         pool = info.pools.setdefault(pn, QuotaPoolInfo(name=pn))
                     if pool is not None:
                         if wk_pct is not None:
@@ -10084,12 +10235,29 @@ class AntigravityMonitorEngine:
                             pool.weekly_fraction = wk_frac
                         if wk_rst:
                             pool.weekly_reset_at = wk_rst
-                        if pool.five_hour_pct is None and fh_pct is not None:
-                            pool.five_hour_pct = fh_pct
-                        if pool.five_hour_fraction is None and fh_frac is not None:
-                            pool.five_hour_fraction = fh_frac
-                        if not pool.five_hour_reset_at and fh_rst:
-                            pool.five_hour_reset_at = fh_rst
+                        clamped_5h = _is_five_hour_clamped_by_weekly(
+                            pool,
+                            now,
+                            summary_5h_pct=eff_fh_pct,
+                            summary_5h_reset=eff_fh_rst,
+                        )
+                        if clamped_5h:
+                            if eff_fh_pct is not None:
+                                pool.five_hour_pct = eff_fh_pct
+                                pool.five_hour_fraction = eff_fh_frac
+                                if eff_fh_rst:
+                                    pool.five_hour_reset_at = eff_fh_rst
+                                elif _is_reset_beyond_five_hour_window(pool.five_hour_reset_at, now) or _is_reset_matching_weekly(
+                                    pool.five_hour_reset_at, pool.weekly_reset_at
+                                ):
+                                    pool.five_hour_reset_at = None
+                        else:
+                            if pool.five_hour_pct is None and eff_fh_pct is not None:
+                                pool.five_hour_pct = eff_fh_pct
+                            if pool.five_hour_fraction is None and eff_fh_frac is not None:
+                                pool.five_hour_fraction = eff_fh_frac
+                            if not pool.five_hour_reset_at and eff_fh_rst:
+                                pool.five_hour_reset_at = eff_fh_rst
             self._record_and_compute_quota_velocity(info, now, record_sample=True)
             self._sync_account_active_pool(info, active_family)
         elif info.online and info.pools:
@@ -10114,6 +10282,7 @@ class AntigravityMonitorEngine:
         info: AccountQuotaInfo,
         *,
         timeout: float = 1.5,
+        now_ts: Optional[float] = None,
     ) -> bool:
         """Query Antigravity's native localhost RetrieveUserQuotaSummary RPC for live weekly/5h pools."""
         if not (1 <= port <= 65535) or not token or ("\r" in token) or ("\n" in token):
@@ -10138,7 +10307,9 @@ class AntigravityMonitorEngine:
         groups = root.get("groups")
         if not isinstance(groups, list):
             return False
-        got_weekly = False
+        now_eff = float(now_ts if now_ts is not None else time.time())
+        parsed_weekly: Dict[str, Tuple[Optional[float], Optional[float], Optional[str]]] = {}
+        parsed_5h: Dict[str, Tuple[Optional[float], Optional[float], Optional[str]]] = {}
         for grp in groups:
             if not isinstance(grp, dict):
                 continue
@@ -10173,22 +10344,45 @@ class AntigravityMonitorEngine:
                 reset_iso = _normalize_reset_time(bkt.get("resetTime"))
                 if pct_val is None and not reset_iso:
                     continue
-                pool = info.pools.setdefault(pool_name, QuotaPoolInfo(name=pool_name))
                 if is_weekly:
-                    if pct_val is not None:
-                        pool.weekly_pct = pct_val
-                        pool.weekly_fraction = frac_val
-                        got_weekly = True
-                    if reset_iso:
-                        pool.weekly_reset_at = reset_iso
+                    parsed_weekly[pool_name] = (pct_val, frac_val, reset_iso)
                 elif is_5h:
-                    if pool.five_hour_pct is None and pct_val is not None:
-                        pool.five_hour_pct = pct_val
-                        pool.five_hour_fraction = frac_val
-                        if reset_iso:
-                            pool.five_hour_reset_at = reset_iso
-                    elif reset_iso and not pool.five_hour_reset_at:
+                    parsed_5h[pool_name] = (pct_val, frac_val, reset_iso)
+
+        # Apply weekly buckets first so 5h-clamping detection can compare against the live weekly bucket regardless of JSON order
+        got_weekly = False
+        for pool_name, (pct_val, frac_val, reset_iso) in parsed_weekly.items():
+            pool = info.pools.setdefault(pool_name, QuotaPoolInfo(name=pool_name))
+            if pct_val is not None:
+                pool.weekly_pct = pct_val
+                pool.weekly_fraction = frac_val
+                got_weekly = True
+            if reset_iso:
+                pool.weekly_reset_at = reset_iso
+
+        for pool_name, (pct_val, frac_val, reset_iso) in parsed_5h.items():
+            pool = info.pools.setdefault(pool_name, QuotaPoolInfo(name=pool_name))
+            clamped_5h = _is_five_hour_clamped_by_weekly(
+                pool,
+                now_eff,
+                summary_5h_pct=pct_val,
+                summary_5h_reset=reset_iso,
+            )
+            if pool.five_hour_pct is None or clamped_5h:
+                if pct_val is not None:
+                    pool.five_hour_pct = pct_val
+                    pool.five_hour_fraction = frac_val
+                    if reset_iso:
                         pool.five_hour_reset_at = reset_iso
+                    elif clamped_5h and (
+                        _is_reset_beyond_five_hour_window(pool.five_hour_reset_at, now_eff)
+                        or _is_reset_matching_weekly(pool.five_hour_reset_at, pool.weekly_reset_at)
+                    ):
+                        pool.five_hour_reset_at = None
+                elif (not clamped_5h) and reset_iso and not pool.five_hour_reset_at:
+                    pool.five_hour_reset_at = reset_iso
+            elif reset_iso and not pool.five_hour_reset_at:
+                pool.five_hour_reset_at = reset_iso
         return got_weekly
 
     @staticmethod
@@ -10199,7 +10393,7 @@ class AntigravityMonitorEngine:
         except OSError:
             return (0, 0, 0)
 
-    def _enrich_weekly_from_cockpit(self, info: AccountQuotaInfo, raw_email: str, now: float) -> None:
+    def _enrich_weekly_from_cockpit(self, info: AccountQuotaInfo, raw_email: str, now: float) -> bool:
         cockpit_dir = self.cockpit_quota_db.parent
         acc_db = cockpit_dir / "antigravity_accounts.sqlite"
         accounts_json = cockpit_dir / "accounts.json"
@@ -10411,6 +10605,7 @@ class AntigravityMonitorEngine:
                 self._cockpit_weekly_cache_rows = first_rows
 
         stale_cutoff_sec = now - 7 * 86400
+        got_weekly_cockpit = False
         for pool_name in ("gemini", "3p"):
             for kind in ("weekly", "5h"):
                 row = first_rows.get(f"{pool_name}-{kind}")
@@ -10428,14 +10623,45 @@ class AntigravityMonitorEngine:
                 if kind == "weekly":
                     pool.weekly_pct = val
                     pool.weekly_fraction = frac_hi
+                    got_weekly_cockpit = True
                     if reset_iso:
                         pool.weekly_reset_at = reset_iso
                 else:
+                    # 5h Cockpit observations expire much faster than weekly: reject expired reset windows
+                    # and require fresh observation (<=30m) before overriding a live weekly-clamped 5h value,
+                    # while keeping legacy fallback fill when pool.five_hour_pct is None.
+                    rst_expired = False
+                    if reset_iso:
+                        r_ts = parse_iso_timestamp(reset_iso)
+                        if r_ts is not None and r_ts <= now:
+                            rst_expired = True
+                    clamped_5h = _is_five_hour_clamped_by_weekly(
+                        pool,
+                        now,
+                        summary_5h_pct=val,
+                        summary_5h_reset=None if rst_expired else reset_iso,
+                    )
                     if pool.five_hour_pct is None:
                         pool.five_hour_pct = val
                         pool.five_hour_fraction = frac_hi
-                    if reset_iso and not pool.five_hour_reset_at:
+                        if reset_iso and not rst_expired and not pool.five_hour_reset_at:
+                            pool.five_hour_reset_at = reset_iso
+                    elif clamped_5h:
+                        if rst_expired or not (obs_sec and 0.0 <= (now - obs_sec) <= 1800.0):
+                            continue
+                        pool.five_hour_pct = val
+                        pool.five_hour_fraction = frac_hi
+                        if reset_iso:
+                            pool.five_hour_reset_at = reset_iso
+                        elif _is_reset_beyond_five_hour_window(pool.five_hour_reset_at, now) or _is_reset_matching_weekly(
+                            pool.five_hour_reset_at, pool.weekly_reset_at
+                        ):
+                            pool.five_hour_reset_at = None
+                    elif reset_iso and not rst_expired and not pool.five_hour_reset_at:
+                        if obs_sec and (now - obs_sec) > 1800.0:
+                            continue
                         pool.five_hour_reset_at = reset_iso
+        return got_weekly_cockpit
 
 
 def _align_steps_with_gen_history(
@@ -10559,9 +10785,19 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
     for pname in ("gemini", "3p"):
         pool = snap.account.pools.get(pname)
         if pool is not None:
+            p5_r = round(pool.five_hour_pct, 2) if pool.five_hour_pct is not None else None
+            pw_r = round(pool.weekly_pct, 2) if pool.weekly_pct is not None else None
+            eff_p = (
+                min(p5_r, pw_r)
+                if (p5_r is not None and pw_r is not None)
+                else (p5_r if p5_r is not None else pw_r)
+            )
+            clamped_wk = bool(p5_r is not None and pw_r is not None and pw_r + 1.0 < p5_r)
             pools_out[pname] = {
-                "five_hour_pct": round(pool.five_hour_pct, 2) if pool.five_hour_pct is not None else None,
-                "weekly_pct": round(pool.weekly_pct, 2) if pool.weekly_pct is not None else None,
+                "five_hour_pct": p5_r,
+                "weekly_pct": pw_r,
+                "effective_pct": eff_p,
+                "clamped_by_weekly": clamped_wk,
                 "five_hour_reset_at": pool.five_hour_reset_at,
                 "weekly_reset_at": pool.weekly_reset_at,
                 "model_count": pool.model_count,
@@ -10673,6 +10909,20 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
             "quota_family": snap.account.quota_family,
             "five_hour_pct": round(snap.account.five_hour_pct, 2) if snap.account.five_hour_pct is not None else None,
             "weekly_pct": round(snap.account.weekly_pct, 2) if snap.account.weekly_pct is not None else None,
+            "effective_pct": (
+                round(min(snap.account.five_hour_pct, snap.account.weekly_pct), 2)
+                if (snap.account.five_hour_pct is not None and snap.account.weekly_pct is not None)
+                else (
+                    round(snap.account.five_hour_pct, 2)
+                    if snap.account.five_hour_pct is not None
+                    else (round(snap.account.weekly_pct, 2) if snap.account.weekly_pct is not None else None)
+                )
+            ),
+            "clamped_by_weekly": bool(
+                snap.account.five_hour_pct is not None
+                and snap.account.weekly_pct is not None
+                and snap.account.weekly_pct + 1.0 < snap.account.five_hour_pct
+            ),
             "five_hour_reset_at": snap.account.five_hour_reset_at,
             "weekly_reset_at": snap.account.weekly_reset_at,
             "five_hour_reset_in_sec": getattr(snap.account, "five_hour_reset_in_sec", None),
@@ -11050,8 +11300,14 @@ def format_text_summary(snap: MonitorSnapshot) -> str:
                     continue
                 p5 = f"{pool.five_hour_pct:.1f}%" if pool.five_hour_pct is not None else "—"
                 pw = f"{pool.weekly_pct:.0f}%" if pool.weekly_pct is not None else "—"
-                rst = f" 重置 {pool.five_hour_reset_at}" if pool.five_hour_reset_at else ""
-                pool_parts.append(f"{pname}: 5h {p5} / 周 {pw}{rst}")
+                rst5 = f" (重置 {pool.five_hour_reset_at})" if pool.five_hour_reset_at else ""
+                rstw = f" (周重置 {pool.weekly_reset_at})" if pool.weekly_reset_at else ""
+                cap_tag = (
+                    " [受周额封顶]"
+                    if (pool.five_hour_pct is not None and pool.weekly_pct is not None and pool.weekly_pct + 1.0 < pool.five_hour_pct)
+                    else ""
+                )
+                pool_parts.append(f"{pname}: 5h {p5}{rst5} / 周 {pw}{rstw}{cap_tag}")
             if pool_parts:
                 lines.append("分池配额: " + " | ".join(pool_parts))
 

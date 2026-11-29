@@ -2096,6 +2096,429 @@ class TestV730AdaptiveStepsAndJsonIntegration(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_v734_weekly_clamped_five_hour_quota_unclamping_and_velocity_guard(self) -> None:
+        """v7.3.4: When weekly < 5h, GetUserStatus clamps model quotaInfo to weekly & weekly resetTime;
+        RetrieveUserQuotaSummary must unclamped 5h across both live RPC & cached polls, and fallback velocity
+        must never fire false 5h exhaustion on >6h weekly resetTime."""
+        import http.server
+        import threading
+        from core.log_monitor import QuotaPoolInfo, compute_quota_pool_velocity
+
+        now = 1795973600.0
+        wk_rst = _iso_utc(now + 3 * 86400.0 + 13 * 3600.0)
+        fh_rst = _iso_utc(now + 4 * 3600.0 + 36 * 60.0)
+        summary_calls = {"n": 0}
+        state = {
+            "status_frac": 0.16332114,
+            "status_rst": wk_rst,
+            "wk_frac": 0.16340172,
+            "wk_rst": wk_rst,
+            "fh_frac": 0.9778797,
+            "fh_rst": fh_rst,
+            "omit_5h_rst": False,
+        }
+
+        class _ClampHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path.endswith("/GetUserStatus"):
+                    body = json.dumps(
+                        {
+                            "userStatus": {
+                                "email": "clamped@example.com",
+                                "userTier": {"id": "g1-ultra-tier"},
+                                "planStatus": {"planInfo": {"planName": "Pro"}},
+                                "cascadeModelConfigData": {
+                                    "clientModelConfigs": [
+                                        {
+                                            "label": "Gemini 4 Neon (XHigh)",
+                                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"},
+                                            "quotaInfo": {
+                                                "remainingFraction": state["status_frac"],
+                                                "resetTime": state["status_rst"],
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.endswith("/RetrieveUserQuotaSummary"):
+                    summary_calls["n"] += 1
+                    b5h: Dict[str, Any] = {
+                        "bucketId": "gemini-5h",
+                        "window": "5h",
+                        "remainingFraction": state["fh_frac"],
+                    }
+                    if not state["omit_5h_rst"]:
+                        b5h["resetTime"] = state["fh_rst"]
+                    # Intentionally put 5h BEFORE weekly to verify order-independence!
+                    body = json.dumps(
+                        {
+                            "response": {
+                                "groups": [
+                                    {
+                                        "displayName": "Gemini Models",
+                                        "buckets": [
+                                            b5h,
+                                            {
+                                                "bucketId": "gemini-weekly",
+                                                "window": "weekly",
+                                                "remainingFraction": state["wk_frac"],
+                                                "resetTime": state["wk_rst"],
+                                            },
+                                        ],
+                                    }
+                                ]
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _ClampHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                eng = _make_engine(root, read_only=True)
+                (root / "daemon" / f"hub_{port}.json").write_text(
+                    json.dumps({"pid": os.getpid(), "httpPort": port, "csrfToken": "tok-clamp"}),
+                    encoding="utf-8",
+                )
+                # 1) Live RetrieveUserQuotaSummary MUST unclamped 5h to 97.79% + 4h36m reset (NOT 16.33% + 3d13h!)
+                info1 = eng._poll_account_and_quota(now, active_family="gemini")
+                self.assertTrue(info1.online)
+                self.assertAlmostEqual(info1.five_hour_pct or 0.0, 97.79, places=2)
+                self.assertEqual(info1.five_hour_reset_at, fh_rst)
+                self.assertAlmostEqual(info1.weekly_pct or 0.0, 16.34, places=2)
+                self.assertEqual(info1.weekly_reset_at, wk_rst)
+                self.assertFalse(info1.will_exhaust_before_reset)
+                self.assertEqual(summary_calls["n"], 1)
+
+                # 2) Cached poll (+5s, within 10s clamped refresh window) MUST NOT flicker back to 16.33% / 3d13h!
+                info2 = eng._poll_account_and_quota(now + 5.0, active_family="gemini")
+                self.assertEqual(summary_calls["n"], 1)
+                self.assertAlmostEqual(info2.five_hour_pct or 0.0, 97.79, places=2)
+                self.assertEqual(info2.five_hour_reset_at, fh_rst)
+                self.assertAlmostEqual(info2.weekly_pct or 0.0, 16.34, places=2)
+
+                # 3) After 10s in clamped mode, refreshes RetrieveUserQuotaSummary automatically (shorter than 30s)
+                state["fh_frac"] = 0.965
+                info3 = eng._poll_account_and_quota(now + 11.0, active_family="gemini")
+                self.assertEqual(summary_calls["n"], 2)
+                self.assertAlmostEqual(info3.five_hour_pct or 0.0, 96.5, places=2)
+
+                # 4) Full 100% 5h bucket omitting resetTime MUST clear fake 3d13h weekly resetTime
+                state["fh_frac"] = 1.0
+                state["omit_5h_rst"] = True
+                info4 = eng._poll_account_and_quota(now + 22.0, active_family="gemini")
+                self.assertAlmostEqual(info4.five_hour_pct or 0.0, 100.0, places=2)
+                self.assertIsNone(info4.five_hour_reset_at)
+
+                # 5) Weekly reset <6h away (e.g. 2h left, weekly=5%) vs true 5h (90%, 4.5h left) MUST still unclamped!
+                wk_soon = _iso_utc(now + 2 * 3600.0)
+                state["status_frac"] = 0.05
+                state["status_rst"] = wk_soon
+                state["wk_frac"] = 0.05
+                state["wk_rst"] = wk_soon
+                state["fh_frac"] = 0.90
+                state["fh_rst"] = fh_rst
+                state["omit_5h_rst"] = False
+                info5 = eng._poll_account_and_quota(now + 33.0, active_family="gemini")
+                self.assertAlmostEqual(info5.five_hour_pct or 0.0, 90.0, places=2)
+                self.assertEqual(info5.five_hour_reset_at, fh_rst)
+                self.assertAlmostEqual(info5.weekly_pct or 0.0, 5.0, places=2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 6) Velocity guard: if a legacy client lacks summary RPC and leaks >6h weekly reset into 5h,
+        # compute_quota_pool_velocity MUST NOT trigger false will_exhaust_before_reset or expose bogus 5h burn!
+        p_clamped = QuotaPoolInfo(
+            name="gemini",
+            five_hour_pct=16.4,
+            five_hour_fraction=0.164,
+            five_hour_reset_at=wk_rst,
+            weekly_pct=16.4,
+            weekly_fraction=0.164,
+            weekly_reset_at=wk_rst,
+        )
+        samples = [
+            (now - 3600.0, 16.7, 16.7, wk_rst, wk_rst),
+            (now, 16.4, 16.4, wk_rst, wk_rst),
+        ]
+        compute_quota_pool_velocity(p_clamped, samples, now)
+        self.assertFalse(p_clamped.will_exhaust_before_reset)
+        self.assertIsNone(p_clamped.burn_pct_per_hour)
+        self.assertIsNone(p_clamped.eta_exhaust_sec)
+
+        # 7) Anchor resetTime guard: empty resetTime point MUST NOT bridge two different 5h reset cycles!
+        old_5h_rst = _iso_utc(now - 300.0)
+        new_5h_rst = _iso_utc(now + 4 * 3600.0)
+        p_bridge = QuotaPoolInfo(
+            name="gemini",
+            five_hour_pct=98.0,
+            five_hour_fraction=0.98,
+            five_hour_reset_at=new_5h_rst,
+        )
+        bridge_samples = [
+            (now - 1200.0, 99.85, 80.0, old_5h_rst, wk_rst),
+            (now - 600.0, 100.0, 80.0, "", wk_rst),
+            (now, 98.0, 80.0, new_5h_rst, wk_rst),
+        ]
+        compute_quota_pool_velocity(p_bridge, bridge_samples, now)
+        # Only [100.0 -> 98.0] over 600s (=12%/h) is valid; must NOT span 1200s across old_5h_rst (~5.55%/h)
+        self.assertAlmostEqual(p_bridge.burn_pct_per_hour or 0.0, 12.0, places=1)
+
+        # 8) Transition out of weekly clamping: once GetUserStatus returns an independent in-window 5h reset,
+        # cached weekly-clamped 5h MUST NOT revert a freshly dropped live 5h value back to stale cache!
+        from core.log_monitor import _is_five_hour_clamped_by_weekly, format_json_snapshot, format_text_summary
+        p_unclamped_now = QuotaPoolInfo(
+            name="gemini",
+            five_hour_pct=15.5,
+            five_hour_fraction=0.155,
+            five_hour_reset_at=fh_rst,
+            weekly_pct=16.0,
+            weekly_fraction=0.160,
+            weekly_reset_at=wk_rst,
+        )
+        self.assertFalse(
+            _is_five_hour_clamped_by_weekly(p_unclamped_now, now, summary_5h_pct=17.5, summary_5h_reset=fh_rst)
+        )
+
+        # 9) Transient summary RPC failure MUST preserve fresh same-email cache & never poison 5h sample ring;
+        # also verify Cockpit 5h fallback freshness (fresh <=30m overrides clamped 5h; expired/stale 2d row rejected)
+        fail_summary = {"fail": False}
+        state2 = {"g_wk": 0.16, "g_5h": 0.98, "p3_5h": 0.88, "p3_rst": _iso_utc(now + 3 * 3600.0)}
+
+        class _DualPoolHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path.endswith("/GetUserStatus"):
+                    body = json.dumps(
+                        {
+                            "userStatus": {
+                                "email": "dual@example.com",
+                                "userTier": {"id": "g1-ultra-tier"},
+                                "cascadeModelConfigData": {
+                                    "clientModelConfigs": [
+                                        {
+                                            "label": "Gemini 4 Neon (XHigh)",
+                                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"},
+                                            "quotaInfo": {"remainingFraction": state2["g_wk"], "resetTime": wk_rst},
+                                        },
+                                        {
+                                            "label": "Claude Opus 5.5 (High)",
+                                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M402"},
+                                            "quotaInfo": {"remainingFraction": state2["p3_5h"], "resetTime": state2["p3_rst"]},
+                                        },
+                                    ]
+                                },
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.endswith("/RetrieveUserQuotaSummary") and not fail_summary["fail"]:
+                    body = json.dumps(
+                        {
+                            "response": {
+                                "groups": [
+                                    {
+                                        "displayName": "Gemini Models",
+                                        "buckets": [
+                                            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": state2["g_wk"], "resetTime": wk_rst},
+                                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": state2["g_5h"], "resetTime": fh_rst},
+                                        ],
+                                    },
+                                    {
+                                        "displayName": "Claude and GPT models",
+                                        "buckets": [
+                                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": wk_rst},
+                                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": state2["p3_5h"], "resetTime": state2["p3_rst"]},
+                                        ],
+                                    },
+                                ]
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(503)
+                    self.end_headers()
+
+        srv2 = http.server.HTTPServer(("127.0.0.1", 0), _DualPoolHandler)
+        port2 = srv2.server_address[1]
+        th2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        th2.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ck_dir = root / "cockpit"
+                ck_dir.mkdir()
+                (ck_dir / "accounts.json").write_text(
+                    json.dumps({"accounts": [{"id": "acc_d", "email": "dual@example.com"}]}), encoding="utf-8"
+                )
+                qdb = ck_dir / "platform-quota-history-v1.sqlite"
+                qc = sqlite3.connect(qdb)
+                qc.execute("CREATE TABLE quota_observations (account_id TEXT, metric TEXT, remaining REAL, observed_at REAL, reset_at TEXT)")
+                # Stale 2-day-old 5h row MUST be rejected when overriding live clamped 5h!
+                qc.execute("INSERT INTO quota_observations VALUES ('acc_d', 'gemini-weekly', 16.0, ?, ?)", (now - 120.0, wk_rst))
+                qc.execute("INSERT INTO quota_observations VALUES ('acc_d', 'gemini-5h', 77.0, ?, ?)", (now - 2 * 86400.0, _iso_utc(now - 86400.0)))
+                qc.commit()
+                qc.close()
+
+                (root / "daemon").mkdir(parents=True, exist_ok=True)
+                (root / "daemon" / f"hub_{port2}.json").write_text(
+                    json.dumps({"pid": os.getpid(), "httpPort": port2, "csrfToken": "tok-dual"}), encoding="utf-8"
+                )
+                eng2 = AntigravityMonitorEngine(
+                    paths={
+                        "brain_dir": root / "brain",
+                        "conversations_dir": root / "conversations",
+                        "daemon_dir": root / "daemon",
+                        "ls_log_path": root / "ls.log",
+                        "cockpit_quota_db": root / "no_cockpit.sqlite",
+                        "ledger_path": root / "ledger.json",
+                    },
+                    read_only=True,
+                )
+                # Initial live dual-pool fetch
+                d1 = eng2._poll_account_and_quota(now, active_family="gemini")
+                self.assertAlmostEqual(d1.pools["gemini"].five_hour_pct or 0.0, 98.0, places=1)
+                self.assertAlmostEqual(d1.pools["3p"].five_hour_pct or 0.0, 88.0, places=1)
+                # Dual-pool isolation in cache window (+5s): 3p drops live to 82% -> MUST reflect 82%, while gemini stays unclamped 98%!
+                state2["p3_5h"] = 0.82
+                d2 = eng2._poll_account_and_quota(now + 5.0, active_family="gemini")
+                self.assertAlmostEqual(d2.pools["gemini"].five_hour_pct or 0.0, 98.0, places=1)
+                self.assertAlmostEqual(d2.pools["3p"].five_hour_pct or 0.0, 82.0, places=1)
+                # Transient summary RPC failure at +12s: MUST keep fresh cache (98% / wk 16%), NOT revert to 16% / wk None!
+                fail_summary["fail"] = True
+                d3 = eng2._poll_account_and_quota(now + 12.0, active_family="gemini")
+                self.assertAlmostEqual(d3.pools["gemini"].five_hour_pct or 0.0, 98.0, places=1)
+                self.assertAlmostEqual(d3.pools["gemini"].weekly_pct or 0.0, 16.0, places=1)
+
+                # Cockpit fallback test with stale 2-day 5h row vs fresh 5m 5h row
+                eng_ck = AntigravityMonitorEngine(
+                    paths={
+                        "brain_dir": root / "brain",
+                        "conversations_dir": root / "conversations",
+                        "daemon_dir": root / "daemon",
+                        "ls_log_path": root / "ls.log",
+                        "cockpit_quota_db": qdb,
+                        "ledger_path": root / "ledger2.json",
+                    },
+                    read_only=True,
+                )
+                dc_stale = eng_ck._poll_account_and_quota(now, active_family="gemini")
+                # Stale 2-day 5h row (77%) MUST NOT overwrite live value; weekly (16%) IS applied
+                self.assertAlmostEqual(dc_stale.pools["gemini"].weekly_pct or 0.0, 16.0, places=1)
+                self.assertAlmostEqual(dc_stale.pools["gemini"].five_hour_pct or 0.0, 16.0, places=1)
+                # Update Cockpit with fresh 5m-old 5h row (94%) -> MUST unclamped cleanly!
+                qc2 = sqlite3.connect(qdb)
+                qc2.execute("INSERT INTO quota_observations VALUES ('acc_d', 'gemini-5h', 94.0, ?, ?)", (now - 300.0, fh_rst))
+                qc2.commit()
+                qc2.close()
+                eng_ck._last_weekly_poll_ts = 0.0
+                dc_fresh = eng_ck._poll_account_and_quota(now + 35.0, active_family="gemini")
+                self.assertAlmostEqual(dc_fresh.pools["gemini"].five_hour_pct or 0.0, 94.0, places=1)
+                self.assertEqual(dc_fresh.pools["gemini"].five_hour_reset_at, fh_rst)
+
+                # JSON & text summary contract for weekly-clamped pool
+                snap_d = eng2.poll(now_ts=now + 12.0, force_account=False)
+                snap_d = replace(snap_d, account=d1)
+                js_d = json.loads(format_json_snapshot(snap_d))
+                self.assertTrue(js_d["account"]["clamped_by_weekly"])
+                self.assertAlmostEqual(js_d["account"]["effective_pct"], 16.0, places=1)
+                self.assertTrue(js_d["account"]["pools"]["gemini"]["clamped_by_weekly"])
+                txt_d = format_text_summary(snap_d)
+                self.assertIn("[受周额封顶]", txt_d)
+                self.assertIn("周重置", txt_d)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+        # 10) adaptive_steps headroom respects weekly cap when weekly_burn is provided or weekly == 0
+        from core.adaptive_steps import compute_adaptive_steps_v2
+        r_wk_cap = compute_adaptive_steps_v2(
+            960, 1200, {}, now_ts=now, account_tier="ultra",
+            live_24h_raw_steps=800, live_5h_pct=98.0, live_weekly_pct=5.0,
+            burn_pct_per_hour=2.0, weekly_burn_pct_per_hour=2.0, last_1h_steps=100,
+        )
+        self.assertEqual(r_wk_cap.quota_headroom_steps, 250)
+        self.assertTrue(any("受本周余量封顶" in ln for ln in r_wk_cap.detail_lines))
+        r_wk_zero = compute_adaptive_steps_v2(
+            960, 1200, {}, now_ts=now, account_tier="ultra",
+            live_24h_raw_steps=800, live_5h_pct=100.0, live_weekly_pct=0.0,
+            burn_pct_per_hour=2.0, last_1h_steps=100,
+        )
+        self.assertEqual(r_wk_zero.quota_headroom_steps, 0)
+
+        # 11) UI top-bar low-weekly warning color & tooltip "受周额封顶" rendering
+        from core.config_store import ConfigStore
+        from ui.capsule_app import AntigravityCapsuleApp
+        with tempfile.TemporaryDirectory() as td:
+            root_p = Path(td)
+            eng_ui = _make_engine(root_p, read_only=True)
+            cfg_ui = ConfigStore(root_p / "cfg.json")
+            app = AntigravityCapsuleApp(root_p, cfg_ui, eng_ui, enable_tray=False, start_minimized_override=False)
+            try:
+                app.root.withdraw()
+                base_snap = eng_ui.poll(now_ts=now, force_account=False)
+                acc_wk_low = AccountQuotaInfo(
+                    short_label="ly***8", tier="g1-ultra-tier", tier_label="Ultra", tier_short="[U]",
+                    five_hour_pct=97.8, weekly_pct=16.3, five_hour_reset_at=fh_rst, weekly_reset_at=wk_rst,
+                    weekly_pace_ratio=1.7, online=True, observed_at=now,
+                    pools={
+                        "gemini": QuotaPoolInfo(
+                            name="gemini", five_hour_pct=97.8, weekly_pct=16.3,
+                            five_hour_reset_at=fh_rst, weekly_reset_at=wk_rst,
+                            burn_pct_per_hour=5.0, eta_exhaust_sec=70000, weekly_pace_ratio=1.7,
+                        ),
+                    },
+                )
+                s_low = replace(base_snap, account=acc_wk_low)
+                app.render_snapshot(s_low)
+                self.assertEqual(app._lbl_bar_acc.cget("fg"), app.theme["orange"])
+                tip = app._build_account_tooltip_text(s_low)
+                self.assertIn("受周额封顶", tip)
+                self.assertIn("5 小时额度预计可持续", tip)
+                # Zero weekly -> red top-bar text
+                acc_wk_zero = replace(acc_wk_low, weekly_pct=0.0)
+                app.render_snapshot(replace(base_snap, account=acc_wk_zero))
+                self.assertEqual(app._lbl_bar_acc.cget("fg"), app.theme["red"])
+            finally:
+                app.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
