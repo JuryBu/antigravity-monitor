@@ -2519,6 +2519,75 @@ class TestV730AdaptiveStepsAndJsonIntegration(unittest.TestCase):
             finally:
                 app.shutdown()
 
+    def test_v735_generate_image_and_http_429_quota_exhausted_never_false_alarm_503(self) -> None:
+        """v7.3.5: generate_image.go quota exhaustion & HTTP 429 RESOURCE_EXHAUSTED must NEVER trigger 503/T2."""
+        from core.log_monitor import AccountQuotaInfo
+
+        now = datetime.datetime(2026, 11, 30, 18, 17, 50).timestamp()
+
+        def _g(dt_sec: float) -> str:
+            return datetime.datetime.fromtimestamp(now + dt_sec).strftime("%m%d %H:%M:%S.242097")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ls_log = root / "language_server.log"
+            ls_log.write_text(
+                "\n".join(
+                    [
+                        # 1) Exact real-world generate_image.go HTTP 429 quota exhaustion (3 concurrent calls)
+                        f"ERROR: logging before google.Init: E{_g(-60)} 893575 generate_image.go:171] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h51m3s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 1h51m3s.",
+                        f"ERROR: logging before google.Init: E{_g(-57)} 892566 generate_image.go:171] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h51m0s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 1h51m0s.",
+                        f"ERROR: logging before google.Init: E{_g(-39)} 893013 generate_image.go:171] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h50m41s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 1h50m41s.",
+                        # 2) generate_image.go 503 + same-goroutine errorreport.go echo -> must NOT poison main LLM T2!
+                        f"ERROR: logging before google.Init: E{_g(-35)} 893900 generate_image.go:171] error generating image: UNAVAILABLE (code 503): No capacity available",
+                        f"ERROR: logging before google.Init: E{_g(-34)} 893900 errorreport.go:307] UNAVAILABLE (code 503): No capacity available",
+                        # 3) Main streamGenerateContent HTTP 429 quota exhaustion (both single-line and multi-line JSON) -> NOT 503!
+                        f"ERROR: logging before google.Init: E{_g(-30)} 894001 planner_generator.go:512] RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 2h10m0s.",
+                        f"ERROR: logging before google.Init: I{_g(-25)} 894002 http_helpers.go:876] Failed to make code assist backend request (https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse): {{",
+                        '  "error": {',
+                        '    "code": 429,',
+                        '    "message": "You have exhausted your capacity on this model. Your quota will reset after 2h10m0s.",',
+                        '    "status": "RESOURCE_EXHAUSTED"',
+                        "  }",
+                        "}",
+                        f"ERROR: logging before google.Init: E{_g(-24)} 894002 errorreport.go:307] RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            eng = _make_engine(root, read_only=True)
+            eng._account_cache = AccountQuotaInfo(short_label="ly***8", online=True, observed_at=now)
+            eng._last_account_poll = now
+            snap = eng.poll(now_ts=now, force_account=False)
+            self.assertEqual(snap.recent_503, 0)
+            self.assertEqual(snap.today_503, 0)
+            self.assertNotEqual(snap.grade, "T2")
+
+            # 4) Real main streamGenerateContent HTTP 503 + RESOURCE_EXHAUSTED MUST still be captured accurately!
+            with ls_log.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n".join(
+                        [
+                            f"ERROR: logging before google.Init: I{_g(-10)} 895001 http_helpers.go:876] Failed to make code assist backend request (https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse): {{",
+                            '  "error": {',
+                            '    "code": 503,',
+                            '    "message": "No capacity available for model gemini-4-neon-xhigh",',
+                            '    "status": "RESOURCE_EXHAUSTED"',
+                            "  }",
+                            "}",
+                            f"ERROR: logging before google.Init: E{_g(-5)} 895002 planner_generator.go:512] UNAVAILABLE (code 503): Service unavailable",
+                        ]
+                    )
+                    + "\n"
+                )
+            snap2 = eng.poll(now_ts=now, force_account=False)
+            self.assertEqual(snap2.recent_503, 2)
+            ev_503 = [e for e in snap2.recent_events if e.category == "503"]
+            self.assertEqual(len(ev_503), 2)
+            self.assertIn("服务端 503 No capacity", ev_503[0].summary)
+            self.assertIn("服务端 503 Unavailable", ev_503[1].summary)
+
 
 if __name__ == "__main__":
     unittest.main()

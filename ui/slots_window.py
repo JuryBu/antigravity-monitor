@@ -66,6 +66,7 @@ class ConversationSlotsWindow:
         self._search_after_id: Optional[str] = None
         self._search_trace_id: Optional[str] = None
         self._cleaning_busy: bool = False
+        self._dialog_open: bool = False
         self._closed: bool = False
         self._after_ids: List[str] = []
         self._dragging: bool = False
@@ -888,17 +889,21 @@ class ConversationSlotsWindow:
         protect_min = self._get_protect_age_min()
         mode_map = {"recycle": "移入 Windows 系统回收站（可随时还原）", "archive": "先打 tar + SHA-256 复验再删除", "delete": "直接删除"}
         mode_desc = mode_map.get(self._get_clean_mode(), "移入 Windows 系统回收站")
-        ok = messagebox.askyesno(
-            "确认清理历史子代理",
-            (
-                f"准备安全清理 {snap.cleanable_sub_count} 条已结束老旧子代理（超过 {protect_min} 分钟，约 {format_bytes_human(snap.cleanable_bytes)}）。\n\n"
-                f"• 清理方式：{mode_desc}\n"
-                f"• 永久保护：{snap.main_count} 条主对话、{snap.protected_sub_count} 条保护中子代理、{snap.unknown_count} 条未知文件（0 受影响）\n"
-                f"• 遇进程句柄占用将自动跳过，绝不强杀 Antigravity\n\n"
-                "确认立即执行吗？"
-            ),
-            parent=self.win,
-        )
+        self._dialog_open = True
+        try:
+            ok = messagebox.askyesno(
+                "确认清理历史子代理",
+                (
+                    f"准备安全清理 {snap.cleanable_sub_count} 条已结束老旧子代理（超过 {protect_min} 分钟，约 {format_bytes_human(snap.cleanable_bytes)}）。\n\n"
+                    f"• 清理方式：{mode_desc}\n"
+                    f"• 永久保护：{snap.main_count} 条主对话、{snap.protected_sub_count} 条保护中子代理、{snap.unknown_count} 条未知文件（0 受影响）\n"
+                    f"• 遇进程句柄占用将自动跳过，绝不强杀 Antigravity\n\n"
+                    "确认立即执行吗？"
+                ),
+                parent=self.win,
+            )
+        finally:
+            self._dialog_open = False
         if not ok or self._closed:
             return
         self._cleaning_busy = True

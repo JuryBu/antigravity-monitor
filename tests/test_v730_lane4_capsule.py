@@ -874,6 +874,266 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                 app.shutdown()
                 self.assertIn(("close", True), settings_calls)
 
+    def test_v735_win32_topmost_zorder_watchdog_and_popup_preservation(self) -> None:
+        """v7.3.5: Win32 topmost watchdog, anti-fight, modal Z-order preservation, preview rollback, and log tooltip dedup."""
+        if os.name != "nt":
+            self.skipTest("Win32 topmost watchdog is Windows-only")
+        from ctypes import wintypes
+        import ui.capsule_app as cap_mod
+        from core.log_monitor import LogEvent
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            cfg = ConfigStore(root_d / "config.json")
+            eng = _make_isolated_engine(root_d)
+            app = AntigravityCapsuleApp(PROJECT_ROOT, cfg, eng, enable_tray=False, start_minimized_override=False)
+            try:
+                app.root.geometry("+60+60")
+                app.root.deiconify()
+                app.root.update()
+                hwnd = cap_mod._resolve_tk_toplevel_hwnd(app.root)
+                self.assertGreater(hwnd, 0)
+                u32 = cap_mod._get_win32_user32()
+                self.assertIsNotNone(u32)
+                gwl = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+
+                # 1) Simulate Windows/DWM stripping WS_EX_TOPMOST on root
+                u32.SetWindowPos(
+                    wintypes.HWND(hwnd),
+                    wintypes.HWND(cap_mod._HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    cap_mod._SWP_TOPMOST_FLAGS,
+                )
+                self.assertFalse(bool(int(gwl(wintypes.HWND(hwnd), cap_mod._GWL_EXSTYLE)) & cap_mod._WS_EX_TOPMOST))
+
+                needs, reason, blocker = cap_mod._check_win32_topmost_health(hwnd, own_pid=os.getpid())
+                self.assertTrue(needs)
+                self.assertEqual(reason, "exstyle_lost")
+                self.assertEqual(blocker, 0)
+
+                # 2) Watchdog pauses while dragging, popup active, native modal disabling owner, or D3D fullscreen
+                app._dragging = True
+                self.assertFalse(app._ensure_topmost_zorder(force=False))
+                app._dragging = False
+
+                app._popup_guard_depth = 1
+                self.assertFalse(app._ensure_topmost_zorder(force=False))
+                app._popup_guard_depth = 0
+
+                with mock.patch.object(cap_mod, "_is_win32_window_disabled", return_value=True):
+                    self.assertTrue(app._has_active_popup_or_dialog())
+                    self.assertFalse(app._ensure_topmost_zorder(force=False))
+
+                with mock.patch.object(cap_mod, "_is_win32_fullscreen_or_presentation", return_value=True):
+                    self.assertFalse(app._ensure_topmost_zorder(force=False))
+
+                # 3) Respect Settings live preview turning topmost OFF & preserve preview across show_window()
+                app.open_settings_window()
+                app.root.update()
+                self.assertIsNotNone(app._settings_win)
+                app._settings_win._var_topmost.set(False)
+                app._settings_win._on_topmost_toggled()
+                self.assertFalse(app._effective_topmost)
+                self.assertTrue(app._settings_win._topmost_preview_dirty)
+                # show_window() while previewing OFF must NOT clobber preview back to True
+                app.show_window()
+                self.assertFalse(app._effective_topmost)
+                self.assertFalse(app._ensure_topmost_zorder(force=False))
+                # Cancel Settings -> cleanly rolls back _effective_topmost to True
+                app._settings_win.close()
+                app.root.update()
+                self.assertTrue(app._effective_topmost)
+
+                # 4) Expanded mode: strip WS_EX_TOPMOST on BOTH root and dwin -> watchdog restores both & locks dwin directly below root
+                app.set_expanded(True)
+                app.root.update()
+                dwin_hwnd = cap_mod._resolve_tk_toplevel_hwnd(app._details_win)
+                self.assertGreater(dwin_hwnd, 0)
+                for th in (hwnd, dwin_hwnd):
+                    u32.SetWindowPos(
+                        wintypes.HWND(th),
+                        wintypes.HWND(cap_mod._HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cap_mod._SWP_TOPMOST_FLAGS,
+                    )
+                app._last_topmost_enforce_ts = 0.0
+                self.assertTrue(app._ensure_topmost_zorder(force=False))
+                self.assertTrue(bool(int(gwl(wintypes.HWND(hwnd), cap_mod._GWL_EXSTYLE)) & cap_mod._WS_EX_TOPMOST))
+                self.assertTrue(bool(int(gwl(wintypes.HWND(dwin_hwnd), cap_mod._GWL_EXSTYLE)) & cap_mod._WS_EX_TOPMOST))
+                self.assertEqual(int(u32.GetWindow(wintypes.HWND(dwin_hwnd), cap_mod._GW_HWNDPREV) or 0), hwnd)
+
+                # Zero-flicker idempotency: once healthy, subsequent check returns False with 0 SetWindowPos calls
+                app._last_topmost_enforce_ts = 0.0
+                needs2, reason2, _ = cap_mod._check_win32_topmost_health(hwnd, own_pid=os.getpid())
+                if not needs2:
+                    self.assertEqual(reason2, "ok")
+                    self.assertFalse(app._ensure_topmost_zorder(force=False))
+
+                # 5) Multi-modal Z-order preservation: open Settings & Slots (Slots on top of Settings), strip root -> root restored BELOW Settings!
+                app.open_settings_window()
+                app.open_slots_window()
+                app.root.update()
+                set_h = cap_mod._resolve_tk_toplevel_hwnd(app._settings_win.win)
+                slot_h = cap_mod._resolve_tk_toplevel_hwnd(app._slots_win.win)
+                self.assertGreater(set_h, 0)
+                self.assertGreater(slot_h, 0)
+                # Ensure exact modal order: slot_h above set_h
+                cap_mod._enforce_win32_topmost_noactivate(set_h)
+                cap_mod._enforce_win32_topmost_noactivate(slot_h)
+                self.assertEqual(cap_mod._sort_win32_hwnds_bottom_to_top([slot_h, set_h]), [set_h, slot_h])
+                # Strip root -> watchdog inserts root directly below set_h (lowest modal) without flipping slot_h/set_h!
+                u32.SetWindowPos(
+                    wintypes.HWND(hwnd),
+                    wintypes.HWND(cap_mod._HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    cap_mod._SWP_TOPMOST_FLAGS,
+                )
+                app._last_topmost_enforce_ts = 0.0
+                self.assertTrue(app._ensure_topmost_zorder(force=False))
+                self.assertTrue(cap_mod._is_win32_window_topmost(hwnd))
+                self.assertEqual(cap_mod._sort_win32_hwnds_bottom_to_top([hwnd, slot_h, set_h]), [hwnd, set_h, slot_h])
+                # Slots _dialog_open pauses watchdog
+                app._slots_win._dialog_open = True
+                self.assertTrue(app._has_active_popup_or_dialog())
+                app._slots_win._dialog_open = False
+                app._close_slots_window()
+                app._close_settings_window()
+                app.set_expanded(False)
+                app.root.update()
+
+                # 6) Drag cancel triggers non-forced topmost health check
+                with mock.patch.object(app, "_ensure_topmost_zorder", return_value=False) as m_ens:
+                    app._on_dragger_cancelled()
+                    m_ens.assert_called_once_with(force=False)
+
+                # 7) Log cell tooltip MUST strip duplicated leading [HH:MM:SS] from LogEvent.summary
+                ev_503 = LogEvent(
+                    timestamp=now - 5.0,
+                    category="503",
+                    summary="[18:17:11] 服务端 503 No capacity",
+                    event_key="k503",
+                )
+                snap_log = replace(
+                    eng.poll(now_ts=now, force_account=False),
+                    recent_503=1,
+                    today_503=1,
+                    recent_events=[ev_503],
+                )
+                setattr(snap_log, "recent_events_by_cat", {"503": [ev_503], "timeout": [], "403": [], "retry": []})
+                tip_503 = app._build_log_cell_tooltip_text("503", snap_log)
+                self.assertIn("服务端 503 No capacity", tip_503)
+                self.assertNotIn("] [", tip_503)
+
+                # 8) Circuit breaker backs off after 2 failed restores against the same unoverridable blocker_hwnd
+                app._topmost_blocker_hwnd = 0
+                app._topmost_blocker_fails = 0
+                with mock.patch.object(cap_mod, "_check_win32_topmost_health", return_value=(True, "behind_non_topmost", 99999)), \
+                     mock.patch.object(cap_mod, "_enforce_win32_topmost_noactivate", return_value=True) as m_enf, \
+                     mock.patch.object(cap_mod, "_get_win32_user32") as m_u32:
+                    fake_u = mock.MagicMock()
+                    fake_u.IsWindow.return_value = 1
+                    fake_u.IsWindowVisible.return_value = 1
+                    fake_u.IsIconic.return_value = 0
+                    m_u32.return_value = fake_u
+                    app._last_topmost_enforce_ts = 0.0
+                    app._ensure_topmost_zorder(force=False)
+                    self.assertEqual(app._topmost_blocker_fails, 1)
+                    app._last_topmost_enforce_ts = 0.0
+                    app._ensure_topmost_zorder(force=False)
+                    self.assertEqual(app._topmost_blocker_fails, 2)
+                    enf_before = m_enf.call_count
+                    app._last_topmost_enforce_ts = 0.0
+                    # 3rd attempt must circuit-break silently (0 new SetWindowPos calls)
+                    self.assertFalse(app._ensure_topmost_zorder(force=False))
+                    self.assertEqual(m_enf.call_count, enf_before)
+
+                # 9) Strict 18 HWND / 21 Tk descendant contract remains intact
+                self.assertEqual(_count_win32_child_windows(app.root), 18)
+                self.assertEqual(_count_tk_non_menu_descendants(app.root, skip=app._details_win), 21)
+            finally:
+                app.shutdown()
+
+        # 10) Pure unit checks for Z-order classification:
+        #     - yield to shell/IME/transparent overlays AND third-party topmost layers (no fighting!)
+        #     - walk past 40 invisible HWNDs to still detect a real non-topmost blocker
+        class _FakeU32:
+            def __init__(self, windows: dict, prev_map: dict) -> None:
+                self._w = windows
+                self._prev = prev_map
+
+            def IsWindow(self, h) -> int:
+                return 1 if int(h.value) in self._w else 0
+
+            def IsWindowVisible(self, h) -> int:
+                return 1 if self._w[int(h.value)].get("vis", True) else 0
+
+            def IsIconic(self, h) -> int:
+                return 1 if self._w[int(h.value)].get("iconic", False) else 0
+
+            def GetWindowRect(self, h, rect_ptr) -> int:
+                l, t, r, b = self._w[int(h.value)]["rect"]
+                rect_ptr._obj.left = l
+                rect_ptr._obj.top = t
+                rect_ptr._obj.right = r
+                rect_ptr._obj.bottom = b
+                return 1
+
+            def GetWindowLongPtrW(self, h, idx) -> int:
+                return int(self._w[int(h.value)]["ex"])
+
+            def GetWindow(self, h, cmd) -> int:
+                return int(self._prev.get(int(h.value), 0))
+
+            def GetWindowThreadProcessId(self, h, pid_ptr) -> int:
+                pid_ptr._obj.value = int(self._w[int(h.value)]["pid"])
+                return 1
+
+            def GetClassNameW(self, h, buf, n) -> int:
+                cls = str(self._w[int(h.value)]["cls"])
+                buf.value = cls
+                return len(cls)
+
+        own_pid = 1000
+        base_wins = {
+            10: {"pid": own_pid, "ex": cap_mod._WS_EX_TOPMOST, "cls": "TkTopLevel", "rect": (500, 3, 1100, 33)},
+            20: {"pid": 2000, "ex": cap_mod._WS_EX_TOPMOST, "cls": "Shell_TrayWnd", "rect": (0, 1020, 1700, 1060)},
+            30: {"pid": 3000, "ex": cap_mod._WS_EX_TOPMOST | cap_mod._WS_EX_TRANSPARENT, "cls": "CEF-OSC-WIDGET", "rect": (0, 0, 1700, 1060)},
+            40: {"pid": 4000, "ex": 0, "cls": "Chrome_WidgetWin_1", "rect": (0, 0, 1700, 1040)},
+            50: {"pid": 5000, "ex": cap_mod._WS_EX_TOPMOST, "cls": "OtherTopIMEOrSnip", "rect": (520, 0, 900, 100)},
+        }
+        with mock.patch.object(cap_mod, "_is_win32_window_cloaked", return_value=False):
+            # Shell taskbar + transparent overlay ahead -> healthy
+            with mock.patch.object(cap_mod, "_get_win32_user32", return_value=_FakeU32(base_wins, {10: 20, 20: 30})):
+                self.assertEqual(cap_mod._check_win32_topmost_health(10, own_pid=own_pid), (False, "ok", 0))
+            # Third-party topmost (IME / Snipping / Task Manager) -> yield cleanly (zero infinite fighting!)
+            with mock.patch.object(cap_mod, "_get_win32_user32", return_value=_FakeU32(base_wins, {10: 50})):
+                self.assertEqual(cap_mod._check_win32_topmost_health(10, own_pid=own_pid), (False, "ok", 0))
+            # Maximized non-topmost Antigravity/Chrome ahead -> demoted behind normal app -> restore with blocker_hwnd=40!
+            with mock.patch.object(cap_mod, "_get_win32_user32", return_value=_FakeU32(base_wins, {10: 40})):
+                self.assertEqual(cap_mod._check_win32_topmost_health(10, own_pid=own_pid), (True, "behind_non_topmost", 40))
+            # 45 invisible helper HWNDs ahead of a visible non-topmost Chrome -> still detected (invisible HWNDs don't consume visible budget!)
+            many_wins = dict(base_wins)
+            prev_chain = {}
+            cur_id = 10
+            for idx in range(45):
+                hid = 1000 + idx
+                many_wins[hid] = {"pid": 9000, "vis": False, "ex": cap_mod._WS_EX_TOPMOST, "cls": "HiddenHelper", "rect": (0, 0, 100, 100)}
+                prev_chain[cur_id] = hid
+                cur_id = hid
+            prev_chain[cur_id] = 40
+            with mock.patch.object(cap_mod, "_get_win32_user32", return_value=_FakeU32(many_wins, prev_chain)):
+                self.assertEqual(cap_mod._check_win32_topmost_health(10, own_pid=own_pid), (True, "behind_non_topmost", 40))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -209,6 +209,19 @@ HTTP_503_RE = re.compile(
     r"(?:no capacity|resource_exhausted|\b(?:http(?:\s+status)?|status(?:\s+code)?|error\s+code|code)\s*[:=]?\s*503\b|\b503\s+(?:service\s+)?unavailable\b)",
     re.IGNORECASE,
 )
+# Explicit HTTP 429 / user model-quota exhaustion markers (NOT server-side 503 / T2 throttling)
+_QUOTA_429_RE = re.compile(
+    r"(?:\b(?:http(?:\s+status)?|status(?:\s+code)?|error\s+code|code)\s*[:=]?\s*429\b"
+    r"|\"code\"\s*:\s*429\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|exhausted\s+your\s+capacity\s+on\s+this\s+model"
+    r"|your\s+quota\s+will\s+reset\s+after)",
+    re.IGNORECASE,
+)
+_EXPLICIT_HTTP_503_RE = re.compile(
+    r"(?:\b(?:http(?:\s+status)?|status(?:\s+code)?|error\s+code|code)\s*[:=]?\s*503\b|\"code\"\s*:\s*503\b|\b503\s+(?:service\s+)?unavailable\b)",
+    re.IGNORECASE,
+)
 STREAM_TIMEOUT_RE = re.compile(
     r"(?:stream idle timeout(?:\s*\((\d+(?:\.\d+)?(?:h|m|s|ms)(?:[0-9.]*(?:h|m|s|ms))*)\))?|timed out after\s+(\d+(?:\.\d+)?(?:h|m|s|ms)(?:[0-9.]*(?:h|m|s|ms))*))",
     re.IGNORECASE,
@@ -602,13 +615,14 @@ CONTENT_ECHO_IGNORED_SOURCES = (
 EXTERNAL_TOOL_IGNORED_SOURCES = (
     "mcp_manager.go",
 )
-# Non-inference internal RPC sources: ignore non-inference 503/retry, only allow strict error-context hard-ban 403
+# Non-inference internal RPC & auxiliary tool sources (e.g. image generator): ignore non-inference 503/429/retry, only allow strict error-context hard-ban 403
 NON_INFERENCE_IGNORED_SOURCES = (
     "code_assist_client.go",
     "telemetry.go",
     "mesh_routing.go",
     "remote_control.go",
     "remote_control_v2.go",
+    "generate_image.go",
 )
 IGNORED_LOG_SOURCES = (
     CONTENT_ECHO_IGNORED_SOURCES + EXTERNAL_TOOL_IGNORED_SOURCES + NON_INFERENCE_IGNORED_SOURCES
@@ -2426,7 +2440,10 @@ _LOG_FAST_KEYWORDS: Tuple[str, ...] = (
     "connection reset",
     "unavailable",
     "no capacity",
+    "exhausted your capacity",
+    "quota will reset",
     "resource_exhausted",
+    "resourceexhausted",
     "permission_denied",
     "tos_violation",
     "suspended",
@@ -2461,6 +2478,7 @@ class LanguageServerLogTailer:
         self._last_header_ignored_non_inf: bool = False
         self._last_header_is_err_context: bool = False
         self._block_emitted_cats: set[str] = set()
+        self._block_is_quota_429: bool = False
         self._skip_continuation_lines: int = 0
         self._skip_brace_depth: int = 0
         self._skip_allow_ban_403: bool = False
@@ -2673,6 +2691,7 @@ class LanguageServerLogTailer:
             self._last_header_ignored_non_inf = False
             self._last_header_is_err_context = False
             self._block_emitted_cats.clear()
+            self._block_is_quota_429 = False
             self._skip_continuation_lines = 0
             self._skip_brace_depth = 0
             self._skip_allow_ban_403 = False
@@ -2837,6 +2856,7 @@ class LanguageServerLogTailer:
             self._last_header_ignored_non_inf = False
             self._last_header_is_err_context = False
             self._block_emitted_cats.clear()
+            self._block_is_quota_429 = False
             self._skip_continuation_lines = 0
             self._skip_brace_depth = 0
             self._skip_allow_ban_403 = False
@@ -3016,6 +3036,9 @@ class LanguageServerLogTailer:
                 or ("failed" in body_low)
                 or ("unavailable" in body_low)
                 or ("503" in body_low)
+                or ("429" in body_low)
+                or ("resource_exhausted" in body_low)
+                or ("resourceexhausted" in body_low)
             )
             if goroutine_id and effective_ts > 0.0 and is_err_like:
                 self._mark_ignored_goroutine(goroutine_id, effective_ts)
@@ -3029,6 +3052,17 @@ class LanguageServerLogTailer:
 
         if not has_event_kw:
             return None
+
+        # Explicit HTTP 429 / user model-quota exhaustion is NOT a server-side 503 / T2 throttling outage.
+        # Track block-level 429 so multi-line JSON {"code": 429, "status": "RESOURCE_EXHAUSTED"} never leaks as 503.
+        if (
+            ("429" in body_low or "exhausted your capacity" in body_low or "quota will reset" in body_low)
+            and _QUOTA_429_RE.search(body)
+            and (_EXPLICIT_HTTP_503_RE.search(body) is None)
+        ):
+            self._block_is_quota_429 = True
+            if goroutine_id and effective_ts > 0.0:
+                self._mark_ignored_goroutine(goroutine_id, effective_ts)
 
         category: Optional[str] = None
         label = ""
@@ -3062,12 +3096,13 @@ class LanguageServerLogTailer:
                     norm_dur = norm_dur[:-2]
                 label = f"流超时 ({norm_dur})" if norm_dur else "流超时"
         elif (
-            ("503" in body_low or "no capacity" in body_low or "resource_exhausted" in body_low)
+            (not self._block_is_quota_429)
+            and ("503" in body_low or "no capacity" in body_low or "resource_exhausted" in body_low)
             and HTTP_503_RE.search(body)
             and (_OAUTH_TOKEN_503_RE.search(body) is None)
         ):
             category = "503"
-            if "capacity" in body_low:
+            if "no capacity" in body_low:
                 label = "服务端 503 No capacity"
             elif "resource_exhausted" in body_low:
                 label = "服务端 503 资源耗尽"

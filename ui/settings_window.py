@@ -690,11 +690,6 @@ class MonitorSettingsWindow:
         if self._closed or self._dialog_open:
             return
         self._dialog_open = True
-        prev_topmost = True
-        try:
-            prev_topmost = bool(self.win.attributes("-topmost"))
-        except tk.TclError:
-            prev_topmost = True
         try:
             try:
                 self.win.attributes("-topmost", False)
@@ -712,7 +707,7 @@ class MonitorSettingsWindow:
             self._dialog_open = False
             if not self._closed:
                 try:
-                    self.win.attributes("-topmost", prev_topmost)
+                    self.win.attributes("-topmost", bool(self._var_topmost.get()))
                     self.win.lift()
                 except tk.TclError:
                     pass

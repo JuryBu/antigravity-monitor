@@ -1,8 +1,8 @@
 {
-  "version": "7.3.4",
+  "version": "7.3.5",
   "channel": "main",
   "released_at": "2026-11-30",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "修复周余量低于5小时余量时GetUserStatus钳位值覆盖原生RetrieveUserQuotaSummary真实5h额度与重置时间的问题（含10秒短周期刷新、瞬断保底防缓存擦除与采样环去污、脱离封顶防倒退、Cockpit 5h独立新鲜度校验）；同步补齐顶栏/次池周额低余量醒目配色、悬停受周额封顶提示与自适应步数余量周额封顶联动"
+  "summary": "新增无感Win32置顶与Z序看门狗（自动修复Windows/DWM静默剥离WS_EX_TOPMOST或被最大化普通窗口压底，礼让系统/输入法/全屏与第三方置顶层，配备熔断与多模态Z序保持）；同步根治生图工具generate_image与HTTP 429正常配额耗尽被误判为服务端503/T2限流黑洞及日志悬浮明细双时间戳重复问题"
 }

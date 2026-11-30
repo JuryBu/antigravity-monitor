@@ -7,6 +7,7 @@ from ctypes import wintypes
 import datetime
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -208,15 +209,386 @@ def compute_steps_color(steps: int, warn_threshold: int, alert_threshold: int, g
     return _lerp_hex(orange, red_hex, (progress - 0.5) / 0.5)
 
 
+_WIN32_USER32: Optional[ctypes.WinDLL] = None
+_WIN32_DWMAPI: Optional[ctypes.WinDLL] = None
+_WIN32_SHELL32: Optional[ctypes.WinDLL] = None
+
+_GWL_EXSTYLE = -20
+_GW_HWNDPREV = 3
+_GA_ROOT = 2
+_WS_EX_TOPMOST = 0x00000008
+_WS_EX_TRANSPARENT = 0x00000020
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_SWP_NOOWNERZORDER = 0x0200
+_SWP_TOPMOST_FLAGS = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+_DWMWA_CLOAKED = 14
+_QUNS_RUNNING_D3D_FULL_SCREEN = 3
+_QUNS_PRESENTATION_MODE = 4
+
+# System shell / IME / task-view / popup window classes that a floating HUD should always yield to
+_TOPMOST_YIELD_CLASSES = frozenset(
+    {
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "notifyiconoverflowwindow",
+        "toplevelwindowforoverflowxamlisland",
+        "windows.ui.core.corewindow",
+        "xamlexplorerhostislandwindow",
+        "xaml_windowedpopupclass",
+        "taskmanagerwindow",
+        "multitaskingviewframe",
+        "tasklistthumbnailwnd",
+        "shell_inputswitchtoplevelwindow",
+        "foregroundstaging",
+        "livepreview",
+        "winuidesktopwin32windowclass",
+        "popuphost",
+        "msctfime ui",
+        "ime",
+        "cicmarshalwndclass",
+        "tooltips_class32",
+        "#32768",
+        "progman",
+        "workerw",
+    }
+)
+
+
 def _get_win32_user32() -> Optional[ctypes.WinDLL]:
+    global _WIN32_USER32
     if os.name != "nt":
         return None
-    u32 = ctypes.WinDLL("user32", use_last_error=True)
-    u32.GetParent.argtypes = [wintypes.HWND]
-    u32.GetParent.restype = wintypes.HWND
-    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
-    u32.GetSystemMetrics.restype = ctypes.c_int
-    return u32
+    if _WIN32_USER32 is not None:
+        return _WIN32_USER32
+    try:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
+        u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetAncestor.restype = wintypes.HWND
+        u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u32.GetSystemMetrics.restype = ctypes.c_int
+        u32.IsWindow.argtypes = [wintypes.HWND]
+        u32.IsWindow.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsWindowEnabled.argtypes = [wintypes.HWND]
+        u32.IsWindowEnabled.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetWindow.restype = wintypes.HWND
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetClassNameW.restype = ctypes.c_int
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        gwl_fn.argtypes = [wintypes.HWND, ctypes.c_int]
+        gwl_fn.restype = ctypes.c_ssize_t
+        _WIN32_USER32 = u32
+        return u32
+    except Exception:
+        return None
+
+
+def _get_win32_dwmapi() -> Optional[ctypes.WinDLL]:
+    global _WIN32_DWMAPI
+    if os.name != "nt":
+        return None
+    if _WIN32_DWMAPI is not None:
+        return _WIN32_DWMAPI
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        _WIN32_DWMAPI = dwmapi
+        return dwmapi
+    except Exception:
+        return None
+
+
+def _get_win32_shell32() -> Optional[ctypes.WinDLL]:
+    global _WIN32_SHELL32
+    if os.name != "nt":
+        return None
+    if _WIN32_SHELL32 is not None:
+        return _WIN32_SHELL32
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+        _WIN32_SHELL32 = shell32
+        return shell32
+    except Exception:
+        return None
+
+
+def _is_win32_fullscreen_or_presentation() -> bool:
+    """Return True when a D3D fullscreen app/game or presentation mode is active (yield cleanly)."""
+    shell32 = _get_win32_shell32()
+    if shell32 is None:
+        return False
+    try:
+        state = ctypes.c_int(0)
+        hr = int(shell32.SHQueryUserNotificationState(ctypes.byref(state)))
+        return hr == 0 and int(state.value) in (_QUNS_RUNNING_D3D_FULL_SCREEN, _QUNS_PRESENTATION_MODE)
+    except Exception:
+        return False
+
+
+def _resolve_tk_toplevel_hwnd(win: Optional[tk.Misc]) -> int:
+    """Resolve outer Win32 HWND for a Tk root/Toplevel without forcing layout."""
+    if os.name != "nt" or win is None:
+        return 0
+    try:
+        if not win.winfo_exists():
+            return 0
+        wid = int(win.winfo_id() or 0)
+        if not wid:
+            return 0
+        u32 = _get_win32_user32()
+        if u32 is None:
+            return 0
+        ga_fn = getattr(u32, "GetAncestor", None)
+        root_h = int(ga_fn(wintypes.HWND(wid), _GA_ROOT) or 0) if callable(ga_fn) else 0
+        if not root_h:
+            root_h = int(u32.GetParent(wintypes.HWND(wid)) or 0)
+        hwnd = root_h if root_h else wid
+        return hwnd if u32.IsWindow(wintypes.HWND(hwnd)) else 0
+    except Exception:
+        return 0
+
+
+def _is_win32_window_cloaked(hwnd: int) -> bool:
+    dwmapi = _get_win32_dwmapi()
+    if dwmapi is None or not hwnd:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            wintypes.DWORD(ctypes.sizeof(cloaked)),
+        )
+        return hr == 0 and int(cloaked.value) != 0
+    except Exception:
+        return False
+
+
+def _is_win32_window_topmost(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd:
+        return False
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False
+    try:
+        h = wintypes.HWND(hwnd)
+        if not u32.IsWindow(h):
+            return False
+        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        return bool(int(gwl_fn(h, _GWL_EXSTYLE)) & _WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def _is_win32_window_disabled(hwnd: int) -> bool:
+    """Return True when Win32 disabled a window (e.g. an active native modal messagebox/filedialog owns it)."""
+    if os.name != "nt" or not hwnd:
+        return False
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False
+    try:
+        h = wintypes.HWND(hwnd)
+        if not u32.IsWindow(h):
+            return False
+        is_en = getattr(u32, "IsWindowEnabled", None)
+        if not callable(is_en):
+            return False
+        return not bool(is_en(h))
+    except Exception:
+        return False
+
+
+def _sort_win32_hwnds_bottom_to_top(hwnds: List[int], *, max_walk: int = 512) -> List[int]:
+    """Sort a small list of same-process HWNDs in exact Win32 Z-order from bottom-most to top-most."""
+    if len(hwnds) <= 1 or os.name != "nt":
+        return list(hwnds)
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return list(hwnds)
+    target_set = set(hwnds)
+    above_counts: Dict[int, int] = {}
+    try:
+        for h in hwnds:
+            count = 0
+            cur = int(u32.GetWindow(wintypes.HWND(h), _GW_HWNDPREV) or 0)
+            steps = 0
+            while cur and steps < max_walk:
+                steps += 1
+                if cur in target_set:
+                    count += 1
+                cur = int(u32.GetWindow(wintypes.HWND(cur), _GW_HWNDPREV) or 0)
+            above_counts[h] = count
+    except Exception:
+        return list(hwnds)
+    return [h for _, h in sorted(enumerate(hwnds), key=lambda pair: (-above_counts.get(pair[1], 0), pair[0]))]
+
+
+def _check_win32_topmost_health(
+    hwnd: int,
+    *,
+    own_pid: int,
+    max_total_walk: int = 512,
+    max_visible_walk: int = 32,
+) -> Tuple[bool, str, int]:
+    """Read-only Win32 check: detect lost WS_EX_TOPMOST or Z-order demotion behind a normal non-topmost app.
+
+    Returns ``(needs_restore, reason, blocker_hwnd)``. Always yields cleanly to other topmost layers,
+    system shell/IME/task-view windows, and click-through overlays (zero fighting, zero flicker).
+    """
+    if os.name != "nt" or not hwnd:
+        return False, "unsupported", 0
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False, "no_user32", 0
+    try:
+        h = wintypes.HWND(hwnd)
+        if not u32.IsWindow(h) or not u32.IsWindowVisible(h) or u32.IsIconic(h):
+            return False, "not_visible", 0
+        trect = wintypes.RECT()
+        if not u32.GetWindowRect(h, ctypes.byref(trect)):
+            return False, "no_rect", 0
+        if (trect.right - trect.left) <= 0 or (trect.bottom - trect.top) <= 0:
+            return False, "empty_rect", 0
+
+        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        ex = int(gwl_fn(h, _GWL_EXSTYLE))
+        if not (ex & _WS_EX_TOPMOST):
+            return True, "exstyle_lost", 0
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        prect = wintypes.RECT()
+        cur = int(u32.GetWindow(h, _GW_HWNDPREV) or 0)
+        total_steps = 0
+        vis_steps = 0
+        while cur and total_steps < max_total_walk and vis_steps < max_visible_walk:
+            total_steps += 1
+            ph = wintypes.HWND(cur)
+            nxt = int(u32.GetWindow(ph, _GW_HWNDPREV) or 0)
+            if not u32.IsWindowVisible(ph) or u32.IsIconic(ph):
+                cur = nxt
+                continue
+            ppid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(ph, ctypes.byref(ppid))
+            if int(ppid.value) == own_pid:
+                cur = nxt
+                continue
+            vis_steps += 1
+            pex = int(gwl_fn(ph, _GWL_EXSTYLE))
+            # Always yield to click-through transparent overlays and legitimate third-party/system topmost layers
+            if (pex & _WS_EX_TRANSPARENT) or (pex & _WS_EX_TOPMOST):
+                cur = nxt
+                continue
+            clen = int(u32.GetClassNameW(ph, cls_buf, 256) or 0)
+            cls_low = cls_buf.value[:clen].strip().lower() if clen > 0 else ""
+            if cls_low in _TOPMOST_YIELD_CLASSES:
+                cur = nxt
+                continue
+            if not u32.GetWindowRect(ph, ctypes.byref(prect)):
+                cur = nxt
+                continue
+            pw = prect.right - prect.left
+            ph_px = prect.bottom - prect.top
+            if pw < 40 or ph_px < 20 or prect.right <= -10000 or prect.bottom <= -10000:
+                cur = nxt
+                continue
+            if _is_win32_window_cloaked(cur):
+                cur = nxt
+                continue
+            # A real visible non-topmost window sits in front of us -> Z-order demoted out of topmost band!
+            return True, "behind_non_topmost", cur
+        return False, "ok", 0
+    except Exception:
+        return False, "error", 0
+
+
+def _enforce_win32_topmost_noactivate(
+    hwnd: int,
+    *,
+    insert_after: int = _HWND_TOPMOST,
+    pulse_reset: bool = False,
+) -> bool:
+    """Reassert Win32 topmost Z-order without activating, moving, resizing, or flashing."""
+    if os.name != "nt" or not hwnd:
+        return False
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False
+    try:
+        h = wintypes.HWND(hwnd)
+        if not u32.IsWindow(h):
+            return False
+        if pulse_reset:
+            # Break Windows DWM / Tk cached-topmost staleness by toggling NOTOPMOST -> target silently
+            u32.SetWindowPos(h, wintypes.HWND(_HWND_NOTOPMOST), 0, 0, 0, 0, _SWP_TOPMOST_FLAGS)
+        return bool(u32.SetWindowPos(h, wintypes.HWND(insert_after), 0, 0, 0, 0, _SWP_TOPMOST_FLAGS))
+    except Exception:
+        return False
+
+
+def _is_own_foreground_popup_or_dialog(own_pid: int) -> bool:
+    """Return True when this process currently owns a foreground Win32 popup menu (#32768) or dialog (#32770)."""
+    if os.name != "nt":
+        return False
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False
+    try:
+        fg = int(u32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(pid))
+        if int(pid.value) != own_pid:
+            return False
+        buf = ctypes.create_unicode_buffer(256)
+        clen = int(u32.GetClassNameW(wintypes.HWND(fg), buf, 256) or 0)
+        cls = buf.value[:clen].strip().lower() if clen > 0 else ""
+        return cls in ("#32768", "#32770")
+    except Exception:
+        return False
 
 
 def _get_virtual_screen_bounds(root: tk.Tk) -> Tuple[int, int, int, int]:
@@ -241,14 +613,9 @@ def _apply_win11_rounded_corners(hwnd: int) -> None:
     if os.name != "nt" or not hwnd:
         return
     try:
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        dwmapi = _get_win32_dwmapi()
+        if dwmapi is None:
+            return
         DWMWA_WINDOW_CORNER_PREFERENCE = 33
         DWMWCP_ROUND = ctypes.c_int(2)
         dwmapi.DwmSetWindowAttribute(
@@ -352,6 +719,12 @@ class AntigravityCapsuleApp:
         self._surface.pack(fill="both", expand=True)
 
         self._var_topmost = tk.BooleanVar(value=bool(self.config["topmost"]))
+        self._effective_topmost: bool = bool(self.config["topmost"])
+        self._popup_guard_depth: int = 0
+        self._last_topmost_check_ts: float = 0.0
+        self._last_topmost_enforce_ts: float = 0.0
+        self._topmost_blocker_hwnd: int = 0
+        self._topmost_blocker_fails: int = 0
         self._var_startup = tk.BooleanVar(value=self._startup_cached)
         self._var_notifications = tk.BooleanVar(value=bool(self.config["notifications_enabled"]))
         self._var_start_min = tk.BooleanVar(value=bool(self.config["start_minimized"]))
@@ -517,7 +890,7 @@ class AntigravityCapsuleApp:
         dwin = tk.Toplevel(self.root)
         dwin.withdraw()
         dwin.overrideredirect(True)
-        dwin.attributes("-topmost", bool(self.config["topmost"]))
+        dwin.attributes("-topmost", bool(self._effective_topmost))
         dwin.attributes("-alpha", self._details_window_alpha())
         dwin.configure(bg=self.theme["border"])
         dwin.protocol("WM_DELETE_WINDOW", lambda: self.set_expanded(False))
@@ -1274,13 +1647,19 @@ class AntigravityCapsuleApp:
                 self._root_min_w = target_w
                 self.root.geometry(f"+{new_x}+{new_y}")
                 dwin.geometry(f"+{det_x}+{det_y}")
-                if dwin.state() == "withdrawn":
+                dwin_just_shown = dwin.state() == "withdrawn"
+                if dwin_just_shown:
                     dwin.deiconify()
-                    dwin.attributes("-topmost", bool(self.config["topmost"]))
+                    dwin.attributes("-topmost", bool(self._effective_topmost))
                     dwin.lift()
                     self.root.lift()
                 self.root.update_idletasks()
                 dwin.update_idletasks()
+                if dwin_just_shown:
+                    if self._effective_topmost:
+                        self._ensure_topmost_zorder(force=True)
+                    else:
+                        self._lift_open_aux_windows()
                 self._last_expanded_geom_sig = (
                     bar_req_w,
                     bar_req_h,
@@ -1403,7 +1782,10 @@ class AntigravityCapsuleApp:
                     self.render_snapshot(pending_snap)
                 finally:
                     self._suppress_render_clamp = False
+            prev_enforce_ts = self._last_topmost_enforce_ts
             self._clamp_window_to_screen(force=True)
+            if self._effective_topmost and self._last_topmost_enforce_ts == prev_enforce_ts:
+                self._ensure_topmost_zorder(force=True)
             try:
                 if not self.root.winfo_exists():
                     return
@@ -1422,6 +1804,8 @@ class AntigravityCapsuleApp:
 
     def _on_dragger_cancelled(self) -> None:
         self._finish_drag_deferred_updates()
+        if self._effective_topmost and not self._closing:
+            self._ensure_topmost_zorder(force=False)
 
     def _show_context_menu(self, event: tk.Event) -> None:
         self._dragger.finish_or_cancel(commit=self._dragger.moved)
@@ -1443,13 +1827,313 @@ class AntigravityCapsuleApp:
                 self._ctx_menu.entryconfigure(self._ctx_update_menu_idx, label=self._format_update_menu_label())
             except tk.TclError:
                 pass
+        self._popup_guard_depth += 1
         try:
             self._ctx_menu.tk_popup(event.x_root, event.y_root)
         finally:
+            self._popup_guard_depth = max(0, self._popup_guard_depth - 1)
             try:
                 self._ctx_menu.grab_release()
             except tk.TclError:
                 pass
+            if self._effective_topmost and not self._closing:
+                self._ensure_topmost_zorder(force=False)
+
+    def _run_guarded_messagebox(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Pause topmost watchdog while a native Tk messagebox (#32770) is open."""
+        self._popup_guard_depth += 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._popup_guard_depth = max(0, self._popup_guard_depth - 1)
+            if self._effective_topmost and not self._closing:
+                self._ensure_topmost_zorder(force=False)
+
+    def _iter_open_aux_tk_windows(self) -> List[tk.Toplevel]:
+        res: List[tk.Toplevel] = []
+        for aux_attr in ("_detail_win", "_slots_win", "_settings_win"):
+            aux = getattr(self, aux_attr, None)
+            if aux is None or getattr(aux, "_closed", False):
+                continue
+            aux_tk = getattr(aux, "win", None)
+            if aux_tk is None:
+                continue
+            try:
+                if aux_tk.winfo_exists() and aux_tk.state() != "withdrawn":
+                    res.append(aux_tk)
+            except tk.TclError:
+                continue
+        return res
+
+    def _lift_open_aux_windows(self) -> None:
+        """Re-lift open aux modals above root/dwin while preserving their relative Win32 Z-order."""
+        aux_wins = self._iter_open_aux_tk_windows()
+        if not aux_wins:
+            return
+        hwnd_to_win: Dict[int, tk.Toplevel] = {}
+        ordered_wins: List[tk.Toplevel] = []
+        if os.name == "nt" and len(aux_wins) > 1:
+            hwnds: List[int] = []
+            no_hwnd_wins: List[tk.Toplevel] = []
+            for w in aux_wins:
+                h = _resolve_tk_toplevel_hwnd(w)
+                if h and h not in hwnd_to_win:
+                    hwnd_to_win[h] = w
+                    hwnds.append(h)
+                else:
+                    no_hwnd_wins.append(w)
+            for h in _sort_win32_hwnds_bottom_to_top(hwnds):
+                ordered_wins.append(hwnd_to_win[h])
+            ordered_wins.extend(no_hwnd_wins)
+        else:
+            ordered_wins = aux_wins
+        for w in ordered_wins:
+            try:
+                w.lift()
+            except tk.TclError:
+                pass
+
+    def _is_settings_topmost_preview_active(self) -> bool:
+        sw = getattr(self, "_settings_win", None)
+        return bool(sw is not None and not getattr(sw, "_closed", False) and getattr(sw, "_topmost_preview_dirty", False))
+
+    def _apply_effective_topmost_state(self, topmost: bool, *, enforce_zorder: bool = True) -> None:
+        """Apply topmost state consistently across root/dwin without burying open aux modals."""
+        val = bool(topmost)
+        self._effective_topmost = val
+        if val:
+            try:
+                if self.root.winfo_exists():
+                    self.root.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            if self._details_win is not None:
+                try:
+                    if self._details_win.winfo_exists():
+                        self._details_win.attributes("-topmost", True)
+                except tk.TclError:
+                    pass
+            if enforce_zorder:
+                self._ensure_topmost_zorder(force=True)
+            return
+
+        # Turning topmost OFF: unset bottom-to-top (dwin -> root), then keep open aux modals lifted above root
+        self._topmost_blocker_hwnd = 0
+        self._topmost_blocker_fails = 0
+        dwin_vis = False
+        if self._details_win is not None:
+            try:
+                if self._details_win.winfo_exists():
+                    self._details_win.attributes("-topmost", False)
+                    dwin_vis = self._details_win.state() != "withdrawn"
+            except tk.TclError:
+                dwin_vis = False
+        try:
+            if self.root.winfo_exists():
+                self.root.attributes("-topmost", False)
+                if self._visible and self.root.state() != "withdrawn":
+                    if dwin_vis and self._details_win is not None:
+                        try:
+                            self._details_win.lift()
+                        except tk.TclError:
+                            pass
+                    self.root.lift()
+        except tk.TclError:
+            pass
+        if self._visible:
+            self._lift_open_aux_windows()
+
+    def _has_active_popup_or_dialog(self) -> bool:
+        if self._popup_guard_depth > 0:
+            return True
+        for aux_attr in ("_settings_win", "_slots_win"):
+            aux = getattr(self, aux_attr, None)
+            if aux is not None and not getattr(aux, "_closed", False) and bool(getattr(aux, "_dialog_open", False)):
+                return True
+        if os.name == "nt":
+            root_h = _resolve_tk_toplevel_hwnd(self.root)
+            if root_h and _is_win32_window_disabled(root_h):
+                return True
+            for aux_tk in self._iter_open_aux_tk_windows():
+                ah = _resolve_tk_toplevel_hwnd(aux_tk)
+                if ah and _is_win32_window_disabled(ah):
+                    return True
+        return _is_own_foreground_popup_or_dialog(os.getpid())
+
+    def _ensure_topmost_zorder(self, *, force: bool = False) -> bool:
+        """Keep the floating capsule & expanded panel reliably above maximized apps without stealing focus.
+
+        Performs a read-only Win32 check first; yields cleanly to system/IME/fullscreen/third-party topmost
+        windows, circuit-breaks unoverridable blockers, and preserves relative modal/tooltip Z-order with
+        zero mid-frame flicker.
+        """
+        if os.name != "nt" or self._closing or not self._visible or not self._effective_topmost:
+            return False
+        if self._is_any_window_dragging() or self._has_active_popup_or_dialog():
+            return False
+        if (not force) and _is_win32_fullscreen_or_presentation():
+            return False
+        now_m = time.monotonic()
+        if (not force) and self._last_topmost_enforce_ts > 0.0 and (now_m - self._last_topmost_enforce_ts) < 0.8:
+            return False
+        try:
+            if not self.root.winfo_exists() or self.root.state() == "withdrawn":
+                return False
+        except tk.TclError:
+            return False
+
+        root_hwnd = _resolve_tk_toplevel_hwnd(self.root)
+        if not root_hwnd:
+            return False
+
+        own_pid = os.getpid()
+        dwin_hwnd = 0
+        if self._expanded and self._expanded_built and self._details_win is not None:
+            try:
+                if self._details_win.winfo_exists() and self._details_win.state() != "withdrawn":
+                    dwin_hwnd = _resolve_tk_toplevel_hwnd(self._details_win)
+            except tk.TclError:
+                dwin_hwnd = 0
+
+        aux_hwnds_raw: List[int] = []
+        for aux_attr in ("_detail_win", "_slots_win", "_settings_win"):
+            aux = getattr(self, aux_attr, None)
+            if aux is None or getattr(aux, "_closed", False):
+                continue
+            aux_tk = getattr(aux, "win", None)
+            if aux_tk is None:
+                continue
+            # Never query Tk's single-arg `attributes("-topmost")` here: Windows Tk 8.6 re-raises
+            # the window via SetWindowPos on read and flips multi-modal stacking order!
+            want_top = True
+            if aux_attr == "_settings_win":
+                tm_var = getattr(aux, "_var_topmost", None)
+                if tm_var is not None:
+                    try:
+                        want_top = bool(tm_var.get())
+                    except tk.TclError:
+                        want_top = self._effective_topmost
+                else:
+                    want_top = self._effective_topmost
+            if not want_top:
+                continue
+            try:
+                if aux_tk.winfo_exists() and aux_tk.state() != "withdrawn":
+                    ah = _resolve_tk_toplevel_hwnd(aux_tk)
+                    if ah and ah not in aux_hwnds_raw:
+                        aux_hwnds_raw.append(ah)
+            except tk.TclError:
+                continue
+        aux_hwnds = _sort_win32_hwnds_bottom_to_top(aux_hwnds_raw)
+
+        tip_hwnd = 0
+        tip_win = getattr(self, "_tooltip_win", None)
+        if tip_win is not None:
+            try:
+                if tip_win.winfo_exists() and tip_win.state() != "withdrawn":
+                    tip_hwnd = _resolve_tk_toplevel_hwnd(tip_win)
+            except tk.TclError:
+                tip_hwnd = 0
+
+        # Always run read-only health check (even on force=True) so fallback pulse & circuit breaker stay exact
+        needs_root, reason_root, blocker_root = _check_win32_topmost_health(root_hwnd, own_pid=own_pid)
+        needs_det, reason_det, blocker_det = (False, "ok", 0)
+        if dwin_hwnd:
+            needs_det, reason_det, blocker_det = _check_win32_topmost_health(dwin_hwnd, own_pid=own_pid)
+
+        aux_unhealthy: List[Tuple[int, str, int]] = []
+        blocker_aux = 0
+        for ah in aux_hwnds:
+            a_needs, a_reason, a_blocker = _check_win32_topmost_health(ah, own_pid=own_pid)
+            if a_needs:
+                aux_unhealthy.append((ah, a_reason, a_blocker))
+                if not blocker_aux and a_blocker:
+                    blocker_aux = a_blocker
+
+        needs_tip = False
+        if tip_hwnd:
+            needs_tip, _, _ = _check_win32_topmost_health(tip_hwnd, own_pid=own_pid)
+
+        if not force and not needs_root and not needs_det and not aux_unhealthy and not needs_tip:
+            self._topmost_blocker_hwnd = 0
+            self._topmost_blocker_fails = 0
+            return False
+
+        blocker_hwnd = blocker_root or blocker_det or blocker_aux
+        has_exstyle_loss = (
+            reason_root == "exstyle_lost"
+            or reason_det == "exstyle_lost"
+            or any(r == "exstyle_lost" for _, r, _ in aux_unhealthy)
+        )
+        if (not force) and blocker_hwnd and not has_exstyle_loss:
+            if blocker_hwnd == self._topmost_blocker_hwnd and self._topmost_blocker_fails >= 2:
+                u32 = _get_win32_user32()
+                if u32 is not None:
+                    bh = wintypes.HWND(blocker_hwnd)
+                    try:
+                        if u32.IsWindow(bh) and u32.IsWindowVisible(bh) and not u32.IsIconic(bh):
+                            return False
+                    except Exception:
+                        pass
+                self._topmost_blocker_hwnd = 0
+                self._topmost_blocker_fails = 0
+            elif blocker_hwnd != self._topmost_blocker_hwnd:
+                self._topmost_blocker_hwnd = 0
+                self._topmost_blocker_fails = 0
+
+        def _recover_hwnd(h: int, insert_after: int, allow_pulse_fallback: bool) -> bool:
+            res = _enforce_win32_topmost_noactivate(h, insert_after=insert_after, pulse_reset=False)
+            if allow_pulse_fallback:
+                still_bad, still_reason, _ = _check_win32_topmost_health(h, own_pid=own_pid)
+                if still_bad and still_reason == "behind_non_topmost":
+                    res = _enforce_win32_topmost_noactivate(h, insert_after=insert_after, pulse_reset=True)
+            return res
+
+        # 1) Recover open topmost modals ONLY when at least one modal is unhealthy (preserving bottom -> top Z-order)
+        if aux_unhealthy:
+            aux_reason_map = {ah: r for ah, r, _ in aux_unhealthy}
+            for ah in aux_hwnds:
+                _recover_hwnd(ah, _HWND_TOPMOST, aux_reason_map.get(ah) == "behind_non_topmost")
+            if tip_hwnd:
+                _enforce_win32_topmost_noactivate(tip_hwnd, insert_after=_HWND_TOPMOST, pulse_reset=False)
+        elif needs_tip and tip_hwnd:
+            _enforce_win32_topmost_noactivate(tip_hwnd, insert_after=_HWND_TOPMOST, pulse_reset=False)
+
+        # 2) Anchor root directly below the lowest visible topmost modal (or tooltip) so modals are NEVER covered
+        root_insert_after = _HWND_TOPMOST
+        if aux_hwnds and _is_win32_window_topmost(aux_hwnds[0]):
+            root_insert_after = aux_hwnds[0]
+        elif tip_hwnd and _is_win32_window_topmost(tip_hwnd):
+            root_insert_after = tip_hwnd
+
+        ok = True
+        if force or needs_root or (needs_det and not _is_win32_window_topmost(root_hwnd)):
+            ok = _recover_hwnd(root_hwnd, root_insert_after, reason_root == "behind_non_topmost")
+        if dwin_hwnd and (force or needs_det or needs_root):
+            dwin_after = root_hwnd if _is_win32_window_topmost(root_hwnd) else _HWND_TOPMOST
+            d_ok = _recover_hwnd(dwin_hwnd, dwin_after, reason_det == "behind_non_topmost")
+            if not (force or needs_root):
+                ok = d_ok
+
+        # 3) Update blocker circuit breaker when a behind_non_topmost attempt failed to move past the same blocker
+        if blocker_hwnd:
+            check_h = root_hwnd if blocker_root else (dwin_hwnd if blocker_det else (aux_unhealthy[0][0] if aux_unhealthy else root_hwnd))
+            post_bad, post_reason, post_blocker = _check_win32_topmost_health(check_h, own_pid=own_pid)
+            if post_bad and post_reason == "behind_non_topmost" and post_blocker == blocker_hwnd:
+                if self._topmost_blocker_hwnd == blocker_hwnd:
+                    self._topmost_blocker_fails += 1
+                else:
+                    self._topmost_blocker_hwnd = blocker_hwnd
+                    self._topmost_blocker_fails = 1
+            else:
+                self._topmost_blocker_hwnd = 0
+                self._topmost_blocker_fails = 0
+        else:
+            self._topmost_blocker_hwnd = 0
+            self._topmost_blocker_fails = 0
+
+        self._last_topmost_enforce_ts = now_m
+        return ok
 
     # ------------------------------------------------------------------ Actions
     def dispatch_to_ui(self, fn: Callable[[], None]) -> None:
@@ -1465,10 +2149,17 @@ class AntigravityCapsuleApp:
             return
         self._visible = True
         self.root.deiconify()
-        self.root.attributes("-topmost", bool(self.config["topmost"]))
-        self.root.lift()
+        if not self._is_settings_topmost_preview_active():
+            self._effective_topmost = bool(self.config["topmost"])
+        self._apply_effective_topmost_state(self._effective_topmost, enforce_zorder=False)
+        prev_enforce_ts = self._last_topmost_enforce_ts
         self._clamp_window_to_screen()
         self._apply_dwm_rounding()
+        if self._effective_topmost:
+            if self._last_topmost_enforce_ts == prev_enforce_ts:
+                self._ensure_topmost_zorder(force=True)
+        else:
+            self._lift_open_aux_windows()
 
     def _save_config_patch(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         """Persist only changed keys via ConfigStore.save_patch (with disk-merge fallback)."""
@@ -1522,6 +2213,7 @@ class AntigravityCapsuleApp:
             except Exception:
                 pass
             self._restore_window_alpha_from_config()
+            self._apply_effective_topmost_state(bool(self.config.get("topmost", True)), enforce_zorder=self._visible)
 
     def hide_window(self) -> None:
         if self._closing:
@@ -1582,6 +2274,8 @@ class AntigravityCapsuleApp:
             self._clamp_window_to_screen()
             self._apply_dwm_rounding()
             self.root.update_idletasks()
+            if self._effective_topmost:
+                self._ensure_topmost_zorder(force=True)
             if self._latest_snapshot is not None:
                 self.render_snapshot(self._latest_snapshot)
         except tk.TclError:
@@ -1621,17 +2315,13 @@ class AntigravityCapsuleApp:
     def toggle_topmost(self) -> None:
         new_val = not bool(self.config["topmost"])
         self._save_config_patch({"topmost": new_val})
-        self._var_topmost.set(bool(self.config["topmost"]))
-        self.root.attributes("-topmost", bool(self.config["topmost"]))
-        if self._details_win is not None:
-            try:
-                self._details_win.attributes("-topmost", bool(self.config["topmost"]))
-            except tk.TclError:
-                pass
+        eff = bool(self.config["topmost"])
+        self._var_topmost.set(eff)
         if self._settings_win is not None and not getattr(self._settings_win, "_closed", False):
             sync_tm = getattr(self._settings_win, "sync_topmost", None)
             if callable(sync_tm):
-                sync_tm(bool(self.config["topmost"]))
+                sync_tm(eff)
+        self._apply_effective_topmost_state(eff, enforce_zorder=True)
         self._sync_action_button_labels()
         if self.tray is not None:
             self.tray.refresh_menu()
@@ -1684,18 +2374,7 @@ class AntigravityCapsuleApp:
     def _preview_window_topmost(self, topmost: bool) -> None:
         if self._closing:
             return
-        val = bool(topmost)
-        try:
-            if self.root.winfo_exists():
-                self.root.attributes("-topmost", val)
-        except tk.TclError:
-            pass
-        if self._details_win is not None:
-            try:
-                if self._details_win.winfo_exists():
-                    self._details_win.attributes("-topmost", val)
-            except tk.TclError:
-                pass
+        self._apply_effective_topmost_state(bool(topmost), enforce_zorder=True)
 
     def _flush_aux_drag_deferred_updates(self) -> None:
         if self._closing or self._is_any_window_dragging():
@@ -1708,6 +2387,8 @@ class AntigravityCapsuleApp:
         self._pending_drag_snapshot = None
         if pending_snap is not None:
             self.render_snapshot(pending_snap)
+        if self._effective_topmost and not self._closing:
+            self._ensure_topmost_zorder(force=False)
 
     def _on_aux_window_drag_state(self, active: bool) -> None:
         if self._closing:
@@ -1768,17 +2449,7 @@ class AntigravityCapsuleApp:
         # Sync alpha (root & detached details window with +0.03 offset) & topmost
         self._restore_window_alpha_from_config()
         topmost = bool(self.config.get("topmost", True))
-        try:
-            if self.root.winfo_exists():
-                self.root.attributes("-topmost", topmost)
-        except tk.TclError:
-            pass
-        if self._details_win is not None:
-            try:
-                if self._details_win.winfo_exists():
-                    self._details_win.attributes("-topmost", topmost)
-            except tk.TclError:
-                pass
+        self._apply_effective_topmost_state(topmost, enforce_zorder=True)
 
         # Sync all Tk menu variables & view controls
         self._var_topmost.set(topmost)
@@ -1904,7 +2575,8 @@ class AntigravityCapsuleApp:
         if self._closing or self._slots_cleaning_busy:
             return
         if self.engine.read_only:
-            messagebox.showwarning(
+            self._run_guarded_messagebox(
+                messagebox.showwarning,
                 "只读模式禁止清理",
                 "当前监控以 --readonly 严格只读模式运行，已禁止执行任何本地文件清理操作。",
                 parent=self.root,
@@ -1919,7 +2591,7 @@ class AntigravityCapsuleApp:
                 self.dispatch_to_ui(
                     lambda: (
                         self._set_slots_clean_btn("清理", self.theme["btn_text"]),
-                        messagebox.showwarning("盘点失败", str(exc), parent=self.root),
+                        self._run_guarded_messagebox(messagebox.showwarning, "盘点失败", str(exc), parent=self.root),
                     )
                     if not self._closing
                     else None
@@ -1932,7 +2604,8 @@ class AntigravityCapsuleApp:
                 self._set_slots_clean_btn("清理", self.theme["btn_text"])
                 protect_min = max(30, int(self.config.get("slot_protect_age_min", 120)))
                 if not inv.summary_db_ok:
-                    messagebox.showwarning(
+                    self._run_guarded_messagebox(
+                        messagebox.showwarning,
                         "无法执行安全清理",
                         f"未能读取本地 conversation_summaries.db（{inv.summary_db_error or '文件不可读'}），为保护主对话已中止清理。",
                         parent=self.root,
@@ -1952,7 +2625,8 @@ class AntigravityCapsuleApp:
                     "delete": "直接删除",
                 }
                 mode_desc = mode_map.get(str(self.config.get("slot_clean_mode", "recycle")), "移入 Windows 系统回收站")
-                ok = messagebox.askyesno(
+                ok = self._run_guarded_messagebox(
+                    messagebox.askyesno,
                     "确认清理历史子代理",
                     (
                         f"准备安全清理 {inv.cleanable_sub_count} 条已结束老旧子代理（超过 {protect_min} 分钟，约 {format_bytes_human(inv.cleanable_bytes)}）。\n\n"
@@ -2158,13 +2832,17 @@ class AntigravityCapsuleApp:
         menu.add_separator()
         all_mark = "● " if eff_cur_view == "__all__" else "   "
         menu.add_command(label=f"{all_mark}全机合并视角", command=lambda: self.set_view_account("__all__"))
+        self._popup_guard_depth += 1
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
+            self._popup_guard_depth = max(0, self._popup_guard_depth - 1)
             try:
                 menu.grab_release()
             except tk.TclError:
                 pass
+            if self._effective_topmost and not self._closing:
+                self._ensure_topmost_zorder(force=False)
             try:
                 self.root.after(500, lambda m=menu: m.destroy() if m.winfo_exists() else None)
             except tk.TclError:
@@ -4133,6 +4811,8 @@ class AntigravityCapsuleApp:
                         parts.append(cid[:6])
                 summ = str(getattr(ev, "summary", "") or "").strip()
                 if summ:
+                    summ = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", summ).strip()
+                if summ:
                     parts.append(summ)
                 row_txt = f"  [{hms}] {' · '.join(parts)}" if parts else f"  [{hms}] {cat_title}"
                 if cat == "timeout" and bool(getattr(ev, "is_heavy_media_timeout", False)):
@@ -4349,13 +5029,17 @@ class AntigravityCapsuleApp:
                 menu.add_command(label=f"📌 聚焦 {short_id} 到主面板", command=lambda cid=conv_id: self.set_pinned_conversation(cid))
         menu.add_separator()
         menu.add_command(label="打开监控主菜单...", command=lambda e=event: self._show_context_menu(e))
+        self._popup_guard_depth += 1
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
+            self._popup_guard_depth = max(0, self._popup_guard_depth - 1)
             try:
                 menu.grab_release()
             except tk.TclError:
                 pass
+            if self._effective_topmost and not self._closing:
+                self._ensure_topmost_zorder(force=False)
             try:
                 self.root.after(500, lambda m=menu: m.destroy() if m.winfo_exists() else None)
             except tk.TclError:
@@ -4989,6 +5673,13 @@ class AntigravityCapsuleApp:
                 self.render_snapshot(snap)
         except queue.Empty:
             pass
+        now_m = time.monotonic()
+        if (now_m - self._last_topmost_check_ts) >= 1.5:
+            self._last_topmost_check_ts = now_m
+            try:
+                self._ensure_topmost_zorder(force=False)
+            except Exception:
+                pass
         aid = self.root.after(250, self._ui_drain_tick)
         self._after_ids.append(aid)
         if len(self._after_ids) > 16:
