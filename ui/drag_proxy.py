@@ -453,8 +453,11 @@ class LightweightProxyDragger:
 
         topmost = True
         try:
-            topmost = bool(self._win.attributes("-topmost"))
-        except tk.TclError:
+            from ui.win32_topmost import _is_win32_window_topmost
+
+            orig_h = resolve_root_hwnd(self._win)
+            topmost = bool(_is_win32_window_topmost(orig_h)) if orig_h else True
+        except Exception:
             topmost = True
 
         self._proxy_swapping = True

@@ -52,6 +52,7 @@ except ImportError:
     FRESHNESS_RESCUE_WINDOW_SEC = 90
 
 from ui.drag_proxy import LightweightProxyDragger, resolve_root_hwnd
+from ui.themes import is_light_theme
 
 _DATACLASS_SLOTS: Dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10) else {}
 
@@ -260,13 +261,13 @@ def _model_band_color(model_name: str, theme: Dict[str, str]) -> str:
     if "neon" in low:
         return theme["cyan"]
     if "carbon" in low:
-        return "#F59E0B"
+        return theme["orange"]
     if "argon" in low:
         return theme["pink_accent"]
     if "hydrogen" in low:
         return theme["green"]
     if any(k in low for k in ("opus", "sonnet", "fable", "claude", "gpt")):
-        return "#FB923C"
+        return "#C2410C" if is_light_theme(theme) else "#FB923C"
     return theme["text_muted"]
 
 
@@ -572,6 +573,8 @@ class ConversationDetailWindow:
         self._outer.configure(bg=t["border"])
         self._surface.configure(bg=t["panel_bg"])
         self._hdr.configure(bg=t["panel_bg"])
+        if hasattr(self, "_lbl_role"):
+            self._lbl_role.configure(bg=t["btn_hover"], fg=t["cyan"])
         self._lbl_title.configure(bg=t["panel_bg"], fg=t["text_primary"])
         self._lbl_sub.configure(bg=t["panel_bg"], fg=t["text_secondary"])
         self._btn_close.configure(bg=t["panel_bg"], fg=t["text_secondary"])

@@ -5,14 +5,33 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "theme": "midnight_blue",
+    "accent_color": "",
+    "wallpaper_source": "none",
+    "wallpaper_preset": "summer_sky",
+    "wallpaper_path": "",
+    "wallpaper_mode": "banner",
+    "wallpaper_blur": 4,
+    "wallpaper_dim": 52,
+    "wallpaper_anchor": "top",
+    "wallpaper_tint_cards": True,
+    "border_style": "soft",
+    "ui_density": "normal",
+    "custom_subtitle": "",
+    "bar_show_tps": True,
+    "bar_show_freshness": True,
+    "bar_show_account": True,
+    "bar_show_steps": True,
     "poll_interval_ms": 2500,
     "freshness_window_sec": 210,
     "idle_rewarm_sec": 210,
@@ -45,10 +64,46 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "update_ignored_version": "",
 }
 
-VALID_THEMES = ("midnight_blue", "obsidian_dark")
+VALID_THEMES = (
+    "midnight_blue",
+    "obsidian_dark",
+    "sakura_dusk",
+    "emerald_mist",
+    "amber_espresso",
+    "cyber_slate",
+    "nordic_frost",
+    "peach_blossom",
+)
+VALID_WALLPAPER_SOURCES = ("none", "preset", "file")
+VALID_WALLPAPER_PRESETS = ("summer_sky", "starlight_aurora", "sakura_wash", "atelier_grid")
+VALID_WALLPAPER_MODES = ("banner", "showcase", "backdrop")
+VALID_WALLPAPER_ANCHORS = ("top", "center", "bottom")
+VALID_BORDER_STYLES = ("soft", "accent", "minimal")
+VALID_UI_DENSITIES = ("compact", "normal", "relaxed")
 VALID_CONV_FILTERS = ("main", "subagent", "all")
 VALID_SLOT_CLEAN_MODES = ("recycle", "archive", "delete")
 VALID_UPDATE_MODES = ("download", "auto_restart", "notify")
+
+# Keys safe to export/import when sharing appearance presets with friends (never leaks local paths/accounts)
+APPEARANCE_PRESET_KEYS: Tuple[str, ...] = (
+    "theme",
+    "accent_color",
+    "window_alpha",
+    "wallpaper_source",
+    "wallpaper_preset",
+    "wallpaper_mode",
+    "wallpaper_blur",
+    "wallpaper_dim",
+    "wallpaper_anchor",
+    "wallpaper_tint_cards",
+    "border_style",
+    "ui_density",
+    "custom_subtitle",
+    "bar_show_tps",
+    "bar_show_freshness",
+    "bar_show_account",
+    "bar_show_steps",
+)
 
 
 def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
@@ -78,6 +133,61 @@ def _clamp_float(value: Any, default: float, low: float, high: float) -> float:
     return max(low, min(high, num))
 
 
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    return default
+
+
+def _sanitize_hex_color(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if s and not s.startswith("#") and len(s) == 6:
+        s = "#" + s
+    return s.upper() if _HEX_COLOR_RE.match(s) else ""
+
+
+def export_appearance_preset(cfg: Dict[str, Any], *, include_local_wallpaper_path: bool = False) -> Dict[str, Any]:
+    """Build a portable, privacy-safe appearance preset JSON payload for sharing."""
+    clean = sanitize_config(cfg)
+    out: Dict[str, Any] = {"preset_schema": "antigravity-monitor-appearance-v1"}
+    for k in APPEARANCE_PRESET_KEYS:
+        out[k] = clean[k]
+    if clean["wallpaper_source"] == "file":
+        if include_local_wallpaper_path and clean["wallpaper_path"]:
+            out["wallpaper_path"] = clean["wallpaper_path"]
+        else:
+            # Portable export never leaks personal machine file paths; fall back to preset on import
+            out["wallpaper_source"] = "preset"
+    return out
+
+
+def parse_appearance_preset(raw: Any) -> Dict[str, Any]:
+    """Extract only safe portable appearance keys from an imported preset dict (never trusts external local paths)."""
+    if not isinstance(raw, dict):
+        raise ValueError("预设文件格式无效，应为 JSON 对象")
+    sanitized_full = sanitize_config(raw)
+    patch: Dict[str, Any] = {}
+    for k in APPEARANCE_PRESET_KEYS:
+        if k in raw:
+            patch[k] = sanitized_full[k]
+    # Security: portable presets never inject local filesystem paths; downgrade "file" source cleanly to "preset"
+    if patch.get("wallpaper_source") == "file":
+        patch["wallpaper_source"] = "preset"
+    if not patch:
+        raise ValueError("预设文件中未找到有效的外观配置项")
+    return patch
+
+
 def sanitize_config(raw: Dict[str, Any] | None) -> Dict[str, Any]:
     """Merge arbitrary config dict with defaults and validate value ranges."""
     cfg = deepcopy(DEFAULT_CONFIG)
@@ -87,6 +197,42 @@ def sanitize_config(raw: Dict[str, Any] | None) -> Dict[str, Any]:
     theme = raw.get("theme")
     if theme in VALID_THEMES:
         cfg["theme"] = theme
+
+    cfg["accent_color"] = _sanitize_hex_color(raw.get("accent_color"))
+
+    wp_source = raw.get("wallpaper_source")
+    if wp_source in VALID_WALLPAPER_SOURCES:
+        cfg["wallpaper_source"] = wp_source
+    wp_preset = raw.get("wallpaper_preset")
+    if wp_preset in VALID_WALLPAPER_PRESETS:
+        cfg["wallpaper_preset"] = wp_preset
+    wp_path = raw.get("wallpaper_path")
+    cfg["wallpaper_path"] = str(wp_path).strip()[:512] if isinstance(wp_path, str) else ""
+    wp_mode = raw.get("wallpaper_mode")
+    if wp_mode in VALID_WALLPAPER_MODES:
+        cfg["wallpaper_mode"] = wp_mode
+    cfg["wallpaper_blur"] = _clamp_int(raw.get("wallpaper_blur"), 4, 0, 16)
+    cfg["wallpaper_dim"] = _clamp_int(raw.get("wallpaper_dim"), 52, 15, 88)
+    wp_anchor = raw.get("wallpaper_anchor")
+    if wp_anchor in VALID_WALLPAPER_ANCHORS:
+        cfg["wallpaper_anchor"] = wp_anchor
+    cfg["wallpaper_tint_cards"] = _as_bool(raw.get("wallpaper_tint_cards", True), True)
+
+    border_style = raw.get("border_style")
+    if border_style in VALID_BORDER_STYLES:
+        cfg["border_style"] = border_style
+    ui_density = raw.get("ui_density")
+    if ui_density in VALID_UI_DENSITIES:
+        cfg["ui_density"] = ui_density
+    raw_sub = raw.get("custom_subtitle")
+    if isinstance(raw_sub, str):
+        cleaned_sub = " ".join(raw_sub.replace("\r", " ").replace("\n", " ").split())
+        cfg["custom_subtitle"] = cleaned_sub[:28]
+
+    cfg["bar_show_tps"] = _as_bool(raw.get("bar_show_tps", True), True)
+    cfg["bar_show_freshness"] = _as_bool(raw.get("bar_show_freshness", True), True)
+    cfg["bar_show_account"] = _as_bool(raw.get("bar_show_account", True), True)
+    cfg["bar_show_steps"] = _as_bool(raw.get("bar_show_steps", True), True)
 
     cfg["poll_interval_ms"] = _clamp_int(raw.get("poll_interval_ms"), 2500, 1000, 30000)
     cfg["freshness_window_sec"] = _clamp_int(raw.get("freshness_window_sec"), 210, 60, 900)

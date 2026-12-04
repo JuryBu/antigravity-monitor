@@ -1,8 +1,8 @@
 {
-  "version": "7.3.6",
+  "version": "7.4.0",
   "channel": "main",
   "released_at": "2026-12-04",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "接入conversation_summaries.db作为主/子对话归属与标题解析的权威真源（支持WAL实时增量感知），彻底修复新版invoke_subagent子代理被错认为主对话并显示「未命名对话」及误占大上下文保鲜的问题；同步为子代理列表与悬停提示补充所属主对话与角色展示，并补齐自动命名主对话的摘要库标题兜底"
+  "summary": "架构优雅模块化重构（1.15万行引擎拆为 core/monitor/ 子包+330行薄门面，5.8千行界面拆为 ui/win32_topmost.py 与 ui/capsule/ 子包+256行薄门面，100%向后兼容）；新增8套高对比深浅精选主题、自定义点缀色与壁纸智能取色、Pillow壁纸引擎（4款零资产艺术壁纸+本地选图+横幅/顶窗赏图/全幅柔焦3模式）、顶栏模块与视觉密度定制、独立外观工作室弹窗及去隐私一键预设分享"
 }

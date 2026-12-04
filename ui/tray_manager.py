@@ -15,7 +15,7 @@ import pystray
 from PIL import Image
 
 from ui.icon_builder import build_tray_icon
-from ui.themes import THEMES
+from ui.themes import THEMES, THEME_ORDER
 
 
 class TrayManager:
@@ -68,24 +68,33 @@ class TrayManager:
                 self._invoke("toggle_expand"),
             ),
             pystray.MenuItem(
+                "外观与壁纸工作室…",
+                self._invoke("open_appearance"),
+            ),
+            pystray.MenuItem(
                 "参数设置",
                 self._invoke("open_settings"),
             ),
             pystray.MenuItem(
                 "界面主题",
                 pystray.Menu(
-                    pystray.MenuItem(
-                        THEMES["midnight_blue"]["display_name"],
-                        self._invoke("theme_midnight"),
-                        checked=lambda _item: self._getters["theme"]() == "midnight_blue",
-                        radio=True,
-                    ),
-                    pystray.MenuItem(
-                        THEMES["obsidian_dark"]["display_name"],
-                        self._invoke("theme_obsidian"),
-                        checked=lambda _item: self._getters["theme"]() == "obsidian_dark",
-                        radio=True,
-                    ),
+                    *[
+                        pystray.MenuItem(
+                            THEMES[tkey]["display_name"],
+                            self._invoke(
+                                "theme_midnight"
+                                if tkey == "midnight_blue" and "theme_midnight" in self._callbacks and f"theme_{tkey}" not in self._callbacks
+                                else (
+                                    "theme_obsidian"
+                                    if tkey == "obsidian_dark" and "theme_obsidian" in self._callbacks and f"theme_{tkey}" not in self._callbacks
+                                    else f"theme_{tkey}"
+                                )
+                            ),
+                            checked=(lambda _item, k=tkey: self._getters["theme"]() == k),
+                            radio=True,
+                        )
+                        for tkey in THEME_ORDER
+                    ]
                 ),
             ),
             pystray.Menu.SEPARATOR,

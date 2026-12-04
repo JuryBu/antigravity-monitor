@@ -8,6 +8,7 @@ from tkinter import filedialog
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ui.drag_proxy import LightweightProxyDragger, resolve_root_hwnd
+from ui.themes import THEMES
 
 UI_FONT = "Microsoft YaHei UI"
 MONO_FONT = "Consolas"
@@ -76,6 +77,7 @@ class MonitorSettingsWindow:
         on_preview_topmost: Optional[Callable[[bool], None]] = None,
         on_drag_state_changed: Optional[Callable[[bool], None]] = None,
         on_closed: Optional[Callable[[], None]] = None,
+        on_open_appearance: Optional[Callable[[], None]] = None,
         apply_rounding_fn: Optional[Callable[[int], None]] = None,
         screen_bounds_fn: Optional[Callable[[tk.Tk], Tuple[int, int, int, int]]] = None,
     ) -> None:
@@ -88,6 +90,7 @@ class MonitorSettingsWindow:
         self._on_preview_topmost = on_preview_topmost
         self._on_drag_state_changed = on_drag_state_changed
         self._on_closed = on_closed
+        self._on_open_appearance = on_open_appearance
         self._apply_rounding_fn = apply_rounding_fn
         self._screen_bounds_fn = screen_bounds_fn
 
@@ -304,19 +307,30 @@ class MonitorSettingsWindow:
         th_wrap.grid(row=2, column=1, columnspan=2, sticky="e", pady=(0, 5))
         self._sub_frames.append(th_wrap)
         for idx_t, (key, txt) in enumerate(_THEME_OPTIONS):
-            btn = tk.Label(th_wrap, text=txt, font=(UI_FONT, 8), padx=8, pady=2, cursor="hand2")
+            btn = tk.Label(th_wrap, text=txt, font=(UI_FONT, 8), padx=7, pady=2, cursor="hand2")
             btn.pack(side="left", padx=(4 if idx_t > 0 else 0, 0))
             btn.bind("<Button-1>", lambda _e, k=key: self._select_theme_option(k))
             self._theme_btns[key] = btn
+        self._btn_open_appearance: Optional[tk.Label] = None
+        if callable(self._on_open_appearance):
+            self._btn_open_appearance = tk.Label(
+                th_wrap,
+                text="🎨 壁纸/更多…",
+                font=(UI_FONT, 8),
+                padx=6,
+                pady=2,
+                cursor="hand2",
+                highlightthickness=1,
+            )
+            self._btn_open_appearance.pack(side="left", padx=(4, 0))
+            self._btn_open_appearance.bind("<Button-1>", lambda _e: self._open_appearance_studio())
+            self._small_btns.append(self._btn_open_appearance)
 
-        lbl_p = tk.Label(c1, text="采样刷新间隔 (1.0–30.0)", font=(UI_FONT, 8), anchor="w")
+        lbl_p = tk.Label(c1, text="采样刷新间隔 (秒，1.0–30.0)", font=(UI_FONT, 8), anchor="w")
         lbl_p.grid(row=3, column=0, sticky="w", pady=(0, 5))
         self._field_labels.append(lbl_p)
         self._ent_poll = self._make_entry(c1, self._var_poll_sec, width=7)
-        self._ent_poll.grid(row=3, column=1, sticky="e", pady=(0, 5))
-        lbl_pu = tk.Label(c1, text="秒", font=(UI_FONT, 8), width=4, anchor="w")
-        lbl_pu.grid(row=3, column=2, sticky="w", padx=(4, 0), pady=(0, 5))
-        self._field_labels.append(lbl_pu)
+        self._ent_poll.grid(row=3, column=1, columnspan=2, sticky="e", pady=(0, 5))
 
         self._make_checkbox(c1, "窗口始终置顶", self._var_topmost, command=self._on_topmost_toggled).grid(
             row=4, column=0, sticky="w", pady=(2, 2)
@@ -377,14 +391,11 @@ class MonitorSettingsWindow:
         lbl_tpsu.grid(row=4, column=2, sticky="w", padx=(4, 0), pady=(0, 5))
         self._field_labels.append(lbl_tpsu)
 
-        lbl_ttft = tk.Label(c2, text="首字等待偏慢基线 (默认 45)", font=(UI_FONT, 8), anchor="w")
+        lbl_ttft = tk.Label(c2, text="首字等待偏慢基线 (秒，默认 45)", font=(UI_FONT, 8), anchor="w")
         lbl_ttft.grid(row=5, column=0, sticky="w")
         self._field_labels.append(lbl_ttft)
         self._ent_slow_ttft = self._make_entry(c2, self._var_slow_ttft, width=7)
-        self._ent_slow_ttft.grid(row=5, column=1, sticky="e")
-        lbl_ttftu = tk.Label(c2, text="秒", font=(UI_FONT, 8), width=5, anchor="w")
-        lbl_ttftu.grid(row=5, column=2, sticky="w", padx=(4, 0))
-        self._field_labels.append(lbl_ttftu)
+        self._ent_slow_ttft.grid(row=5, column=1, columnspan=2, sticky="e")
 
         # --- Group 3: 本地会话清理 (flat 3-column grid; keep total widget count < 70) ---
         c3 = self._make_card(self._grid_wrap, 1, 0, "🧹 本地会话清理", cols=3)
@@ -520,7 +531,7 @@ class MonitorSettingsWindow:
         self._initial_alpha = alpha
 
         theme_key = str(cfg.get("theme", "midnight_blue") or "midnight_blue")
-        if theme_key not in ("midnight_blue", "obsidian_dark"):
+        if theme_key not in THEMES:
             theme_key = "midnight_blue"
         self._initial_theme = theme_key
 
@@ -606,6 +617,30 @@ class MonitorSettingsWindow:
         except tk.TclError:
             pass
 
+    def sync_appearance_from_config(self, cfg: Dict[str, Any]) -> None:
+        """Keep settings form alpha/theme aligned when saved from Appearance Studio while Settings is open."""
+        if self._closed or not isinstance(cfg, dict):
+            return
+        alpha = max(0.72, min(1.0, float(cfg.get("window_alpha", self._initial_alpha) or self._initial_alpha)))
+        theme_key = str(cfg.get("theme", self._initial_theme) or self._initial_theme)
+        if theme_key not in THEMES:
+            theme_key = "midnight_blue"
+        self._initial_alpha = alpha
+        self._initial_theme = theme_key
+        self._preview_dirty = False
+        self._theme_preview_dirty = False
+        self._loading_form = True
+        try:
+            pct = max(72, min(100, int(round(alpha * 100.0))))
+            self._var_alpha_pct.set(pct)
+            self._lbl_alpha_val.configure(text=f"{pct}%")
+            self._var_theme.set(theme_key)
+        except tk.TclError:
+            pass
+        finally:
+            self._loading_form = False
+        self._refresh_option_pills()
+
     def _on_alpha_slider_changed(self, raw_val: Any) -> None:
         try:
             pct = max(72, min(100, int(round(float(raw_val)))))
@@ -636,6 +671,14 @@ class MonitorSettingsWindow:
                 self._on_preview_topmost(val)
             except Exception:
                 pass
+
+    def _open_appearance_studio(self) -> None:
+        if self._closed or self._on_open_appearance is None:
+            return
+        try:
+            self._on_open_appearance()
+        except Exception:
+            pass
 
     def _select_theme_option(self, key: str) -> None:
         if key in self._theme_btns:
@@ -758,7 +801,7 @@ class MonitorSettingsWindow:
             slot_cap = 0 if raw_cap_val <= 0 else max(100, raw_cap_val)
 
         theme_val = self._var_theme.get()
-        if theme_val not in ("midnight_blue", "obsidian_dark"):
+        if theme_val not in THEMES:
             theme_val = "midnight_blue"
         clean_mode = self._var_slot_clean_mode.get()
         if clean_mode not in ("recycle", "archive", "delete"):
@@ -1078,6 +1121,7 @@ class MonitorSettingsWindow:
 
         cb = self._on_closed
         self._on_closed = None
+        self._on_open_appearance = None
         self._get_config = None  # type: ignore[assignment]
         self._on_save_patch = None  # type: ignore[assignment]
         self._on_preview_alpha = None

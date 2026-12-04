@@ -955,6 +955,23 @@ class UpdateManager:
             for req_rel in REQUIRED_ARCHIVE_FILES:
                 if not (out_root / Path(req_rel)).is_file():
                     return None
+            # For modular v7.4.0+ archives whose facade imports core.monitor, enforce core subpackage completeness
+            try:
+                lm_head = (out_root / "core" / "log_monitor.py").read_text(encoding="utf-8", errors="ignore")[:8192]
+            except OSError:
+                lm_head = ""
+            if "from core.monitor." in lm_head:
+                for mod_rel in (
+                    "core/monitor/__init__.py",
+                    "core/monitor/engine_poll.py",
+                    "ui/capsule/__init__.py",
+                    "ui/capsule/builder.py",
+                    "ui/win32_topmost.py",
+                    "ui/wallpaper.py",
+                    "ui/appearance_window.py",
+                ):
+                    if not (out_root / Path(mod_rel)).is_file():
+                        return None
             return out_root
 
     def start_background_loop(

@@ -347,8 +347,9 @@ class ConversationSlotsWindow:
         self._status_box.configure(bg=t["card_alt_bg"], highlightbackground=t["border_soft"], highlightcolor=t["border_soft"])
         self._lbl_status.configure(bg=t["card_alt_bg"], fg=t["text_secondary"])
         self._act_row.configure(bg=t["panel_bg"])
-        for btn in self._act_btns.values():
-            btn.configure(bg=t["btn_bg"], fg=t["btn_text"], highlightbackground=t["border_soft"], highlightcolor=t["border_soft"])
+        for k, btn in self._act_btns.items():
+            fg = t["orange"] if (k == "clean" and getattr(self, "_cleaning_busy", False)) else t["btn_text"]
+            btn.configure(bg=t["btn_bg"], fg=fg, highlightbackground=t["border_soft"], highlightcolor=t["border_soft"])
         self._sync_auto_button()
         self._refresh_tab_buttons()
         self._refresh_sort_buttons()
