@@ -2588,6 +2588,134 @@ class TestV730AdaptiveStepsAndJsonIntegration(unittest.TestCase):
             self.assertIn("服务端 503 No capacity", ev_503[0].summary)
             self.assertIn("服务端 503 Unavailable", ev_503[1].summary)
 
+    def test_v736_summary_db_authoritative_subagent_classification_and_title_fallback(self) -> None:
+        """v7.3.6: conversation_summaries.db classifies invoke_subagent sessions cleanly, prevents freshness pollution, and provides title fallback."""
+        import sqlite3
+        from core.config_store import ConfigStore
+        from core.log_monitor import AccountQuotaInfo
+        from ui.capsule_app import AntigravityCapsuleApp
+
+        now = datetime.datetime(2026, 12, 4, 20, 42, 0).timestamp()
+
+        def _iso(dt_sec: float) -> str:
+            return datetime.datetime.fromtimestamp(now + dt_sec, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain = root / "brain"
+            convs = root / "conversations"
+            convs.mkdir(parents=True, exist_ok=True)
+            sum_db = root / "conversation_summaries.db"
+            conn = sqlite3.connect(sum_db)
+            conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, agent_name TEXT)"
+            )
+            cid_main = "f202b8c9-99cd-4035-9a44-ac92685dbaa7"
+            cid_sub_db = "4b927dcb-2c4b-43d6-b78c-5a554522b8da"
+            cid_sub_unflushed = "d4502e65-83b5-406b-96e6-20f44d3875fe"
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                (cid_main, "猫猫云梯核心开发对话", "", 0, ""),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                (cid_sub_db, "", cid_main, 1, "research"),
+            )
+            conn.commit()
+            conn.close()
+
+            # 1) Main conv (no annotations/*.pbtxt -> MUST fall back to conversation_summaries.db title!)
+            main_tr = brain / cid_main / ".system_generated" / "logs" / "transcript.jsonl"
+            main_tr.parent.mkdir(parents=True, exist_ok=True)
+            main_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": _iso(-90), "content": "hi"}),
+                        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": _iso(-60), "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 180000, "output_tokens": 300}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2) invoke_subagent child in DB: ONLY SYSTEM + MODEL lines, NO legacy SUBAGENT/SWARM marker, large 120K ctx
+            sub_tr = brain / cid_sub_db / ".system_generated" / "logs" / "transcript.jsonl"
+            sub_tr.parent.mkdir(parents=True, exist_ok=True)
+            sub_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "created_at": _iso(-40), "content": "Plain task instruction without legacy markers"}),
+                        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": _iso(-20), "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 120000, "output_tokens": 400}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 3) Freshly spawned invoke_subagent NOT yet flushed to summaries DB: detected via SYSTEM_MESSAGE [Message] timestamp=
+            sub2_tr = brain / cid_sub_unflushed / ".system_generated" / "logs" / "transcript.jsonl"
+            sub2_tr.parent.mkdir(parents=True, exist_ok=True)
+            sub2_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "created_at": _iso(-30), "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T12:41:00Z sender=parent content=audit"}),
+                        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": _iso(-10), "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 150000, "output_tokens": 400}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            eng = _make_engine(root, read_only=True)
+            eng._account_cache = AccountQuotaInfo(short_label="be***8", online=True, observed_at=now)
+            eng._last_account_poll = now
+            snap = eng.poll(now_ts=now, force_account=False)
+
+            by_id = {c.conversation_id: c for c in snap.active_conversations}
+            self.assertIn(cid_main, by_id)
+            self.assertIn(cid_sub_db, by_id)
+            self.assertIn(cid_sub_unflushed, by_id)
+
+            c_main = by_id[cid_main]
+            c_sub = by_id[cid_sub_db]
+            c_sub2 = by_id[cid_sub_unflushed]
+            self.assertFalse(c_main.is_subagent)
+            self.assertEqual(c_main.title, "猫猫云梯核心开发对话")
+
+            self.assertTrue(c_sub.is_subagent)
+            self.assertEqual(c_sub.parent_conversation_id, cid_main)
+            self.assertEqual(c_sub.parent_title, "猫猫云梯核心开发对话")
+            self.assertEqual(c_sub.subagent_role, "research")
+
+            self.assertTrue(c_sub2.is_subagent)
+
+            # Subagents MUST NOT hijack large-context freshness (only main conv belongs there!)
+            fresh_ids = [c.conversation_id for c in snap.large_freshness_list]
+            self.assertEqual(fresh_ids, [cid_main])
+            self.assertEqual(snap.min_freshness_title, "猫猫云梯核心开发对话")
+
+            # UI subagent row renders parent provenance instead of "未命名对话"
+            cfg_ui = ConfigStore(root / "cfg.json")
+            app = AntigravityCapsuleApp(root, cfg_ui, eng, enable_tray=False, start_minimized_override=False)
+            try:
+                app.root.withdraw()
+                app.set_expanded(True)
+                app._conv_filter = "subagent"
+                app.render_snapshot(snap)
+                tip_sub = app._build_conv_tooltip_text(c_sub)
+                self.assertIn("子代理[research]", tip_sub)
+                self.assertIn("猫猫云梯核心开发对话", tip_sub)
+                rendered_titles = [
+                    app._conv_rows[i]["title"].cget("text")
+                    for i in range(len(app._conv_row_ids))
+                    if app._conv_row_ids[i] == cid_sub_db
+                ]
+                self.assertTrue(rendered_titles and rendered_titles[0].startswith("子·猫猫云梯"))
+            finally:
+                app.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

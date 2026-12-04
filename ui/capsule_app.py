@@ -4852,6 +4852,17 @@ class AntigravityCapsuleApp:
         delta_s = f" ({format_delta_tokens(conv.latest_context_delta)})" if conv.latest_context_delta != 0 else ""
         total_s = f" · 共 {conv.total_step_count} 步" if getattr(conv, "total_step_count", 0) > 0 else ""
         head_name = f"{conv.title} ({conv.short_id})" if getattr(conv, "title", "") else conv.short_id
+        if getattr(conv, "is_subagent", False) and not getattr(conv, "title", ""):
+            p_title = str(getattr(conv, "parent_title", "") or "").strip()
+            p_id = str(getattr(conv, "parent_conversation_id", "") or "").strip()
+            s_role = str(getattr(conv, "subagent_role", "") or "").strip()
+            role_tag = f"子代理[{s_role}]" if s_role else "子代理"
+            if p_title:
+                head_name = f"{role_tag} · 隶属「{p_title}」({conv.short_id})"
+            elif p_id:
+                head_name = f"{role_tag} · 隶属 {p_id[:6]} ({conv.short_id})"
+            else:
+                head_name = f"{role_tag} ({conv.short_id})"
         if getattr(conv, "is_carryover_preview", False):
             return "\n".join(
                 [
@@ -5329,6 +5340,8 @@ class AntigravityCapsuleApp:
                     conv.conversation_id,
                     is_carry,
                     conv.title,
+                    getattr(conv, "parent_title", ""),
+                    getattr(conv, "subagent_role", ""),
                     conv.model,
                     conv.is_subagent,
                     conv.context_tokens,
@@ -5421,7 +5434,14 @@ class AntigravityCapsuleApp:
                 title_txt = truncate_display_width(conv.title, 16)
                 title_col = t["text_secondary"] if is_carry else (t["cyan"] if is_pinned else t["text_primary"])
             elif conv.is_subagent:
-                title_txt = "子代理"
+                p_title = str(getattr(conv, "parent_title", "") or "").strip()
+                s_role = str(getattr(conv, "subagent_role", "") or "").strip()
+                if p_title:
+                    title_txt = truncate_display_width(f"子·{p_title}", 16)
+                elif s_role:
+                    title_txt = truncate_display_width(f"子代理·{s_role}", 16)
+                else:
+                    title_txt = "子代理"
                 title_col = t["text_muted"]
             else:
                 title_txt = "未命名对话"

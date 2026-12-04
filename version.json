@@ -1,8 +1,8 @@
 {
-  "version": "7.3.5",
+  "version": "7.3.6",
   "channel": "main",
-  "released_at": "2026-11-30",
+  "released_at": "2026-12-04",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "新增无感Win32置顶与Z序看门狗（自动修复Windows/DWM静默剥离WS_EX_TOPMOST或被最大化普通窗口压底，礼让系统/输入法/全屏与第三方置顶层，配备熔断与多模态Z序保持）；同步根治生图工具generate_image与HTTP 429正常配额耗尽被误判为服务端503/T2限流黑洞及日志悬浮明细双时间戳重复问题"
+  "summary": "接入conversation_summaries.db作为主/子对话归属与标题解析的权威真源（支持WAL实时增量感知），彻底修复新版invoke_subagent子代理被错认为主对话并显示「未命名对话」及误占大上下文保鲜的问题；同步为子代理列表与悬停提示补充所属主对话与角色展示，并补齐自动命名主对话的摘要库标题兜底"
 }

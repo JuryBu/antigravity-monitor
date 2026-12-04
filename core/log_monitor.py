@@ -1496,6 +1496,9 @@ class ConversationSummary:
     ttft_avg_sec: Optional[float] = None
     ttft_max_sec: Optional[float] = None
     is_subagent: bool = False
+    parent_conversation_id: str = ""
+    parent_title: str = ""
+    subagent_role: str = ""
     latest_context_delta: int = 0
     total_step_count: int = 0
     title: str = ""
@@ -3595,6 +3598,8 @@ class AntigravityMonitorEngine:
         self._classified_cache: "OrderedDict[str, Tuple[Tuple[Any, ...], List[StepRecord]]]" = OrderedDict()
         self._full_align_cache: "OrderedDict[Tuple[str, Tuple[int, int], int, int], List[Optional[Any]]]" = OrderedDict()
         self._subagent_hint_cache: "OrderedDict[str, Tuple[int, bool]]" = OrderedDict()
+        self._summary_db_meta_stamp: Optional[Tuple[int, int, int, int]] = None
+        self._summary_db_meta_cache: Dict[str, Tuple[bool, str, str, str]] = {}
         self._conv_titles: Dict[str, str] = {}
         self._annotation_title_cache: "OrderedDict[str, Tuple[Tuple[int, int], str]]" = OrderedDict()
         self._vscdb_titles_stamp: Optional[Tuple[int, int]] = None
@@ -3965,7 +3970,111 @@ class AntigravityMonitorEngine:
             self._classified_cache.popitem(last=False)
         return steps
 
+    def _load_summary_db_meta_cached(self) -> Dict[str, Tuple[bool, str, str, str]]:
+        """Read-only WAL-aware cache of conversation_summaries.db metadata.
+
+        Maps ``conv_id -> (is_subagent, title, parent_conversation_id, agent_name)``.
+        Provides the authoritative parent/depth classification for Antigravity 2.x subagents
+        (including invoke_subagent sessions whose transcripts lack legacy SUBAGENT/SWARM markers)
+        and the fallback title for auto-named main conversations without annotations/*.pbtxt.
+        """
+        db_path = getattr(self, "summaries_db_path", None)
+        if db_path is None:
+            return {}
+        try:
+            st = db_path.stat()
+        except OSError:
+            self._summary_db_meta_stamp = None
+            self._summary_db_meta_cache = {}
+            return {}
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wst = wal_path.stat()
+            wal_stamp = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal_stamp = (0, 0)
+        stamp = (st.st_mtime_ns, st.st_size, wal_stamp[0], wal_stamp[1])
+        if self._summary_db_meta_stamp == stamp:
+            return self._summary_db_meta_cache
+
+        conn: Optional[sqlite3.Connection] = None
+        meta: Dict[str, Tuple[bool, str, str, str]] = {}
+        try:
+            resolved = db_path.resolve().as_posix()
+            encoded = urllib.parse.quote(resolved, safe="/:")
+            uri = f"file:///{encoded}?mode=ro" if not encoded.startswith("/") else f"file://{encoded}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            cur = conn.cursor()
+            cols = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+            if "conversation_id" not in cols:
+                self._summary_db_meta_stamp = stamp
+                self._summary_db_meta_cache = {}
+                return {}
+            c_title = "title" if "title" in cols else "''"
+            c_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+            c_depth = "nesting_depth" if "nesting_depth" in cols else "0"
+            c_agent = "agent_name" if "agent_name" in cols else "''"
+            sql = f"SELECT conversation_id, {c_title}, {c_parent}, {c_depth}, {c_agent} FROM conversation_summaries"
+            for row in cur.execute(sql).fetchall():
+                cid = str(row[0] or "").strip()
+                if not cid:
+                    continue
+                title = str(row[1] or "").strip()
+                parent_id = str(row[2] or "").strip()
+                try:
+                    depth = int(row[3] or 0)
+                except (TypeError, ValueError):
+                    depth = 0
+                agent_name = str(row[4] or "").strip()
+                is_sub = bool(parent_id) or (depth > 0)
+                meta[cid] = (is_sub, title, parent_id, agent_name)
+        except (sqlite3.Error, OSError):
+            return self._summary_db_meta_cache
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        self._summary_db_meta_stamp = stamp
+        self._summary_db_meta_cache = meta
+        return meta
+
+    def _is_subagent_conv(self, conv_id: str, has_user_explicit: bool, has_subagent_marker: bool) -> bool:
+        """Authoritative main-vs-subagent classifier backed by conversation_summaries.db with transcript/db fallback."""
+        smeta = self._load_summary_db_meta_cached().get(conv_id)
+        if smeta is not None:
+            if smeta[0]:
+                return True
+            if has_user_explicit:
+                return False
+            # Authoritative depth==0 & no parent in summaries DB -> main conversation unless explicit legacy marker without user input
+            return False
+        if has_user_explicit:
+            return False
+        if has_subagent_marker:
+            return True
+        return self._check_subagent_hint_cached(conv_id)
+
+    def _hydrate_conv_title_and_parent(self, conv: ConversationSummary) -> None:
+        """Populate title for main convs and parent/role provenance for subagents without mutating title semantics."""
+        if not conv.title:
+            conv.title = self._resolve_conv_title(conv.conversation_id)
+        if conv.is_subagent:
+            smeta = self._load_summary_db_meta_cached().get(conv.conversation_id)
+            if smeta is not None:
+                _is_sub, _title, parent_id, agent_name = smeta
+                if parent_id and not conv.parent_conversation_id:
+                    conv.parent_conversation_id = parent_id
+                if agent_name and not conv.subagent_role:
+                    conv.subagent_role = agent_name
+            if conv.parent_conversation_id and not conv.parent_title:
+                conv.parent_title = self._resolve_conv_title(conv.parent_conversation_id)
+
     def _check_subagent_hint_cached(self, conv_id: str) -> bool:
+        smeta = self._load_summary_db_meta_cached().get(conv_id)
+        if smeta is not None:
+            return bool(smeta[0])
         db_path = self.conversations_dir / f"{conv_id}.db"
         try:
             mtime_ns = db_path.stat().st_mtime_ns
@@ -4388,7 +4497,7 @@ class AntigravityMonitorEngine:
             cacheable_in_recent10=cacheable_r10,
             recent10_hit_ratio=hit_ratio_r10,
             first_abnormal_step_in_recent10=first_abn_step_r10,
-            is_subagent=(not has_user_explicit) and has_subagent_marker,
+            is_subagent=self._is_subagent_conv(conv_id, has_user_explicit, has_subagent_marker),
             latest_context_delta=latest.context_delta,
             total_step_count=len(scoped_steps),
             title=self._resolve_conv_title(conv_id) if resolve_title else "",
@@ -4738,7 +4847,9 @@ class AntigravityMonitorEngine:
             c.large_ctx_ttft_allowance_sec = compute_large_ctx_ttft_allowance(c.context_tokens, c.max_context_tokens)
             return
         if snap.is_subagent_hint and not self._transcript_cache.get(c.conversation_id, (None, [], False, False))[2]:
-            c.is_subagent = True
+            smeta_enr = self._load_summary_db_meta_cached().get(c.conversation_id)
+            if smeta_enr is None or smeta_enr[0]:
+                c.is_subagent = True
         c.max_context_tokens = snap.max_context_tokens
         c.large_ctx_ttft_allowance_sec = compute_large_ctx_ttft_allowance(c.context_tokens, c.max_context_tokens)
 
@@ -5446,12 +5557,7 @@ class AntigravityMonitorEngine:
             if (now - last_raw_ts) <= 120.0:
                 has_any_live_transcript = True
 
-            if has_user_explicit:
-                is_sub_conv = False
-            elif has_subagent_marker:
-                is_sub_conv = True
-            else:
-                is_sub_conv = self._check_subagent_hint_cached(conv_id)
+            is_sub_conv = self._is_subagent_conv(conv_id, has_user_explicit, has_subagent_marker)
 
             matches_target = bool(
                 target_query_low
@@ -5833,8 +5939,7 @@ class AntigravityMonitorEngine:
         need_wide_gens = hr_key != "30m"
         enrich_eval_since = 0.0 if is_acct_scoped else current_acct_since_ts
         for idx_tb, (c, all_st, sc_idx) in enumerate(top_bundles):
-            if not c.title:
-                c.title = self._resolve_conv_title(c.conversation_id)
+            self._hydrate_conv_title_and_parent(c)
             use_wide_for_c = bool(
                 need_wide_gens
                 and (idx_tb < 24 or c.abnormal_in_recent10 > 0 or c.consec_miss > 0)
@@ -5849,8 +5954,8 @@ class AntigravityMonitorEngine:
                 now=now,
             )
         target_conv: Optional[ConversationSummary] = target_bundle[0] if target_bundle is not None else None
-        if target_conv is not None and not target_conv.title:
-            target_conv.title = self._resolve_conv_title(target_conv.conversation_id)
+        if target_conv is not None:
+            self._hydrate_conv_title_and_parent(target_conv)
         if target_bundle is not None and target_bundle[0].conversation_id not in seen_ids:
             self._enrich_conv_from_db(
                 target_bundle[0],
@@ -7384,7 +7489,7 @@ class AntigravityMonitorEngine:
             processed_hist_convs += 1
             if processed_hist_convs > 240:
                 break
-            is_sub_hist = (not has_ue_h) and (has_sm_h or self._check_subagent_hint_cached(cid))
+            is_sub_hist = self._is_subagent_conv(cid, has_ue_h, has_sm_h)
             steps = classify_steps(
                 raw_steps,
                 idle_rewarm_sec=idle_sec,
@@ -8965,6 +9070,7 @@ class AntigravityMonitorEngine:
                     or b"[swarm]" in raw_line
                     or b'"source":"AGENT"' in raw_line
                     or b'"source": "AGENT"' in raw_line
+                    or (b'"SYSTEM_MESSAGE"' in raw_line and b"[Message] timestamp=" in raw_line)
                 ):
                     has_sub = True
 
@@ -9483,7 +9589,7 @@ class AntigravityMonitorEngine:
                 return None
 
             gens = self._db_reader.read_full_history(conv_id)
-            is_subagent = (not has_user_explicit) and (has_subagent_marker or self._check_subagent_hint_cached(conv_id))
+            is_subagent = self._is_subagent_conv(conv_id, has_user_explicit, has_subagent_marker)
             aligned_gens = _align_steps_with_gen_history(all_steps, gens)
             all_steps, _ = reconcile_model_switches_from_gens(
                 all_steps,
@@ -9841,11 +9947,15 @@ class AntigravityMonitorEngine:
         ann_title = self._load_annotation_title_cached(conv_id)
         if ann_title:
             return ann_title
-        # 2. Live Hub GetAllCascadeTrajectories summary (covers auto-named conversations without pbtxt title)
+        # 2. Authoritative local conversation_summaries.db title (covers auto-named 2.x main chats offline/after restart)
+        smeta = self._load_summary_db_meta_cached().get(conv_id)
+        if smeta is not None and smeta[1]:
+            return smeta[1]
+        # 3. Live Hub GetAllCascadeTrajectories summary (covers freshly created sessions before DB flush)
         title = self._conv_titles.get(conv_id, "")
         if title:
             return title
-        # 3. Offline state.vscdb double-base64 protobuf fallback
+        # 4. Offline state.vscdb double-base64 protobuf fallback (legacy 1.x)
         vtitles = self._load_vscdb_titles_cached()
         return vtitles.get(conv_id, "")
 
@@ -10750,6 +10860,15 @@ def _serialize_conversation_summary(c: ConversationSummary, include_steps: bool 
         "short_id": c.short_id,
         "title": c.title,
         "is_subagent": c.is_subagent,
+        **(
+            {
+                "parent_conversation_id": c.parent_conversation_id,
+                "parent_title": c.parent_title,
+                "subagent_role": c.subagent_role,
+            }
+            if (c.is_subagent or c.parent_conversation_id or c.subagent_role)
+            else {}
+        ),
         "model": c.model,
         "model_raw": c.model_raw,
         "context_tokens": c.context_tokens,
