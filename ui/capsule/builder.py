@@ -566,7 +566,9 @@ class CapsuleBuilderMixin:
         dwin.withdraw()
         dwin.overrideredirect(True)
         dwin.attributes("-topmost", bool(self._effective_topmost))
-        dwin.attributes("-alpha", self._details_window_alpha())
+        det_alpha = self._details_window_alpha()
+        if det_alpha < 0.995:
+            dwin.attributes("-alpha", det_alpha)
         dwin.configure(bg=self.theme["border"])
         dwin.protocol("WM_DELETE_WINDOW", lambda: self.set_expanded(False))
         self._details_win = dwin
@@ -1267,6 +1269,7 @@ class CapsuleBuilderMixin:
         self._schedule_wallpaper_redraw(immediate=True)
 
     def _apply_theme_colors(self) -> None:
+        self._hide_conv_tooltip()
         self._apply_collapsed_theme_colors()
         if self._expanded_built:
             self._apply_expanded_theme_colors()
@@ -1405,6 +1408,95 @@ class CapsuleBuilderMixin:
         except tk.TclError:
             return
 
+    def _clamp_main_bar_restore_pos(self, nx: int, ny: int, w: int, h: int) -> Tuple[int, int]:
+        """Match _clamp_window_to_screen margins & expanded height so drag restore lands in 1 frame."""
+        vx, vy, vr, vb = facade_attr("_get_virtual_screen_bounds", _get_virtual_screen_bounds)(self.root)
+        target_w = max(1, int(w))
+        total_h = max(1, int(h))
+        if self._expanded and self._expanded_built and self._details_win is not None:
+            try:
+                if self._details_win.winfo_exists():
+                    det_w = max(1, int(self._details_win.winfo_reqwidth()))
+                    det_h = max(1, int(self._details_win.winfo_reqheight()))
+                    avail_total_h = max(240, (vb - 48) - (vy + 4))
+                    det_h = min(det_h, max(180, avail_total_h - total_h))
+                    target_w = min(max(target_w, det_w), max(320, vr - vx - 8))
+                    total_h = total_h + det_h - 1
+            except tk.TclError:
+                pass
+        max_x = max(vx + 4, vr - target_w - 4)
+        max_y = max(vy + 4, (vb - 44) - total_h)
+        cx = max(vx + 4, min(max_x, int(nx)))
+        cy = max(vy + 4, min(max_y, int(ny)))
+        return (cx, cy)
+
+    def _get_collapsed_bar_size(self) -> Tuple[int, int]:
+        try:
+            w = int(self.root.winfo_width())
+            h = int(self.root.winfo_height())
+            if w > 80 and h >= 20:
+                return (w, h)
+            return (max(240, int(self.root.winfo_reqwidth())), max(28, int(self.root.winfo_reqheight())))
+        except tk.TclError:
+            return (540, 30)
+
+    def _get_collapsed_bar_height(self) -> int:
+        return self._get_collapsed_bar_size()[1]
+
+    def _get_drag_proxy_title(self) -> str:
+        parts: List[str] = []
+        lbl_st = getattr(self, "_lbl_bar_status", None)
+        if lbl_st is not None:
+            try:
+                st_txt = str(lbl_st.cget("text") or "").strip()
+                if st_txt:
+                    parts.append(st_txt)
+            except tk.TclError:
+                pass
+        cache_k = ""
+        cache_v = ""
+        for attr, target in (("_lbl_bar_cache_k", "k"), ("_lbl_bar_cache_v", "v")):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                try:
+                    val = str(lbl.cget("text") or "").strip()
+                    if target == "k":
+                        cache_k = val
+                    else:
+                        cache_v = val
+                except tk.TclError:
+                    pass
+        if cache_k or cache_v:
+            parts.append(" ".join(x for x in (cache_k, cache_v) if x))
+        lbl_tps = getattr(self, "_lbl_bar_tps", None)
+        if lbl_tps is not None:
+            try:
+                tps_txt = str(lbl_tps.cget("text") or "").strip()
+                if tps_txt:
+                    parts.append(tps_txt)
+            except tk.TclError:
+                pass
+        summary = "  ".join(parts)
+        return f"● {summary}" if summary else "● 反重力监控"
+
+    def _warm_up_main_drag_proxy(self) -> None:
+        if self._closing or not self._visible:
+            return
+        drg = getattr(self, "_dragger", None)
+        if drg is not None and hasattr(drg, "warm_up") and not getattr(drg, "_proxy_warmed", False):
+            try:
+                drg.warm_up()
+            except Exception:
+                pass
+
+    def _on_root_focus_out(self, event: tk.Event) -> None:
+        if getattr(event, "widget", None) is not self.root:
+            return
+        drg = getattr(self, "_dragger", None)
+        if drg is None or getattr(drg, "proxy_swapping", False) or getattr(drg, "proxy_active", False):
+            return
+        drg.finish_or_cancel(commit=drg.moved)
+
     def _on_drag_start(self, event: tk.Event) -> None:
         self._hide_conv_tooltip()
         self._dragger.on_start(event)
@@ -1503,6 +1595,7 @@ class CapsuleBuilderMixin:
                     self._suppress_render_clamp = False
             prev_enforce_ts = self._last_topmost_enforce_ts
             self._clamp_window_to_screen(force=True)
+            self._apply_dwm_rounding()
             if self._effective_topmost and self._last_topmost_enforce_ts == prev_enforce_ts:
                 self._ensure_topmost_zorder(force=True)
             try:
@@ -1523,6 +1616,7 @@ class CapsuleBuilderMixin:
 
     def _on_dragger_cancelled(self) -> None:
         self._finish_drag_deferred_updates()
+        self._apply_dwm_rounding()
         if self._effective_topmost and not self._closing:
             self._ensure_topmost_zorder(force=False)
 
@@ -1681,15 +1775,21 @@ class CapsuleBuilderMixin:
                 self.engine.set_should_yield_fn(None)
             except Exception:
                 pass
-        self._dragger.finish_or_cancel()
-        self._dragger.cancel()
+        if hasattr(self._dragger, "destroy_proxy"):
+            try:
+                self._dragger.destroy_proxy()
+            except Exception:
+                pass
+        else:
+            self._dragger.finish_or_cancel()
+            self._dragger.cancel()
         self._dragging = False
         self._drag_idle_event.set()
         self._pending_drag_snapshot = None
         self._latest_snapshot = None
         self._conv_hover_texts.clear()
         self._pending_clamp = False
-        self._hide_conv_tooltip()
+        self._destroy_tooltip_pool()
         if self._detail_win is not None:
             self._detail_win.close()
             self._detail_win = None

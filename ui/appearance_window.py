@@ -104,6 +104,7 @@ class AppearanceStudioWindow:
         self._own_topmost: bool = bool((self._get_config() or {}).get("topmost", True)) if self._get_config is not None else True
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title("外观与壁纸工作室")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
@@ -1282,11 +1283,11 @@ class AppearanceStudioWindow:
         self.sync_topmost(bool(raw_cfg.get("topmost", True)))
         self._last_mini_sig = None
         self._render_mini_preview()
+        self.win.update_idletasks()
+        if place_near_parent or self.win.state() == "withdrawn":
+            self._place_window()
         self.win.deiconify()
         self.win.lift()
-        self.win.update_idletasks()
-        if place_near_parent:
-            self._place_window()
         if self._apply_rounding_fn is not None:
             try:
                 self._apply_rounding_fn(resolve_root_hwnd(self.win))

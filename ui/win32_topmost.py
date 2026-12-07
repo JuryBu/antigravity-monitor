@@ -28,13 +28,18 @@ _GW_HWNDPREV = 3
 _GA_ROOT = 2
 _WS_EX_TOPMOST = 0x00000008
 _WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_LAYERED = 0x00080000
 _HWND_TOPMOST = -1
 _HWND_NOTOPMOST = -2
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
 _SWP_NOOWNERZORDER = 0x0200
 _SWP_TOPMOST_FLAGS = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOOWNERZORDER
+_SWP_STYLE_REFRESH_FLAGS = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
+_RDW_STYLE_REFRESH_FLAGS = 0x0001 | 0x0004 | 0x0080 | 0x0100  # INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW
 _DWMWA_CLOAKED = 14
 _QUNS_RUNNING_D3D_FULL_SCREEN = 3
 _QUNS_PRESENTATION_MODE = 4
@@ -113,6 +118,13 @@ def _get_win32_user32() -> Optional[ctypes.WinDLL]:
         gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
         gwl_fn.argtypes = [wintypes.HWND, ctypes.c_int]
         gwl_fn.restype = ctypes.c_ssize_t
+        swl_fn = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+        swl_fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        swl_fn.restype = ctypes.c_ssize_t
+        u32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
+        u32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        u32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+        u32.RedrawWindow.restype = wintypes.BOOL
         _WIN32_USER32 = u32
         return u32
     except Exception:
@@ -435,4 +447,118 @@ def _apply_win11_rounded_corners(hwnd: int) -> None:
             wintypes.DWORD(ctypes.sizeof(DWMWCP_ROUND)),
         )
     except Exception:
+        pass
+
+
+def _strip_win32_layered_style(win: Optional[tk.Misc]) -> bool:
+    """Clear lingering Win32 WS_EX_LAYERED left behind by Tk 8.6 even after alpha returns to 1.0."""
+    if os.name != "nt" or win is None:
+        return False
+    hwnd = _resolve_tk_toplevel_hwnd(win)
+    if not hwnd:
+        return False
+    u32 = facade_attr("_get_win32_user32", _get_win32_user32)()
+    if u32 is None:
+        return False
+    try:
+        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        swl_fn = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+        ex = int(gwl_fn(wintypes.HWND(hwnd), _GWL_EXSTYLE))
+        if not (ex & _WS_EX_LAYERED):
+            return False
+        swl_fn(wintypes.HWND(hwnd), _GWL_EXSTYLE, ctypes.c_ssize_t(ex & ~_WS_EX_LAYERED))
+        u32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(0),
+            0,
+            0,
+            0,
+            0,
+            wintypes.UINT(_SWP_STYLE_REFRESH_FLAGS),
+        )
+        if bool(u32.IsWindowVisible(wintypes.HWND(hwnd))):
+            u32.RedrawWindow(wintypes.HWND(hwnd), None, None, wintypes.UINT(_RDW_STYLE_REFRESH_FLAGS))
+        return True
+    except Exception:
+        return False
+
+
+def _apply_win32_window_alpha(win: Optional[tk.Misc], alpha: float) -> None:
+    """Apply window opacity while keeping Win32 WS_EX_LAYERED & Tk internal alpha cache strictly in sync."""
+    if win is None:
+        return
+    clamped = max(0.72, min(1.0, float(alpha)))
+    try:
+        if not win.winfo_exists():
+            return
+        cur_tk_alpha = 1.0
+        try:
+            # Reading "-alpha" is read-only in Tk 8.6 (unlike "-topmost") and keeps unmapped cache in sync
+            cur_tk_alpha = float(win.attributes("-alpha"))
+        except (tk.TclError, ValueError, TypeError):
+            cur_tk_alpha = 1.0
+
+        if clamped >= 0.995:
+            if os.name == "nt":
+                hwnd = _resolve_tk_toplevel_hwnd(win)
+                u32 = facade_attr("_get_win32_user32", _get_win32_user32)() if hwnd else None
+                has_layered = False
+                if u32 is not None and hwnd:
+                    try:
+                        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+                        has_layered = bool(int(gwl_fn(wintypes.HWND(hwnd), _GWL_EXSTYLE)) & _WS_EX_LAYERED)
+                    except Exception:
+                        has_layered = False
+                if has_layered or cur_tk_alpha < 0.995:
+                    win.attributes("-alpha", 1.0)
+                if has_layered:
+                    _strip_win32_layered_style(win)
+                is_unmapped = False
+                try:
+                    is_unmapped = (not bool(win.winfo_ismapped())) or (win.state() == "withdrawn")
+                except tk.TclError:
+                    is_unmapped = False
+                if is_unmapped and (has_layered or cur_tk_alpha < 0.995):
+                    # Tk 8.6 keeps WS_EX_LAYERED in wmPtr->exStyle and rebuilds a brand-new wrapper HWND
+                    # on first Map/deiconify; strip once as soon as the mapped wrapper appears.
+                    setattr(win, "_ag_strip_layered_on_map", True)
+                    if not getattr(win, "_ag_strip_layered_map_bound", False):
+                        setattr(win, "_ag_strip_layered_map_bound", True)
+
+                        def _on_map_strip(ev: tk.Event, w: tk.Misc = win) -> None:
+                            if getattr(ev, "widget", None) is not w:
+                                return
+                            if getattr(w, "_ag_strip_layered_on_map", False):
+                                setattr(w, "_ag_strip_layered_on_map", False)
+                                _strip_win32_layered_style(w)
+
+                        win.bind("<Map>", _on_map_strip, add="+")
+                else:
+                    setattr(win, "_ag_strip_layered_on_map", False)
+            else:
+                win.attributes("-alpha", 1.0)
+        else:
+            if os.name == "nt":
+                setattr(win, "_ag_strip_layered_on_map", False)
+                hwnd = _resolve_tk_toplevel_hwnd(win)
+                u32 = facade_attr("_get_win32_user32", _get_win32_user32)() if hwnd else None
+                if u32 is not None and hwnd:
+                    try:
+                        gwl_fn = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+                        swl_fn = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+                        ex = int(gwl_fn(wintypes.HWND(hwnd), _GWL_EXSTYLE))
+                        if not (ex & _WS_EX_LAYERED):
+                            # Re-add WS_EX_LAYERED when previously stripped so Tk's cached exStyle never drops alpha
+                            swl_fn(wintypes.HWND(hwnd), _GWL_EXSTYLE, ctypes.c_ssize_t(ex | _WS_EX_LAYERED))
+                            a_byte = max(25, min(255, int(round(clamped * 255))))
+                            u32.SetLayeredWindowAttributes(
+                                wintypes.HWND(hwnd),
+                                wintypes.COLORREF(0),
+                                ctypes.c_ubyte(a_byte),
+                                wintypes.DWORD(0x00000002),  # LWA_ALPHA
+                            )
+                    except Exception:
+                        pass
+            win.attributes("-alpha", clamped)
+    except tk.TclError:
         pass

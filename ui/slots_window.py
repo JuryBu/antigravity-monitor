@@ -76,6 +76,7 @@ class ConversationSlotsWindow:
         self._scroll_drag_origin_top: float = 0.0
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title("本地会话分布与子代理清理")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
@@ -361,12 +362,12 @@ class ConversationSlotsWindow:
             return
         if self._dragger is not None:
             self._dragger.finish_or_cancel(commit=self._dragger.moved, force=True)
-        self.win.deiconify()
-        self.win.lift()
         self.refresh()
         self.win.update_idletasks()
-        if place_near_parent:
+        if place_near_parent or self.win.state() == "withdrawn":
             self._place_window()
+        self.win.deiconify()
+        self.win.lift()
         if self._apply_rounding_fn is not None:
             try:
                 self._apply_rounding_fn(resolve_root_hwnd(self.win))

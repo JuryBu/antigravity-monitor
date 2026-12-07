@@ -417,6 +417,7 @@ class ConversationDetailWindow:
         self._after_ids: List[str] = []
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title("单对话长线体检")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
@@ -729,13 +730,14 @@ class ConversationDetailWindow:
 
         if self._async_load:
             self._render_loading_placeholder(conv_id, initial_snap)
-            self.win.deiconify()
-            self.win.lift()
-            if place_near_parent:
+            self.win.update_idletasks()
+            if place_near_parent or self.win.state() == "withdrawn":
                 self._place_window()
             else:
                 w, h = self._lock_window_size()
                 self.win.geometry(f"{w}x{h}+{self.win.winfo_x()}+{self.win.winfo_y()}")
+            self.win.deiconify()
+            self.win.lift()
             if self._apply_rounding_fn is not None:
                 try:
                     self._apply_rounding_fn(resolve_root_hwnd(self.win))
@@ -745,16 +747,16 @@ class ConversationDetailWindow:
             self.refresh(blocking=False)
             return
 
-        self.win.deiconify()
-        self.win.lift()
         self.win.update_idletasks()
         self.refresh(blocking=True)
         self.win.update_idletasks()
-        if place_near_parent:
+        if place_near_parent or self.win.state() == "withdrawn":
             self._place_window()
         else:
             w, h = self._lock_window_size()
             self.win.geometry(f"{w}x{h}+{self.win.winfo_x()}+{self.win.winfo_y()}")
+        self.win.deiconify()
+        self.win.lift()
         if self._apply_rounding_fn is not None:
             try:
                 self._apply_rounding_fn(resolve_root_hwnd(self.win))

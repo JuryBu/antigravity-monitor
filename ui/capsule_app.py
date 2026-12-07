@@ -37,6 +37,7 @@ from ui.capsule.formatters import (
     resolve_tier_display,
 )
 from ui.detail_window import ConversationDetailWindow
+from ui.drag_proxy import LightweightProxyDragger
 from ui.slots_window import ConversationSlotsWindow
 from ui.themes import THEMES, get_theme
 from ui.wallpaper import WallpaperManager
@@ -58,9 +59,11 @@ from ui.win32_topmost import (
     _WIN32_DWMAPI,
     _WIN32_SHELL32,
     _WIN32_USER32,
+    _WS_EX_LAYERED,
     _WS_EX_TOPMOST,
     _WS_EX_TRANSPARENT,
     _apply_win11_rounded_corners,
+    _apply_win32_window_alpha,
     _check_win32_topmost_health,
     _enforce_win32_topmost_noactivate,
     _get_virtual_screen_bounds,
@@ -74,6 +77,7 @@ from ui.win32_topmost import (
     _is_win32_window_topmost,
     _resolve_tk_toplevel_hwnd,
     _sort_win32_hwnds_bottom_to_top,
+    _strip_win32_layered_style,
 )
 from ui.window_drag import SmoothWindowDragger
 
@@ -155,20 +159,32 @@ class AntigravityCapsuleApp(
         self.tray = None
 
         self.root = tk.Tk()
+        self.root.withdraw()
         self.root.title("反重力监控")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", bool(self.config["topmost"]))
-        self.root.attributes("-alpha", float(self.config["window_alpha"]))
+        init_alpha = max(0.72, min(1.0, float(self.config["window_alpha"])))
+        if init_alpha < 0.995:
+            self.root.attributes("-alpha", init_alpha)
         self.root.configure(bg=self.theme["border"])
-        self._dragger = SmoothWindowDragger(
+        self._dragger = LightweightProxyDragger(
             self.root,
             move_threshold=4,
             on_drag_start=self._on_dragger_started,
             on_drag_move_start=self._on_dragger_move_started,
             on_drag_end=self._on_dragger_ended,
             on_drag_cancel=self._on_dragger_cancelled,
+            size_provider=self._get_collapsed_bar_size,
+            theme_provider=lambda: self.theme,
+            title_provider=self._get_drag_proxy_title,
+            header_height_provider=self._get_collapsed_bar_height,
+            screen_bounds_fn=lambda _w: _get_virtual_screen_bounds(self.root),
+            exact_bar_height=True,
+            focus_on_restore=False,
+            lock_size_on_restore=False,
+            restore_clamp_fn=self._clamp_main_bar_restore_pos,
         )
-        self.root.bind("<FocusOut>", lambda _e: self._dragger.finish_or_cancel(commit=self._dragger.moved))
+        self.root.bind("<FocusOut>", self._on_root_focus_out)
 
         ico_path = self.app_root / "assets" / "app-icon.ico"
         if ico_path.is_file():
@@ -198,6 +214,9 @@ class AntigravityCapsuleApp(
         self._var_auto_update = tk.BooleanVar(value=bool(self.config.get("auto_update_restart", False)))
 
         self._tooltip_win: Optional[tk.Toplevel] = None
+        self._tooltip_pool_win: Optional[tk.Toplevel] = None
+        self._tooltip_pool_inner: Optional[tk.Frame] = None
+        self._tooltip_pool_lbl: Optional[tk.Label] = None
         self._conv_hover_texts: List[str] = []
         self._conv_row_ids: List[str] = []
         self._conv_row_carryover: List[bool] = []
@@ -247,10 +266,18 @@ class AntigravityCapsuleApp(
 
         self.root.update_idletasks()
         self._place_initial_window()
-        self._apply_dwm_rounding()
 
         start_min = self.config["start_minimized"] if start_minimized_override is None else start_minimized_override
         if start_min and enable_tray:
             self.hide_window()
+        else:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self._apply_dwm_rounding()
+            try:
+                aid = self.root.after(120, self._warm_up_main_drag_proxy)
+                self._after_ids.append(aid)
+            except tk.TclError:
+                pass
 
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window if enable_tray else self.shutdown)

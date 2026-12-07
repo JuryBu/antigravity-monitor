@@ -21,6 +21,7 @@ from ui.themes import THEMES, contrast_ratio, get_next_theme_name, get_theme
 from ui.win32_topmost import (
     _HWND_TOPMOST,
     _apply_win11_rounded_corners,
+    _apply_win32_window_alpha,
     _check_win32_topmost_health,
     _enforce_win32_topmost_noactivate,
     _get_virtual_screen_bounds,
@@ -41,6 +42,7 @@ class CapsuleActionsMixin:
     """User-triggered actions, Z-order watchdog, subwindow bridges, and update orchestration."""
 
     def _show_context_menu(self, event: tk.Event) -> None:
+        self._hide_conv_tooltip()
         self._dragger.finish_or_cancel(commit=self._dragger.moved)
         self._var_topmost.set(bool(self.config["topmost"]))
         self._var_startup.set(self._startup_cached)
@@ -148,6 +150,13 @@ class CapsuleActionsMixin:
                         self._details_win.attributes("-topmost", True)
                 except tk.TclError:
                     pass
+            tip_pool = getattr(self, "_tooltip_pool_win", None)
+            if tip_pool is not None:
+                try:
+                    if tip_pool.winfo_exists():
+                        tip_pool.attributes("-topmost", True)
+                except tk.TclError:
+                    pass
             if enforce_zorder:
                 self._ensure_topmost_zorder(force=True)
             return
@@ -155,6 +164,13 @@ class CapsuleActionsMixin:
         # Turning topmost OFF: unset bottom-to-top (dwin -> root), then keep open aux modals lifted above root
         self._topmost_blocker_hwnd = 0
         self._topmost_blocker_fails = 0
+        tip_pool = getattr(self, "_tooltip_pool_win", None)
+        if tip_pool is not None:
+            try:
+                if tip_pool.winfo_exists():
+                    tip_pool.attributes("-topmost", False)
+            except tk.TclError:
+                pass
         dwin_vis = False
         if self._details_win is not None:
             try:
@@ -319,11 +335,18 @@ class CapsuleActionsMixin:
                 self._topmost_blocker_fails = 0
 
         def _recover_hwnd(h: int, insert_after: int, allow_pulse_fallback: bool) -> bool:
-            res = facade_attr("_enforce_win32_topmost_noactivate", _enforce_win32_topmost_noactivate)(h, insert_after=insert_after, pulse_reset=False)
+            enforce_fn = facade_attr("_enforce_win32_topmost_noactivate", _enforce_win32_topmost_noactivate)
+            is_tm_fn = facade_attr("_is_win32_window_topmost", _is_win32_window_topmost)
+            res = enforce_fn(h, insert_after=insert_after, pulse_reset=False)
+            if insert_after != _HWND_TOPMOST and not is_tm_fn(h):
+                # Win32 SetWindowPos(h, specific_topmost_hwnd) is a no-op when GW_HWNDPREV(h) == insert_after
+                # while h sits in the non-topmost band; promote to HWND_TOPMOST first then re-anchor below target.
+                enforce_fn(h, insert_after=_HWND_TOPMOST, pulse_reset=False)
+                res = enforce_fn(h, insert_after=insert_after, pulse_reset=False)
             if allow_pulse_fallback:
                 still_bad, still_reason, _ = facade_attr("_check_win32_topmost_health", _check_win32_topmost_health)(h, own_pid=own_pid)
                 if still_bad and still_reason == "behind_non_topmost":
-                    res = facade_attr("_enforce_win32_topmost_noactivate", _enforce_win32_topmost_noactivate)(h, insert_after=insert_after, pulse_reset=True)
+                    res = enforce_fn(h, insert_after=insert_after, pulse_reset=True)
             return res
 
         # 1) Recover open topmost modals ONLY when at least one modal is unhealthy (preserving bottom -> top Z-order)
@@ -414,17 +437,10 @@ class CapsuleActionsMixin:
         if self._closing:
             return
         clamped = max(0.72, min(1.0, float(alpha)))
-        try:
-            if self.root.winfo_exists():
-                self.root.attributes("-alpha", clamped)
-        except tk.TclError:
-            pass
+        apply_alpha = facade_attr("_apply_win32_window_alpha", _apply_win32_window_alpha)
+        apply_alpha(self.root, clamped)
         if self._details_win is not None:
-            try:
-                if self._details_win.winfo_exists():
-                    self._details_win.attributes("-alpha", min(1.0, clamped + 0.03))
-            except tk.TclError:
-                pass
+            apply_alpha(self._details_win, min(1.0, clamped + 0.03))
 
     def _restore_window_alpha_from_config(self) -> None:
         self._preview_window_alpha(float(self.config.get("window_alpha", 0.95)))
@@ -467,8 +483,17 @@ class CapsuleActionsMixin:
     def hide_window(self) -> None:
         if self._closing:
             return
-        self._dragger.finish_or_cancel(commit=self._dragger.moved)
         self._visible = False
+        if getattr(self._dragger, "proxy_active", False) and hasattr(self._dragger, "cancel"):
+            try:
+                self._dragger.cancel(restore_real=False)
+            except TypeError:
+                self._dragger.cancel()
+        else:
+            try:
+                self._dragger.finish_or_cancel(commit=self._dragger.moved, force=True)
+            except TypeError:
+                self._dragger.finish_or_cancel(commit=self._dragger.moved)
         self._hide_conv_tooltip()
         self._close_detail_window()
         self._close_slots_window()
@@ -497,6 +522,7 @@ class CapsuleActionsMixin:
             return
         self._expanded = bool(expanded)
         self._last_conv_bars_sig = None
+        self._hide_conv_tooltip()
         try:
             if self._expanded:
                 self._ensure_expanded_panel()
@@ -722,6 +748,7 @@ class CapsuleActionsMixin:
         if self._closing:
             return
         if active:
+            self._hide_conv_tooltip()
             self._drag_idle_event.clear()
         else:
             self._flush_aux_drag_deferred_updates()
@@ -1136,6 +1163,7 @@ class CapsuleActionsMixin:
             self.request_immediate_poll()
 
     def _show_account_selector_menu(self, event: tk.Event) -> None:
+        self._hide_conv_tooltip()
         self._dragger.finish_or_cancel(commit=self._dragger.moved)
         t = self.theme
         snap = self._latest_snapshot

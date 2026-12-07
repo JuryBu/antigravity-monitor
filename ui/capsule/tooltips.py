@@ -744,10 +744,54 @@ class CapsuleTooltipsMixin:
             lines.append(cold_explain)
         return "\n".join(lines)
 
+    def _ensure_tooltip_pool(self) -> Optional[tuple]:
+        """Return a reusable opaque top-level tooltip (win, inner, lbl), always withdrawn on creation."""
+        win = getattr(self, "_tooltip_pool_win", None)
+        inner = getattr(self, "_tooltip_pool_inner", None)
+        lbl = getattr(self, "_tooltip_pool_lbl", None)
+        if win is not None and inner is not None and lbl is not None:
+            try:
+                if win.winfo_exists() and inner.winfo_exists() and lbl.winfo_exists():
+                    return (win, inner, lbl)
+            except tk.TclError:
+                pass
+        t = self.theme
+        try:
+            win = tk.Toplevel(self.root)
+            # Withdraw BEFORE overrideredirect/update_idletasks so Windows never flashes a frame at (0, 0)
+            win.withdraw()
+            win.overrideredirect(True)
+            win.attributes("-topmost", bool(getattr(self, "_effective_topmost", True)))
+            # Keep opaque (no -alpha / WS_EX_LAYERED) to avoid per-hover DWM layered surface churn
+            win.configure(bg=t["border"])
+            inner = tk.Frame(win, bg=t["panel_bg"], padx=9, pady=7)
+            inner.pack(fill="both", expand=True, padx=1, pady=1)
+            lbl = tk.Label(
+                inner,
+                text="",
+                font=(MONO_FONT, 8),
+                bg=t["panel_bg"],
+                fg=t["text_primary"],
+                justify="left",
+                anchor="w",
+            )
+            lbl.pack()
+            self._tooltip_pool_win = win
+            self._tooltip_pool_inner = inner
+            self._tooltip_pool_lbl = lbl
+            return (win, inner, lbl)
+        except tk.TclError:
+            self._tooltip_pool_win = None
+            self._tooltip_pool_inner = None
+            self._tooltip_pool_lbl = None
+            return None
+
     def _show_text_tooltip(self, text: str, event: tk.Event) -> None:
-        if self._closing or not text:
+        if self._closing:
             return
-        self._hide_conv_tooltip()
+        if not text or self._is_any_window_dragging():
+            self._hide_conv_tooltip()
+            return
         t = self.theme
         raw_lines = text.splitlines()
         if len(raw_lines) > 18:
@@ -762,24 +806,23 @@ class CapsuleTooltipsMixin:
             # High-DPI screens (e.g. 150% scaling) need wider wrap bounds so tabular step rows stay on one line
             cap_px = 1160 if "|" in display_text else 860
             wrap_px = max(320, min(cap_px, int(avail_w * 0.78), avail_w))
-            win = tk.Toplevel(self.root)
-            win.overrideredirect(True)
-            win.attributes("-topmost", True)
-            win.attributes("-alpha", 0.96)
+            pool = self._ensure_tooltip_pool()
+            if pool is None:
+                self._tooltip_win = None
+                return
+            win, inner, lbl = pool
+            # Withdraw first while re-measuring & moving so the window NEVER flashes at (0, 0) or stale coords
+            if win.state() != "withdrawn":
+                win.withdraw()
+            win.attributes("-topmost", bool(getattr(self, "_effective_topmost", True)))
             win.configure(bg=t["border"])
-            inner = tk.Frame(win, bg=t["panel_bg"], padx=9, pady=7)
-            inner.pack(fill="both", expand=True, padx=1, pady=1)
-            lbl = tk.Label(
-                inner,
+            inner.configure(bg=t["panel_bg"])
+            lbl.configure(
                 text=display_text,
-                font=(MONO_FONT, 8),
                 bg=t["panel_bg"],
                 fg=t["text_primary"],
-                justify="left",
-                anchor="w",
                 wraplength=wrap_px,
             )
-            lbl.pack()
             win.update_idletasks()
             tw, th = win.winfo_reqwidth(), win.winfo_reqheight()
             px = min(vr - tw - 8, max(vx + 8, event.x_root + 14))
@@ -787,6 +830,8 @@ class CapsuleTooltipsMixin:
             if py + th > vb - 44:
                 py = max(vy + 8, event.y_root - th - 12)
             win.geometry(f"+{px}+{py}")
+            win.deiconify()
+            win.lift()
             self._tooltip_win = win
         except tk.TclError:
             self._tooltip_win = None
@@ -908,9 +953,24 @@ class CapsuleTooltipsMixin:
             self._detail_win.show_conversation(conv_id, place_near_parent=False, initial_snap=self._latest_snapshot)
 
     def _hide_conv_tooltip(self) -> None:
-        if self._tooltip_win is not None:
+        win = self._tooltip_win or getattr(self, "_tooltip_pool_win", None)
+        if win is not None:
             try:
-                self._tooltip_win.destroy()
+                if win.winfo_exists():
+                    win.withdraw()
             except tk.TclError:
                 pass
-            self._tooltip_win = None
+        self._tooltip_win = None
+
+    def _destroy_tooltip_pool(self) -> None:
+        self._tooltip_win = None
+        win = getattr(self, "_tooltip_pool_win", None)
+        self._tooltip_pool_win = None
+        self._tooltip_pool_inner = None
+        self._tooltip_pool_lbl = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass

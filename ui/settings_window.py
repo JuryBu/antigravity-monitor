@@ -109,6 +109,7 @@ class MonitorSettingsWindow:
         self._after_ids: List[str] = []
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title("监控器参数设置")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
@@ -944,11 +945,11 @@ class MonitorSettingsWindow:
         # Restore any uncommitted live previews before reloading form defaults
         self._restore_uncommitted_previews_if_needed()
         self._load_from_config()
+        self.win.update_idletasks()
+        if place_near_parent or self.win.state() == "withdrawn":
+            self._place_window()
         self.win.deiconify()
         self.win.lift()
-        self.win.update_idletasks()
-        if place_near_parent:
-            self._place_window()
         if self._apply_rounding_fn is not None:
             try:
                 self._apply_rounding_fn(resolve_root_hwnd(self.win))

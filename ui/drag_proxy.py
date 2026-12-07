@@ -37,7 +37,7 @@ from ui.window_drag import (
 )
 
 UI_FONT = "Microsoft YaHei UI"
-_PROXY_NATIVE_HANDOFF_GRACE_SEC = 0.12
+_PROXY_NATIVE_HANDOFF_GRACE_SEC = 0.22
 
 
 def resolve_root_hwnd(win: tk.Misc) -> int:
@@ -79,6 +79,10 @@ class LightweightProxyDragger:
         header_height_provider: Optional[Callable[[], int]] = None,
         screen_bounds_fn: Optional[Callable[[tk.Misc], Tuple[int, int, int, int]]] = None,
         flush_interval_ms: int = 8,
+        exact_bar_height: bool = False,
+        focus_on_restore: bool = True,
+        lock_size_on_restore: bool = True,
+        restore_clamp_fn: Optional[Callable[[int, int, int, int], Tuple[int, int]]] = None,
     ) -> None:
         self._win = win
         self._move_threshold: int = max(0, int(move_threshold))
@@ -92,6 +96,10 @@ class LightweightProxyDragger:
         self._header_height_provider = header_height_provider
         self._screen_bounds_fn = screen_bounds_fn
         self._flush_interval_ms: int = max(1, int(flush_interval_ms))
+        self._exact_bar_height: bool = bool(exact_bar_height)
+        self._focus_on_restore: bool = bool(focus_on_restore)
+        self._lock_size_on_restore: bool = bool(lock_size_on_restore)
+        self._restore_clamp_fn = restore_clamp_fn
         self._min_win32_interval_sec: float = 0.004
 
         self._active: bool = False
@@ -183,12 +191,13 @@ class LightweightProxyDragger:
             return None
         try:
             pw = tk.Toplevel(master)
+            # Withdraw BEFORE overrideredirect/pack so Windows never flashes a frame at (0, 0)
+            pw.withdraw()
             pw.overrideredirect(True)
             pw.resizable(False, False)
             # Keep opaque (no -alpha / WS_EX_LAYERED) for lowest possible DWM move latency
             cv = tk.Canvas(pw, highlightthickness=0, bd=0)
             cv.pack(fill="both", expand=True)
-            pw.withdraw()
             self._proxy_win = pw
             self._proxy_canvas = cv
             return pw
@@ -224,28 +233,31 @@ class LightweightProxyDragger:
                 pass
 
         w = max(240, int(width))
-        h = max(36, int(height))
+        h = max(24 if self._exact_bar_height else 36, int(height))
         try:
             pw.configure(bg=border)
             cv.configure(bg=bg, width=w, height=h)
             cv.delete("all")
             # Outer themed frame + subtle inner highlight strip
-            cv.create_rectangle(0, 0, w - 1, h - 1, fill=bg, outline=border, width=2)
-            cv.create_rectangle(3, 3, w - 4, h - 4, fill=badge_bg, outline="")
+            cv.create_rectangle(0, 0, w - 1, h - 1, fill=bg, outline=border, width=2 if not self._exact_bar_height else 1)
+            inset = 2 if self._exact_bar_height else 3
+            cv.create_rectangle(inset, inset, w - inset - 1, h - inset - 1, fill=badge_bg, outline="")
             cy = h // 2
+            title_font = (UI_FONT, 8, "bold") if self._exact_bar_height and h <= 34 else (UI_FONT, 9, "bold")
             cv.create_text(
-                14,
+                12 if self._exact_bar_height else 14,
                 cy,
                 text=title,
                 anchor="w",
                 fill=fg,
-                font=(UI_FONT, 9, "bold"),
+                font=title_font,
             )
-            if w >= 420:
+            hint_min_w = 460 if self._exact_bar_height else 420
+            if w >= hint_min_w:
                 cv.create_text(
-                    w - 14,
+                    w - (10 if self._exact_bar_height else 14),
                     cy,
-                    text="拖动定位 · 松手恢复窗口",
+                    text="拖动定位" if self._exact_bar_height else "拖动定位 · 松手恢复窗口",
                     anchor="e",
                     fill=muted,
                     font=(UI_FONT, 8),
@@ -258,10 +270,12 @@ class LightweightProxyDragger:
             try:
                 hh = int(self._header_height_provider())
                 if hh > 0:
+                    if self._exact_bar_height:
+                        return max(24, min(54, hh))
                     return max(38, min(54, hh + 16))
             except Exception:
                 pass
-        return 42
+        return 30 if self._exact_bar_height else 42
 
     def warm_up(self) -> None:
         """Pre-map the 2-HWND proxy bar once off-screen so first drag handoff completes in <10ms."""
@@ -294,10 +308,11 @@ class LightweightProxyDragger:
             self._proxy_swapping = False
 
     def _resolve_orig_size(self) -> Tuple[int, int]:
+        min_h = 20 if self._exact_bar_height else 80
         if self._size_provider is not None:
             try:
                 w, h = self._size_provider()
-                if int(w) > 80 and int(h) > 80:
+                if int(w) > 80 and int(h) >= min_h:
                     return (int(w), int(h))
             except Exception:
                 pass
@@ -306,9 +321,9 @@ class LightweightProxyDragger:
             try:
                 w = int(win.winfo_width())
                 h = int(win.winfo_height())
-                if w > 80 and h > 80:
+                if w > 80 and h >= min_h:
                     return (w, h)
-                return (max(240, int(win.winfo_reqwidth())), max(120, int(win.winfo_reqheight())))
+                return (max(240, int(win.winfo_reqwidth())), max(min_h, int(win.winfo_reqheight())))
             except tk.TclError:
                 pass
         return self._orig_size
@@ -337,6 +352,12 @@ class LightweightProxyDragger:
             return 0
 
     def _clamp_restored_pos(self, nx: int, ny: int, w: int, h: int) -> Tuple[int, int]:
+        if self._restore_clamp_fn is not None:
+            try:
+                cx, cy = self._restore_clamp_fn(int(nx), int(ny), int(w), int(h))
+                return (int(cx), int(cy))
+            except Exception:
+                pass
         master = self._get_proxy_master() or self._win
         if master is None:
             return (int(nx), int(ny))
@@ -345,10 +366,16 @@ class LightweightProxyDragger:
                 vx, vy, vr, vb = self._screen_bounds_fn(master)
             else:
                 vx, vy, vr, vb = 0, 0, master.winfo_screenwidth(), master.winfo_screenheight()
-            max_x = max(vx + 4, vr - max(120, int(w)) - 4)
-            max_y = max(vy + 4, vb - max(80, int(h)) - 40)
-            cx = max(vx + 4, min(max_x, int(nx)))
-            cy = max(vy + 4, min(max_y, int(ny)))
+            if self._exact_bar_height:
+                max_x = max(vx, vr - max(120, int(w)))
+                max_y = max(vy, vb - max(24, int(h)) - 4)
+                cx = max(vx, min(max_x, int(nx)))
+                cy = max(vy, min(max_y, int(ny)))
+            else:
+                max_x = max(vx + 4, vr - max(120, int(w)) - 4)
+                max_y = max(vy + 4, vb - max(80, int(h)) - 40)
+                cx = max(vx + 4, min(max_x, int(nx)))
+                cy = max(vy + 4, min(max_y, int(ny)))
             return (cx, cy)
         except Exception:
             return (int(nx), int(ny))
@@ -395,7 +422,7 @@ class LightweightProxyDragger:
         if win is None:
             return
         try:
-            if self._size_provider is not None:
+            if self._lock_size_on_restore and self._size_provider is not None:
                 w, h = self._size_provider()
                 win.geometry(f"{int(w)}x{int(h)}+{int(nx)}+{int(ny)}")
             else:
@@ -510,12 +537,15 @@ class LightweightProxyDragger:
                         w, h = self._orig_size
                         if target_pos is not None:
                             cx, cy = self._clamp_restored_pos(target_pos[0], target_pos[1], w, h)
-                            win.geometry(f"{w}x{h}+{cx}+{cy}")
+                            if self._lock_size_on_restore:
+                                win.geometry(f"{w}x{h}+{cx}+{cy}")
+                            else:
+                                win.geometry(f"+{cx}+{cy}")
                         if was_proxy or win.state() == "withdrawn":
                             win.deiconify()
                             win.lift()
                             win.update_idletasks()
-                            if was_proxy:
+                            if was_proxy and self._focus_on_restore:
                                 try:
                                     win.focus_set()
                                 except tk.TclError:
@@ -1079,4 +1109,5 @@ class LightweightProxyDragger:
         self._title_provider = None
         self._header_height_provider = None
         self._screen_bounds_fn = None
+        self._restore_clamp_fn = None
         self._win = None  # type: ignore[assignment]
