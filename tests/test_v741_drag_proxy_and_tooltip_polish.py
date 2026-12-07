@@ -176,6 +176,105 @@ class TestV741DragProxyAndTooltipPolish(unittest.TestCase):
             finally:
                 app.shutdown()
 
+    def test_main_bar_drag_proxy_mirrors_live_colors_segments_and_hides_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            store = ConfigStore(tdir / "config.json")
+            cfg = store.load()
+            cfg["theme"] = "obsidian_dark"
+            store.save(cfg)
+            eng = AntigravityMonitorEngine(config=store.load(), read_only=True)
+            app = AntigravityCapsuleApp(app_root=tdir, config_store=store, engine=eng, enable_tray=False)
+            try:
+                t = app.theme
+                app._dot_canvas.itemconfig(app._dot_oval, fill=t["orange"])
+                app._lbl_bar_status.configure(text="留意预警", fg=t["orange"])
+                app._lbl_bar_cache_k.configure(text=" 缓存 ", fg=t["text_secondary"])
+                app._lbl_bar_cache_v.configure(text="97.7%", fg=t["green"])
+                app._lbl_bar_tps.configure(text="116 t/s", fg=t["cyan"])
+                app._lbl_bar_fresh.configure(text="保鲜 失效", fg=t["orange"])
+                app._lbl_bar_acc.configure(text="demo***1[U] G:52%/周32%", fg=t["text_secondary"])
+                app._lbl_bar_steps.configure(text="7170/1200", fg=t["red"])
+                app.root.update()
+
+                # Draw proxy directly via _draw_proxy_bar (works identically on all platforms and Win32 handoff)
+                app._dragger._ensure_proxy_window()
+                w, h = app._get_collapsed_bar_size()
+                app._dragger._draw_proxy_bar(w, h)
+                cv = app._dragger._proxy_canvas
+                self.assertIsNotNone(cv)
+
+                items = cv.find_all()
+                rect_items = [i for i in items if cv.type(i) == "rectangle"]
+                oval_items = [i for i in items if cv.type(i) == "oval"]
+                text_items = [i for i in items if cv.type(i) == "text"]
+
+                self.assertGreaterEqual(len(rect_items), 1)
+                self.assertEqual(cv.itemcget(rect_items[0], "fill").lower(), t["panel_bg"].lower())
+                self.assertEqual(cv.itemcget(rect_items[0], "outline").lower(), t["border"].lower())
+
+                self.assertEqual(len(oval_items), 1)
+                self.assertEqual(cv.itemcget(oval_items[0], "fill").lower(), t["orange"].lower())
+
+                rendered = {cv.itemcget(i, "text"): cv.itemcget(i, "fill").lower() for i in text_items}
+                self.assertNotIn("拖动定位", rendered)
+                expected_colors = {
+                    "留意预警": t["orange"].lower(),
+                    " 缓存 ": t["text_secondary"].lower(),
+                    "97.7%": t["green"].lower(),
+                    "116 t/s": t["cyan"].lower(),
+                    "保鲜 失效": t["orange"].lower(),
+                    "demo***1[U] G:52%/周32%": t["text_secondary"].lower(),
+                    "7170/1200": t["red"].lower(),
+                    "▾": t["text_secondary"].lower(),
+                    "—": t["text_secondary"].lower(),
+                }
+                for text_val, col in expected_colors.items():
+                    self.assertIn(text_val, rendered, f"Missing live bar segment {text_val!r} on drag proxy")
+                    self.assertEqual(rendered[text_val], col, f"Color mismatch on proxy segment {text_val!r}")
+
+                # Hiding optional segments must immediately hide them on the drag proxy too
+                app.config["bar_show_tps"] = False
+                app.config["bar_show_steps"] = False
+                app._apply_collapsed_bar_visibility()
+                app.root.update()
+                w2, h2 = app._get_collapsed_bar_size()
+                app._dragger._draw_proxy_bar(w2, h2)
+                rendered_hidden = {cv.itemcget(i, "text") for i in cv.find_all() if cv.type(i) == "text"}
+                self.assertNotIn("116 t/s", rendered_hidden)
+                self.assertNotIn("7170/1200", rendered_hidden)
+                self.assertIn("97.7%", rendered_hidden)
+
+                # Switching to a real light theme must repaint proxy with matching light panel_bg & border
+                app.set_theme("nordic_frost")
+                app.root.update()
+                lt = app.theme
+                self.assertEqual(lt.get("tone"), "light")
+                w3, h3 = app._get_collapsed_bar_size()
+                app._dragger._draw_proxy_bar(w3, h3)
+                l_rects = [i for i in cv.find_all() if cv.type(i) == "rectangle"]
+                self.assertGreaterEqual(len(l_rects), 1)
+                self.assertEqual(cv.itemcget(l_rects[0], "fill").lower(), lt["panel_bg"].lower())
+                self.assertEqual(cv.itemcget(l_rects[0], "outline").lower(), lt["border"].lower())
+                self.assertNotEqual(lt["panel_bg"].lower(), t["panel_bg"].lower())
+
+                # Live Win32 swap keeps <=2 child HWNDs, zero WS_EX_LAYERED, and 18-HWND root redline
+                if os.name == "nt":
+                    app._dragger._orig_size = (w3, h3)
+                    phwnd = app._dragger._activate_proxy_at(220, 20)
+                    app.root.update()
+                    self.assertGreater(phwnd, 0)
+                    pw = app._dragger._proxy_win
+                    self.assertIsNotNone(pw)
+                    self.assertFalse(_has_win32_layered(pw))
+                    self.assertLessEqual(_count_win32_child_hwnds(pw), 2)
+                    app._dragger._restore_real_window_from_proxy((240, 20), restore_visible=True)
+                    app._on_dragger_ended(moved=True)
+                    app.root.update()
+                    self.assertEqual(_count_win32_child_hwnds(app.root), 18)
+            finally:
+                app.shutdown()
+
     def test_tooltip_pool_anti_flash_shrink_topmost_theme_and_interruption_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

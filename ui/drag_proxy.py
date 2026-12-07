@@ -83,6 +83,7 @@ class LightweightProxyDragger:
         focus_on_restore: bool = True,
         lock_size_on_restore: bool = True,
         restore_clamp_fn: Optional[Callable[[int, int, int, int], Tuple[int, int]]] = None,
+        custom_draw_fn: Optional[Callable[[tk.Canvas, int, int], bool]] = None,
     ) -> None:
         self._win = win
         self._move_threshold: int = max(0, int(move_threshold))
@@ -100,6 +101,7 @@ class LightweightProxyDragger:
         self._focus_on_restore: bool = bool(focus_on_restore)
         self._lock_size_on_restore: bool = bool(lock_size_on_restore)
         self._restore_clamp_fn = restore_clamp_fn
+        self._custom_draw_fn = custom_draw_fn
         self._min_win32_interval_sec: float = 0.004
 
         self._active: bool = False
@@ -131,6 +133,7 @@ class LightweightProxyDragger:
         self._proxy_win: Optional[tk.Toplevel] = None
         self._proxy_canvas: Optional[tk.Canvas] = None
         self._proxy_hwnd: int = 0
+        self._proxy_rounded_hwnd: int = 0
         self._proxy_active: bool = False
         self._proxy_swapping: bool = False
         self._proxy_warmed: bool = False
@@ -184,6 +187,7 @@ class LightweightProxyDragger:
             self._proxy_win = None
             self._proxy_canvas = None
             self._proxy_hwnd = 0
+            self._proxy_rounded_hwnd = 0
             self._proxy_warmed = False
 
         master = self._get_proxy_master()
@@ -232,8 +236,17 @@ class LightweightProxyDragger:
             except Exception:
                 pass
 
-        w = max(240, int(width))
+        w = max(120 if self._exact_bar_height else 240, int(width))
         h = max(24 if self._exact_bar_height else 36, int(height))
+        if self._custom_draw_fn is not None:
+            try:
+                cv.configure(bg=bg, width=w, height=h)
+                cv.delete("all")
+                if bool(self._custom_draw_fn(cv, w, h)):
+                    pw.configure(bg=theme.get("border", bg))
+                    return
+            except Exception:
+                pass
         try:
             pw.configure(bg=border)
             cv.configure(bg=bg, width=w, height=h)
@@ -271,7 +284,7 @@ class LightweightProxyDragger:
                 hh = int(self._header_height_provider())
                 if hh > 0:
                     if self._exact_bar_height:
-                        return max(24, min(54, hh))
+                        return max(24, min(64, hh))
                     return max(38, min(54, hh + 16))
             except Exception:
                 pass
@@ -294,6 +307,7 @@ class LightweightProxyDragger:
         self._proxy_swapping = True
         try:
             w, _h = self._resolve_orig_size()
+            w = max(120 if self._exact_bar_height else 240, int(w))
             bar_h = self._compute_bar_height()
             self._proxy_bar_h = bar_h
             self._draw_proxy_bar(w, bar_h)
@@ -475,6 +489,7 @@ class LightweightProxyDragger:
             return 0
 
         w, h = self._orig_size
+        w = max(120 if self._exact_bar_height else 240, int(w))
         bar_h = self._compute_bar_height()
         self._proxy_bar_h = bar_h
 
@@ -506,6 +521,16 @@ class LightweightProxyDragger:
                 except tk.TclError:
                     pass
                 return 0
+
+            # Apply matching Win11 DWM corner rounding once per proxy HWND (zero WS_EX_LAYERED cost)
+            if self._proxy_rounded_hwnd != proxy_hwnd:
+                try:
+                    from ui.win32_topmost import _apply_win11_rounded_corners
+
+                    _apply_win11_rounded_corners(proxy_hwnd)
+                    self._proxy_rounded_hwnd = proxy_hwnd
+                except Exception:
+                    pass
 
             # Hide the heavy multi-child modal immediately so only the 2-HWND bar moves
             self._win.withdraw()
@@ -1088,6 +1113,7 @@ class LightweightProxyDragger:
         self._proxy_win = None
         self._proxy_canvas = None
         self._proxy_hwnd = 0
+        self._proxy_rounded_hwnd = 0
         self._proxy_active = False
         self._proxy_warmed = False
         if cv is not None:
@@ -1110,4 +1136,5 @@ class LightweightProxyDragger:
         self._header_height_provider = None
         self._screen_bounds_fn = None
         self._restore_clamp_fn = None
+        self._custom_draw_fn = None
         self._win = None  # type: ignore[assignment]

@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 import tkinter as tk
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.log_monitor import HISTORY_RANGE_SPECS, truncate_display_width
 from ui.capsule._compat import facade_attr
@@ -1478,6 +1478,119 @@ class CapsuleBuilderMixin:
                 pass
         summary = "  ".join(parts)
         return f"● {summary}" if summary else "● 反重力监控"
+
+    def _widget_rel_box_to_root(self, widget: tk.Misc) -> Tuple[int, int, int, int]:
+        """Return (x, y, width, height) of a collapsed-bar widget relative to self.root."""
+        x = 0
+        y = 0
+        cur: Optional[tk.Misc] = widget
+        steps = 0
+        while cur is not None and cur is not self.root and steps < 12:
+            x += int(cur.winfo_x())
+            y += int(cur.winfo_y())
+            cur = getattr(cur, "master", None)
+            steps += 1
+        return (x, y, int(widget.winfo_width()), int(widget.winfo_height()))
+
+    def _draw_main_bar_drag_proxy(self, cv: tk.Canvas, width: int, height: int) -> bool:
+        """Render an exact 1:1 visual mirror of the live capsule bar onto the 2-HWND opaque drag proxy."""
+        t = self.theme
+        panel_bg = t.get("panel_bg", "#0d1321")
+        border_col = t.get("border", "#24314a")
+        w = max(1, int(width))
+        h = max(1, int(height))
+
+        cv.configure(bg=panel_bg)
+        cv.create_rectangle(0, 0, w - 1, h - 1, fill=panel_bg, outline=border_col, width=1)
+
+        bar = getattr(self, "_bar", None)
+        if bar is None:
+            return False
+        try:
+            if int(bar.winfo_width()) <= 1:
+                self.root.update_idletasks()
+        except tk.TclError:
+            return False
+
+        drawn = 0
+        dot_cv = getattr(self, "_dot_canvas", None)
+        dot_oval = getattr(self, "_dot_oval", None)
+        if dot_cv is not None and dot_oval is not None:
+            try:
+                if dot_cv.winfo_manager():
+                    dx, dy, dw, dh = self._widget_rel_box_to_root(dot_cv)
+                    if dw > 1 and dh > 1 and dx < w - 2:
+                        dot_fill = str(dot_cv.itemcget(dot_oval, "fill") or t.get("green", "#22c55e"))
+                        coords = dot_cv.coords(dot_oval)
+                        if len(coords) >= 4:
+                            x0, y0, x1, y1 = coords[0], coords[1], coords[2], coords[3]
+                        else:
+                            x0, y0, x1, y1 = 2.0, 2.0, min(10.0, float(dw - 2)), min(10.0, float(dh - 2))
+                        cv.create_oval(dx + x0, dy + y0, dx + x1, dy + y1, fill=dot_fill, outline="")
+                        drawn += 1
+            except tk.TclError:
+                pass
+
+        try:
+            children = list(bar.winfo_children())
+        except tk.TclError:
+            children = []
+        for child in children:
+            if not isinstance(child, tk.Label):
+                continue
+            try:
+                if not child.winfo_manager():
+                    continue
+                rx, ry, cw, ch = self._widget_rel_box_to_root(child)
+                if cw <= 1 or ch <= 1:
+                    continue
+                if rx >= w - 1 or (rx + cw) <= 1:
+                    continue
+                txt = str(child.cget("text") or "")
+                if not txt:
+                    continue
+                fg = str(child.cget("fg") or t.get("text_primary", "#e2e8f0"))
+                lbg = str(child.cget("bg") or panel_bg)
+                font_spec = child.cget("font")
+                if lbg and lbg.lower() != panel_bg.lower():
+                    cv.create_rectangle(
+                        max(1, rx),
+                        max(1, ry),
+                        min(w - 2, rx + cw - 1),
+                        min(h - 2, ry + ch - 1),
+                        fill=lbg,
+                        outline="",
+                    )
+                cx = rx + (cw // 2)
+                cy = ry + (ch // 2)
+                try:
+                    cv.create_text(cx, cy, text=txt, anchor="center", fill=fg, font=font_spec)
+                except tk.TclError:
+                    cv.create_text(cx, cy, text=txt, anchor="center", fill=fg, font=(UI_FONT, 9))
+                drawn += 1
+            except tk.TclError:
+                continue
+
+        if drawn == 0:
+            cy = h / 2.0
+            dot_col = t.get("green", "#22c55e")
+            try:
+                if dot_cv is not None and dot_oval is not None:
+                    dot_col = str(dot_cv.itemcget(dot_oval, "fill") or dot_col)
+            except tk.TclError:
+                pass
+            cv.create_oval(13, cy - 4, 21, cy + 4, fill=dot_col, outline="")
+            st_txt = "反重力监控"
+            st_fg = dot_col
+            lbl_st = getattr(self, "_lbl_bar_status", None)
+            if lbl_st is not None:
+                try:
+                    st_txt = str(lbl_st.cget("text") or st_txt)
+                    st_fg = str(lbl_st.cget("fg") or st_fg)
+                except tk.TclError:
+                    pass
+            cv.create_text(28, cy, text=st_txt, anchor="w", fill=st_fg, font=(UI_FONT, 9, "bold"))
+        return True
 
     def _warm_up_main_drag_proxy(self) -> None:
         if self._closing or not self._visible:
