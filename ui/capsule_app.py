@@ -184,6 +184,7 @@ class AntigravityCapsuleApp(
             lock_size_on_restore=False,
             restore_clamp_fn=self._clamp_main_bar_restore_pos,
             custom_draw_fn=self._draw_main_bar_drag_proxy,
+            prefer_direct_chase=True,
         )
         self.root.bind("<FocusOut>", self._on_root_focus_out)
 

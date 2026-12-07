@@ -1,8 +1,8 @@
 {
-  "version": "7.4.2",
+  "version": "7.4.3",
   "channel": "main",
   "released_at": "2026-12-07",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "主顶栏 2 子窗极速拖动代理升级为 1:1 彩色无感还原：拖动起手实时临摹原顶栏背景、1px 细框、DWM 圆角、状态圆点、全部可见彩色指标分段及右侧按钮，告别白字简版占位条，同时完整保留 0.53ms 无延迟、零 WS_EX_LAYERED、零双重光标的丝滑手感"
+  "summary": "彻底根治主顶栏在非活动悬浮态下拖动原地不动、松手瞬移的问题：主顶栏 2 子窗纯不透明彩色代理弃用易在非活动 WS_EX_TOOLWINDOW 上卡死或触发 220ms 僵死的异步 WM_SYSCOMMAND(SC_MOVE) 接管，改为零僵死 6ms (~166Hz) Win32 直追（配对 1ms 拖动期高精度定时并移除热路径 DWM 圆角 RPC），从第 1 像素即连续丝滑跟手，保持 1:1 彩色原貌与 ~0.53ms 移动延迟"
 }

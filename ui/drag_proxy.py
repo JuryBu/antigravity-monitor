@@ -37,7 +37,31 @@ from ui.window_drag import (
 )
 
 UI_FONT = "Microsoft YaHei UI"
-_PROXY_NATIVE_HANDOFF_GRACE_SEC = 0.22
+_PROXY_NATIVE_HANDOFF_GRACE_SEC = 0.08
+_DIRECT_CHASE_INTERVAL_MS = 6
+
+_WINMM_INITIALIZED: bool = False
+_WINMM_DLL: Optional[ctypes.WinDLL] = None
+
+
+def _get_winmm() -> Optional[ctypes.WinDLL]:
+    """Return cached winmm handle for scoped 1ms multimedia timer cadence during live proxy drags."""
+    global _WINMM_INITIALIZED, _WINMM_DLL
+    if os.name != "nt":
+        return None
+    if _WINMM_INITIALIZED:
+        return _WINMM_DLL
+    _WINMM_INITIALIZED = True
+    try:
+        mm = ctypes.WinDLL("winmm", use_last_error=True)
+        mm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        mm.timeBeginPeriod.restype = wintypes.UINT
+        mm.timeEndPeriod.argtypes = [wintypes.UINT]
+        mm.timeEndPeriod.restype = wintypes.UINT
+        _WINMM_DLL = mm
+    except Exception:
+        _WINMM_DLL = None
+    return _WINMM_DLL
 
 
 def resolve_root_hwnd(win: tk.Misc) -> int:
@@ -84,6 +108,8 @@ class LightweightProxyDragger:
         lock_size_on_restore: bool = True,
         restore_clamp_fn: Optional[Callable[[int, int, int, int], Tuple[int, int]]] = None,
         custom_draw_fn: Optional[Callable[[tk.Canvas, int, int], bool]] = None,
+        prefer_direct_chase: bool = False,
+        chase_interval_ms: int = _DIRECT_CHASE_INTERVAL_MS,
     ) -> None:
         self._win = win
         self._move_threshold: int = max(0, int(move_threshold))
@@ -102,7 +128,10 @@ class LightweightProxyDragger:
         self._lock_size_on_restore: bool = bool(lock_size_on_restore)
         self._restore_clamp_fn = restore_clamp_fn
         self._custom_draw_fn = custom_draw_fn
+        self._prefer_direct_chase: bool = bool(prefer_direct_chase)
+        self._chase_interval_ms: int = max(4, min(16, int(chase_interval_ms)))
         self._min_win32_interval_sec: float = 0.004
+        self._hi_res_timer_active: bool = False
 
         self._active: bool = False
         self._moved: bool = False
@@ -133,7 +162,6 @@ class LightweightProxyDragger:
         self._proxy_win: Optional[tk.Toplevel] = None
         self._proxy_canvas: Optional[tk.Canvas] = None
         self._proxy_hwnd: int = 0
-        self._proxy_rounded_hwnd: int = 0
         self._proxy_active: bool = False
         self._proxy_swapping: bool = False
         self._proxy_warmed: bool = False
@@ -187,7 +215,6 @@ class LightweightProxyDragger:
             self._proxy_win = None
             self._proxy_canvas = None
             self._proxy_hwnd = 0
-            self._proxy_rounded_hwnd = 0
             self._proxy_warmed = False
 
         master = self._get_proxy_master()
@@ -240,10 +267,10 @@ class LightweightProxyDragger:
         h = max(24 if self._exact_bar_height else 36, int(height))
         if self._custom_draw_fn is not None:
             try:
+                pw.configure(bg=theme.get("border", bg))
                 cv.configure(bg=bg, width=w, height=h)
                 cv.delete("all")
                 if bool(self._custom_draw_fn(cv, w, h)):
-                    pw.configure(bg=theme.get("border", bg))
                     return
             except Exception:
                 pass
@@ -394,7 +421,32 @@ class LightweightProxyDragger:
         except Exception:
             return (int(nx), int(ny))
 
+    def _acquire_hi_res_timer(self) -> None:
+        if self._hi_res_timer_active or os.name != "nt":
+            return
+        mm = _get_winmm()
+        if mm is None:
+            return
+        try:
+            if int(mm.timeBeginPeriod(wintypes.UINT(1))) == 0:
+                self._hi_res_timer_active = True
+        except Exception:
+            pass
+
+    def _release_hi_res_timer(self) -> None:
+        if not self._hi_res_timer_active:
+            return
+        self._hi_res_timer_active = False
+        mm = _get_winmm()
+        if mm is None:
+            return
+        try:
+            mm.timeEndPeriod(wintypes.UINT(1))
+        except Exception:
+            pass
+
     def _reset_state(self) -> None:
+        self._release_hi_res_timer()
         self._active = False
         self._moved = False
         self._hwnd = 0
@@ -512,6 +564,8 @@ class LightweightProxyDragger:
             pw.geometry(f"{w}x{bar_h}+{int(nx)}+{int(ny)}")
             pw.deiconify()
             pw.lift()
+            if self._proxy_canvas is not None:
+                self._proxy_canvas.update_idletasks()
             pw.update_idletasks()
 
             proxy_hwnd = self._resolve_mapped_root_hwnd(pw, u32)
@@ -521,16 +575,6 @@ class LightweightProxyDragger:
                 except tk.TclError:
                     pass
                 return 0
-
-            # Apply matching Win11 DWM corner rounding once per proxy HWND (zero WS_EX_LAYERED cost)
-            if self._proxy_rounded_hwnd != proxy_hwnd:
-                try:
-                    from ui.win32_topmost import _apply_win11_rounded_corners
-
-                    _apply_win11_rounded_corners(proxy_hwnd)
-                    self._proxy_rounded_hwnd = proxy_hwnd
-                except Exception:
-                    pass
 
             # Hide the heavy multi-child modal immediately so only the 2-HWND bar moves
             self._win.withdraw()
@@ -731,6 +775,25 @@ class LightweightProxyDragger:
             self._last_applied_pos = (nx, ny)
             self._last_flush_perf = time.perf_counter()
 
+        if self._prefer_direct_chase:
+            # Inactive WS_EX_TOOLWINDOW overrideredirect HUDs can stall or reject async
+            # PostMessage(WM_SYSCOMMAND, SC_MOVE|HTCAPTION) on Windows 11, freezing until release.
+            # With the 2-HWND opaque proxy mapped and self._win withdrawn + capture released
+            # (0 Tk <B1-Motion> callbacks), direct 6ms (~166Hz) Win32 SetWindowPos chasing moves
+            # from millisecond 0 / pixel 1 with ~0.53ms/move latency and zero freeze risk.
+            try:
+                u32.ReleaseCapture()
+            except Exception:
+                pass
+            self.cancel_pending()
+            self._acquire_hi_res_timer()
+            self._native_drag_active = False
+            self._native_drag_failed = True
+            self._fallback_chasing = True
+            self._flush_move()
+            self._schedule_native_drag_poll(self._chase_interval_ms)
+            return True
+
         lparam = _pack_screen_lparam(cur[0], cur[1])
         try:
             u32.ReleaseCapture()
@@ -802,7 +865,7 @@ class LightweightProxyDragger:
             return
 
         if self._fallback_chasing:
-            if _is_hwnd_in_move_size_loop(u32, move_hwnd):
+            if (not self._prefer_direct_chase) and _is_hwnd_in_move_size_loop(u32, move_hwnd):
                 # Late OS SC_MOVE took over; yield control cleanly instead of fighting SetWindowPos
                 self._fallback_chasing = False
                 self._native_drag_active = True
@@ -811,7 +874,9 @@ class LightweightProxyDragger:
                 return
             if _is_primary_button_pressed(u32):
                 self._flush_move()
-                self._schedule_native_drag_poll(_FALLBACK_CHASE_INTERVAL_MS)
+                self._schedule_native_drag_poll(
+                    self._chase_interval_ms if self._prefer_direct_chase else _FALLBACK_CHASE_INTERVAL_MS
+                )
             else:
                 self._complete_native_or_chase_drag()
             return
@@ -1014,6 +1079,11 @@ class LightweightProxyDragger:
                 return False
             self._complete_native_or_chase_drag()
             return True
+        if self._fallback_chasing:
+            if _is_primary_button_pressed(u32):
+                return False
+            self._complete_native_or_chase_drag()
+            return True
         if _is_primary_button_pressed(u32):
             return False
         return self.finish_or_cancel(commit=self._moved)
@@ -1113,7 +1183,6 @@ class LightweightProxyDragger:
         self._proxy_win = None
         self._proxy_canvas = None
         self._proxy_hwnd = 0
-        self._proxy_rounded_hwnd = 0
         self._proxy_active = False
         self._proxy_warmed = False
         if cv is not None:

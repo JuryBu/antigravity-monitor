@@ -275,6 +275,79 @@ class TestV741DragProxyAndTooltipPolish(unittest.TestCase):
             finally:
                 app.shutdown()
 
+    def test_main_bar_direct_chase_moves_continuously_from_frame_one_zero_freeze(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only Win32 direct-chase continuous drag trajectory test")
+        import time
+        import ui.drag_proxy as dp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            store = ConfigStore(tdir / "config.json")
+            cfg = store.load()
+            cfg["theme"] = "obsidian_dark"
+            cfg["window_alpha"] = 0.95
+            store.save(cfg)
+            eng = AntigravityMonitorEngine(config=store.load(), read_only=True)
+            app = AntigravityCapsuleApp(app_root=tdir, config_store=store, engine=eng, enable_tray=False)
+            orig_pressed = dp._is_primary_button_pressed
+            try:
+                app.root.geometry("+220+20")
+                for _ in range(4):
+                    app.root.update()
+                self.assertTrue(app._dragger._prefer_direct_chase)
+
+                cur_pos = [320, 35]
+                btn_down = [True]
+                dp._is_primary_button_pressed = lambda _u: btn_down[0]
+                app._dragger._read_win32_cursor = lambda _u: tuple(cur_pos)  # type: ignore[method-assign]
+
+                app._on_drag_start(SimpleNamespace(x_root=320, y_root=35))
+                self.assertTrue(app._dragger.use_win32_cursor)
+
+                # Cross threshold -> must IMMEDIATELY enter direct chase (ZERO 220ms SC_MOVE stall!)
+                cur_pos[:] = [320, 42]
+                app._on_drag_move(SimpleNamespace(x_root=320, y_root=42))
+                self.assertTrue(app._dragger.proxy_active)
+                self.assertFalse(app._dragger.native_drag_active)
+                self.assertTrue(app._dragger._fallback_chasing)
+                ph = app._dragger._proxy_hwnd
+                self.assertGreater(ph, 0)
+
+                u32 = ctypes.windll.user32
+                distinct_positions = set()
+                early_moved = False
+                t0 = time.perf_counter()
+                for step in range(1, 21):
+                    cur_pos[:] = [320 + step * 4, 42 + step * 12]
+                    app.root.update()
+                    time.sleep(0.01)
+                    app.root.update()
+                    r = wintypes.RECT()
+                    u32.GetWindowRect(wintypes.HWND(ph), ctypes.byref(r))
+                    distinct_positions.add((int(r.left), int(r.top)))
+                    if (time.perf_counter() - t0) <= 0.06 and int(r.top) >= 50:
+                        early_moved = True
+
+                # Must move within first 60ms (proving zero 220ms freeze) and visit many intermediate positions
+                self.assertTrue(early_moved, "Drag proxy stalled in first 60ms instead of moving immediately!")
+                self.assertGreaterEqual(len(distinct_positions), 10, f"Too few live drag steps: {distinct_positions}")
+
+                # Release mouse button -> must restore real root at final chased position and release hi-res timer
+                btn_down[0] = False
+                for _ in range(6):
+                    app.root.update()
+                    time.sleep(0.01)
+                self.assertFalse(app._dragger.active)
+                self.assertFalse(app._dragger.proxy_active)
+                self.assertFalse(app._dragger._hi_res_timer_active)
+                self.assertEqual(app.root.state(), "normal")
+                self.assertGreater(app.root.winfo_y(), 200)
+                self.assertEqual(_count_win32_child_hwnds(app.root), 18)
+            finally:
+                dp._is_primary_button_pressed = orig_pressed
+                app.shutdown()
+
     def test_tooltip_pool_anti_flash_shrink_topmost_theme_and_interruption_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
