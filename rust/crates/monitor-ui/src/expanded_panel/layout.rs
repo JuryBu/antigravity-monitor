@@ -30,6 +30,7 @@ pub fn render_expanded_panel(
     view: &mut ExpandedPanelView,
     dpi: DpiScale,
     state: &mut SharedUiState,
+    min_width: i32,
 ) -> (i32, i32) {
     let cfg = state.active_config().clone();
     let t = state.theme.clone();
@@ -46,7 +47,7 @@ pub fn render_expanded_panel(
         outer_px = outer_px.max(dpi.px(14));
     }
 
-    let panel_w = dpi.px(650);
+    let panel_w = dpi.px(650).max(min_width);
     let inner_w = panel_w - outer_px * 2;
     let banner_h = if wp_active && wp_mode == "banner" {
         match density {

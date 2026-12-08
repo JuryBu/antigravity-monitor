@@ -472,8 +472,10 @@ impl CapsuleBarView {
         (dot_col, segs)
     }
 
-    /// Measure required physical `(width, height)` and paint entire collapsed capsule bar into DIBSection.
-    pub fn render(&mut self, dpi: DpiScale, state: &SharedUiState) -> (i32, i32) {
+    /// Measure required physical `(width, height)` and paint entire capsule bar into DIBSection.
+    /// When `min_width > 0` (expanded docked state), stretches bar to exact `min_width` with
+    /// segments left-aligned and expand/minimize buttons flush right (1:1 Python Tk parity).
+    pub fn render(&mut self, dpi: DpiScale, state: &SharedUiState, min_width: i32) -> (i32, i32) {
         let t = &state.theme;
         let h = dpi.px(32);
         let pad_l = dpi.px(10);
@@ -517,7 +519,9 @@ impl CapsuleBarView {
             measured.push((pref_w, val_w));
             content_w += pref_w + val_w;
         }
-        let total_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r).max(dpi.px(220));
+        let total_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r)
+            .max(dpi.px(220))
+            .max(min_width);
 
         self.canvas.ensure_size(total_w, h);
         self.canvas.clear(t.window_bg);

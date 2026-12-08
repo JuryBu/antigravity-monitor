@@ -283,7 +283,7 @@ pub fn run_self_test_suite(
     state.config.window_alpha = 1.0;
     state.recompute_theme();
     sync_edit_fn(&state.theme);
-    let (cw, ch) = capsule_view.render(dpi, state);
+    let (cw, ch) = capsule_view.render(dpi, state, 0);
     unsafe {
         MoveWindow(capsule_hwnd, 120, 40, cw, ch, 1);
         ShowWindow(capsule_hwnd, SW_SHOWNOACTIVATE);
@@ -309,7 +309,7 @@ pub fn run_self_test_suite(
     state.config.theme = "nordic_frost".to_string();
     state.recompute_theme();
     sync_edit_fn(&state.theme);
-    let (cw2, ch2) = capsule_view.render(dpi, state);
+    let (cw2, ch2) = capsule_view.render(dpi, state, 0);
     unsafe {
         MoveWindow(capsule_hwnd, 120, 40, cw2, ch2, 1);
     }
@@ -341,7 +341,7 @@ pub fn run_self_test_suite(
     state.config.theme = "obsidian_dark".to_string();
     state.config.wallpaper_source = "none".to_string();
     state.recompute_theme();
-    let (pw, ph) = panel_view.render(dpi, state);
+    let (pw, ph) = panel_view.render(dpi, state, 0);
     unsafe {
         MoveWindow(panel_hwnd, 80, 90, pw, ph, 1);
         ShowWindow(panel_hwnd, SW_SHOWNOACTIVATE);
@@ -352,7 +352,7 @@ pub fn run_self_test_suite(
     state.config.wallpaper_preset = "starlight_aurora".to_string();
     state.config.wallpaper_mode = "showcase".to_string();
     state.recompute_theme();
-    let (pw2, ph2) = panel_view.render(dpi, state);
+    let (pw2, ph2) = panel_view.render(dpi, state, 0);
     unsafe {
         MoveWindow(panel_hwnd, 80, 90, pw2, ph2, 1);
     }
@@ -367,11 +367,21 @@ pub fn run_self_test_suite(
     }
     state.recompute_theme();
     sync_edit_fn(&state.theme);
-    let (pw3, ph3) = panel_view.render(dpi, state);
+    let (pw3, ph3) = panel_view.render(dpi, state, 0);
     unsafe {
         MoveWindow(panel_hwnd, 80, 90, pw3, ph3, 1);
     }
     record_cap(panel_hwnd, &panel_view.canvas, "05_expanded_real_jpg_banner.png");
+
+    // Verify expanded top capsule bar matches panel width 1:1
+    state.expanded = true;
+    let (exp_cw, exp_ch) = capsule_view.render(dpi, state, pw3);
+    let expanded_width_matched = exp_cw == pw3;
+    unsafe {
+        MoveWindow(capsule_hwnd, 80, 90 - exp_ch + 1, exp_cw, exp_ch, 1);
+    }
+    record_cap(capsule_hwnd, &capsule_view.canvas, "10_capsule_expanded_matched.png");
+    state.expanded = false;
 
     // 6. Capture all 4 modal windows + assert ZERO WS_EX_LAYERED on modals & tooltip
     if !detail_cid.is_empty() {
@@ -442,7 +452,7 @@ pub fn run_self_test_suite(
     // 7. 3-round expand/wallpaper/collapse memory reclamation check
     let mut mem_rounds = Vec::new();
     for round in 1..=3 {
-        let (rw, rh) = panel_view.render(dpi, state);
+        let (rw, rh) = panel_view.render(dpi, state, 0);
         unsafe {
             MoveWindow(panel_hwnd, 80, 90, rw, rh, 1);
             ShowWindow(panel_hwnd, SW_SHOWNOACTIVATE);
@@ -471,8 +481,8 @@ pub fn run_self_test_suite(
     for i in 0..20 {
         state.config.theme = themes_cycle[i % themes_cycle.len()].to_string();
         state.recompute_theme();
-        let _ = capsule_view.render(dpi, state);
-        let _ = panel_view.render(dpi, state);
+        let _ = capsule_view.render(dpi, state, 0);
+        let _ = panel_view.render(dpi, state, 0);
         panel_view.release_resources(&mut state.wallpaper_mgr);
     }
     let post_20 = query_process_resources();
@@ -503,7 +513,10 @@ pub fn run_self_test_suite(
     }) && post_20_private_mb <= 12.5;
 
     let metrics = json!({
-        "ok": all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok,
+        "ok": all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok && expanded_width_matched,
+        "expanded_width_matched": expanded_width_matched,
+        "expanded_capsule_width": exp_cw,
+        "expanded_panel_width": pw3,
         "dpi": dpi.dpi,
         "idle_cpu_pct_3s": idle_cpu_pct,
         "idle_cpu_ok": idle_cpu_ok,
@@ -552,7 +565,7 @@ pub fn run_self_test_suite(
         serde_json::to_string_pretty(&metrics).unwrap_or_default(),
     );
 
-    if all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok {
+    if all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok && expanded_width_matched {
         0
     } else {
         1

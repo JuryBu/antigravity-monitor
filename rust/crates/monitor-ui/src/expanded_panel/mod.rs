@@ -98,8 +98,8 @@ impl ExpandedPanelView {
         PanelHit::None
     }
 
-    pub fn render(&mut self, dpi: DpiScale, state: &mut SharedUiState) -> (i32, i32) {
-        layout::render_expanded_panel(self, dpi, state)
+    pub fn render(&mut self, dpi: DpiScale, state: &mut SharedUiState, min_width: i32) -> (i32, i32) {
+        layout::render_expanded_panel(self, dpi, state, min_width)
     }
 
     pub fn build_tooltip_for(&self, hit: &PanelHit, state: &SharedUiState) -> Option<TipLines> {

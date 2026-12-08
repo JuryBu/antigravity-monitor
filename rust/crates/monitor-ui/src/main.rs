@@ -395,7 +395,12 @@ impl AppRuntime {
 
     fn render_and_size_capsule(&mut self) {
         let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
-        let (w, h) = self.capsule.render(dpi, &self.state);
+        let min_w = if self.state.expanded {
+            dpi.px(650).max(self.panel.last_width)
+        } else {
+            0
+        };
+        let (w, h) = self.capsule.render(dpi, &self.state, min_w);
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut rc);
@@ -409,13 +414,13 @@ impl AppRuntime {
         } else {
             rc.left
         }
-        .clamp(vx0, (vx1 - w).max(vx0));
+        .clamp(vx0 + 4, (vx1 - w - 4).max(vx0 + 4));
         let y = if rc.top < -10000 {
             self.state.config.window_y.unwrap_or(vy0 + 4)
         } else {
             rc.top
         }
-        .clamp(vy0, (vy1 - h).max(vy0));
+        .clamp(vy0 + 4, (vy1 - h - 4).max(vy0 + 4));
         unsafe {
             SetWindowPos(
                 self.capsule_hwnd,
@@ -435,22 +440,57 @@ impl AppRuntime {
         if !self.state.expanded || !self.state.visible {
             return;
         }
-        let dpi = DpiScale::for_hwnd(self.panel_hwnd);
-        let (pw, ph) = self.panel.render(dpi, &mut self.state);
+        let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
+        // Compute exact shared target width = max(capsule_natural_w, panel_base_w) so top bar and
+        // expanded dashboard align flush edge-to-edge with 1px shared border (1:1 Python Tk parity).
+        let (nat_cw, ch) = self.capsule.render(dpi, &self.state, 0);
+        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
+        let max_screen_w = (vx1 - vx0 - 8).max(dpi.px(320));
+        let target_w = nat_cw.max(dpi.px(650)).min(max_screen_w);
+        let (cw, ch) = if nat_cw < target_w {
+            self.capsule.render(dpi, &self.state, target_w)
+        } else {
+            (nat_cw, ch)
+        };
+        let (pw, ph) = self.panel.render(dpi, &mut self.state, cw);
+        // Re-stretch capsule if panel still ended up wider
+        let (cw, ch) = if pw > cw {
+            self.capsule.render(dpi, &self.state, pw)
+        } else {
+            (cw, ch)
+        };
         let mut crc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
         }
-        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
-        let gap = dpi.px(4);
-        let cap_mid = (crc.left + crc.right) / 2;
-        let px = (cap_mid - pw / 2).clamp(vx0 + 4, (vx1 - pw - 4).max(vx0 + 4));
-        let mut py = crc.bottom + gap;
-        if py + ph > vy1 - 8 && crc.top - gap - ph >= vy0 + 4 {
-            py = crc.top - gap - ph;
-        }
-        py = py.clamp(vy0 + 4, (vy1 - ph - 4).max(vy0 + 4));
+        let cur_x = if crc.left < -10000 {
+            self.state
+                .config
+                .window_x
+                .unwrap_or_else(|| vx0 + (vx1 - vx0 - cw) / 2)
+        } else {
+            crc.left
+        };
+        let cur_y = if crc.top < -10000 {
+            self.state.config.window_y.unwrap_or(vy0 + 4)
+        } else {
+            crc.top
+        };
+        let bx = cur_x.clamp(vx0 + 4, (vx1 - cw - 4).max(vx0 + 4));
+        let max_bar_y = ((vy1 - 44) - (ch + ph - 1)).max(vy0 + 4);
+        let by = cur_y.clamp(vy0 + 4, max_bar_y);
+        let px = bx;
+        let py = (by + ch - 1).clamp(vy0 + 4, (vy1 - ph - 4).max(vy0 + 4));
         unsafe {
+            SetWindowPos(
+                self.capsule_hwnd,
+                std::ptr::null_mut(),
+                bx,
+                by,
+                cw,
+                ch,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
             SetWindowPos(
                 self.panel_hwnd,
                 std::ptr::null_mut(),
@@ -461,11 +501,13 @@ impl AppRuntime {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
+        apply_window_alpha(self.capsule_hwnd, self.state.effective_alpha());
+        present_immediate(self.capsule_hwnd, &self.capsule.canvas);
         apply_window_alpha(self.panel_hwnd, self.state.effective_alpha());
         present_immediate(self.panel_hwnd, &self.panel.canvas);
     }
 
-    /// Fast zero-redraw panel reposition while dragging the capsule bar (avoids re-rendering ~1M px per mouse frame).
+    /// Fast zero-redraw panel reposition while dragging the capsule bar (flush left & 1px shared border).
     fn reposition_panel_only(&self) {
         if !self.state.expanded || !self.state.visible {
             return;
@@ -475,18 +517,15 @@ impl AppRuntime {
         if pw <= 0 || ph <= 0 {
             return;
         }
-        let dpi = DpiScale::for_hwnd(self.panel_hwnd);
         let mut crc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
         }
         let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
-        let gap = dpi.px(4);
-        let cap_mid = (crc.left + crc.right) / 2;
-        let px = (cap_mid - pw / 2).clamp(vx0 + 4, (vx1 - pw - 4).max(vx0 + 4));
-        let mut py = crc.bottom + gap;
-        if py + ph > vy1 - 8 && crc.top - gap - ph >= vy0 + 4 {
-            py = crc.top - gap - ph;
+        let px = crc.left.clamp(vx0 + 4, (vx1 - pw - 4).max(vx0 + 4));
+        let mut py = crc.bottom - 1;
+        if py + ph > vy1 - 8 && crc.top - ph + 1 >= vy0 + 4 {
+            py = crc.top - ph + 1;
         }
         py = py.clamp(vy0 + 4, (vy1 - ph - 4).max(vy0 + 4));
         unsafe {
@@ -536,23 +575,28 @@ impl AppRuntime {
             }
             // Immediately release 4-5 MB expanded DIBSection + wallpaper buffers + wide engine caches on collapse!
             self.panel.release_resources(&mut self.state.wallpaper_mgr);
+            self.panel.last_width = 0;
+            self.panel.last_height = 0;
             let _ = self.cmd_tx.send(EngineCmd::ClearExpandedCaches);
+            self.render_and_size_capsule();
         }
-        self.render_and_size_capsule();
     }
 
     fn show_main(&mut self) {
         self.state.visible = true;
-        self.render_and_size_capsule();
-        set_window_topmost_state(self.capsule_hwnd, self.state.config.topmost, false);
-        unsafe {
-            ShowWindow(self.capsule_hwnd, SW_SHOWNOACTIVATE);
-        }
         if self.state.expanded {
             self.dock_and_render_panel();
+            set_window_topmost_state(self.capsule_hwnd, self.state.config.topmost, false);
             set_window_topmost_state(self.panel_hwnd, self.state.config.topmost, false);
             unsafe {
+                ShowWindow(self.capsule_hwnd, SW_SHOWNOACTIVATE);
                 ShowWindow(self.panel_hwnd, SW_SHOWNOACTIVATE);
+            }
+        } else {
+            self.render_and_size_capsule();
+            set_window_topmost_state(self.capsule_hwnd, self.state.config.topmost, false);
+            unsafe {
+                ShowWindow(self.capsule_hwnd, SW_SHOWNOACTIVATE);
             }
         }
     }
@@ -573,9 +617,10 @@ impl AppRuntime {
         sync_edit_style_for_theme(&self.state.theme);
         self.tooltip.set_topmost(self.state.config.topmost);
         if self.state.visible {
-            self.render_and_size_capsule();
             if self.state.expanded {
                 self.dock_and_render_panel();
+            } else {
+                self.render_and_size_capsule();
             }
         }
         if self.detail.visible {
