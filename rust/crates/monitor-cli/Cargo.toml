@@ -1,0 +1,16 @@
+[package]
+name = "monitor-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "antigravity-monitor-cli"
+path = "src/main.rs"
+
+[dependencies]
+monitor-core = { path = "../monitor-core" }
+serde_json = "1.0.154"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }

@@ -62,6 +62,7 @@ PRESERVED_TOP_NAMES: Set[str] = {
     ".git",
     ".venv",
     "venv",
+    "bin",
     "__pycache__",
     ".pytest_cache",
     "config.json",

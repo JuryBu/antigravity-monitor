@@ -33,3 +33,7 @@ preview_shots/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Native Rust build cache & local binaries (rebuilt via scripts/build_rust.ps1)
+rust/target/
+bin/

@@ -1,8 +1,8 @@
 {
-  "version": "7.4.3",
+  "version": "8.0.0",
   "channel": "main",
-  "released_at": "2026-12-07",
+  "released_at": "2026-12-09",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "彻底根治主顶栏在非活动悬浮态下拖动原地不动、松手瞬移的问题：主顶栏 2 子窗纯不透明彩色代理弃用易在非活动 WS_EX_TOOLWINDOW 上卡死或触发 220ms 僵死的异步 WM_SYSCOMMAND(SC_MOVE) 接管，改为零僵死 6ms (~166Hz) Win32 直追（配对 1ms 拖动期高精度定时并移除热路径 DWM 圆角 RPC），从第 1 像素即连续丝滑跟手，保持 1:1 彩色原貌与 ~0.53ms 移动延迟"
+  "summary": "纯 Win32 原生 Rust 轻量化引擎与界面大版本升级：新增 monitor-core / monitor-cli / monitor-ui 三模块与 scripts/build_rust.ps1 一键编译部署，零 GPU/独显依赖（纯 GDI/DIBSection CPU 绘制 + 单 HWND 零子窗丝滑拖动），常驻私有内存从 ~136 MB 降至 ~5–15 MB，CLI --json --readonly 提速 ~10x（<1s / <20 MB）且 100% 保持 CLI 1.0 契约、8 主题壁纸工作室与 --python 一键回退"
 }

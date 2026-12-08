@@ -6,7 +6,10 @@
 
 ## 一、推荐入口与运行环境
 
-推荐通过仓库根目录的无阻塞包装脚本 `agy-watch.cmd` 调用（支持 Windows 10/11，自动清空可能干扰 Python 3.9 的 `PYTHONUTF8`，按 `.venv -> venv -> Python 3.14..3.10 -> py launcher` 顺序选择解释器，**无 `pause` 阻塞**，并将 stdout/stderr 固定为 UTF-8 避免 Windows GBK 控制台输出字符异常）：
+推荐通过仓库根目录的无阻塞包装脚本 `agy-watch.cmd` 调用（支持 Windows 10/11，**无 `pause` 阻塞**）：
+
+- **默认原生模式（v8.0.0+）**：当 `bin\antigravity-monitor-cli.exe` 存在且未传入 `--python` 时，直接调用原生 Rust 命令行二进制（冷启 `< 1.0 s`、峰值私有内存 `< 20 MB`，与 Python 输出保持 `schema_version: "1.0"` 100% 兼容）；本地尚未编译时运行 `.\scripts\build_rust.ps1` 即可生成。
+- **自动/手动 Python 回退**：在任意参数位置附加 `--python`，或删除/尚未构建 `bin\antigravity-monitor-cli.exe` 时，自动清空可能干扰 Python 3.9 的 `PYTHONUTF8`，按 `.venv -> venv -> Python 3.14..3.10 -> py launcher` 顺序无缝回退至 `main.py` 并保持 UTF-8 stdout/stderr。
 
 ```powershell
 # 单次结构化 JSON 体检（供自动化/规则解析首选，默认严格零写盘）
@@ -15,17 +18,21 @@
 # 附带指定对话（完整 UUID 或前缀）的上下文、请求体增量、缓存与保鲜状态
 & '.\agy-watch.cmd' --json --conversation-id <conversation-uuid-or-prefix>
 
-# 单次脱敏纯文本体检摘要（无参运行 agy-watch.cmd 默认等价于 --cli --readonly）
+# 单次脱敏纯文本体检摘要（无参运行 agy-watch.cmd 或 antigravity-monitor-cli.exe 均默认等价于 --cli --readonly）
 & '.\agy-watch.cmd' --cli
+
+# 强制回退使用 Python 运行时
+& '.\agy-watch.cmd' --python --json
 ```
 
-也可直接使用 Python 3.10+ 调用 `main.py`：
+也可直接调用原生二进制或 Python 3.10+ 运行 `main.py`：
 
 ```powershell
+.\bin\antigravity-monitor-cli.exe --json --readonly --conversation-id <id>
 python -B main.py --json --readonly --conversation-id <id>
 ```
 
-> 说明：`运行单次体检.bat` 保留给桌面双击人工查看（末尾含 `pause`）；自动化与多对话并发调用请一律使用 `agy-watch.cmd` 或 `python main.py --json`。
+> 说明：`运行单次体检.bat` 保留给桌面双击人工查看（优先调用原生 Rust CLI，支持 `--python` 回退，末尾含 `pause`）；自动化与多对话并发调用请一律使用 `agy-watch.cmd`、`bin\antigravity-monitor-cli.exe` 或 `python main.py --json`。
 
 ---
 
@@ -33,6 +40,7 @@ python -B main.py --json --readonly --conversation-id <id>
 
 | 参数 | 说明 |
 |---|---|
+| `--python` | 包装脚本参数（`agy-watch.cmd` / `运行单次体检.bat` / `启动反重力监控.vbs`）：剥离本标志并强制回退至 Python 运行时执行 |
 | `--json` | 输出稳定结构化脱敏 JSON 体检快照后立即退出；默认启用严格只读（零写盘）。与 `--cli` 同时传入时以 `--json` 为准，保证 stdout 为纯合法 JSON |
 | `--cli` | 输出脱敏纯文本体检摘要后立即退出；默认启用严格只读（零写盘） |
 | `--readonly` | 显式声明严格零写盘（`--cli` 与 `--json` 已默认启用，不会写入或替换 `account_ledger.json` 与 `config.json`） |
