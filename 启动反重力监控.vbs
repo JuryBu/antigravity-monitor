@@ -1,4 +1,4 @@
-﻿Option Explicit
+Option Explicit
 Dim fso, shell, appDir, rustGuiPath, pythonwPath, cmd
 Dim forcePython, fwdArgs, i, arg
 Set fso = CreateObject("Scripting.FileSystemObject")

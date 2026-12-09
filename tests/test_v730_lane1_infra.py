@@ -1121,5 +1121,53 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
         self.assertIn("2551", tip_txt)
 
 
+class TestWindowsEntryScriptsEncoding(unittest.TestCase):
+    """Guard against UTF-8 BOM / bare LF regressions in Windows .vbs/.cmd/.bat entry scripts.
+
+    Windows Script Host (wscript.exe) rejects UTF-8 BOM (EF BB BF) with compiler error 800A0408
+    at line 1 char 1, and cmd.exe goto labels break under bare LF line endings.
+    """
+
+    def test_all_windows_entry_scripts_are_bom_free_pure_ascii_crlf(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        checked = []
+        for pattern in ("*.vbs", "*.cmd", "*.bat"):
+            for script in sorted(repo_root.rglob(pattern)):
+                if any(part in {".git", "rust", ".venv", "venv", "__pycache__"} for part in script.parts):
+                    continue
+                raw = script.read_bytes()
+                rel = str(script.relative_to(repo_root))
+                self.assertFalse(
+                    raw.startswith(b"\xef\xbb\xbf"),
+                    f"{rel} must NOT have UTF-8 BOM (breaks wscript.exe with 800A0408 / cmd.exe)!",
+                )
+                self.assertFalse(
+                    raw.startswith((b"\xff\xfe", b"\xfe\xff")),
+                    f"{rel} must NOT have UTF-16 BOM",
+                )
+                non_ascii = [i for i, b in enumerate(raw) if b >= 0x80]
+                self.assertEqual(
+                    non_ascii,
+                    [],
+                    f"{rel} must remain pure ASCII for locale-independent Windows execution",
+                )
+                crlf_cnt = raw.count(b"\r\n")
+                lf_only = raw.count(b"\n") - crlf_cnt
+                self.assertGreater(crlf_cnt, 0, f"{rel} must use CRLF line endings")
+                self.assertEqual(lf_only, 0, f"{rel} contains {lf_only} bare LF line endings")
+                checked.append(rel)
+
+        self.assertIn("启动反重力监控.vbs", checked)
+        self.assertIn("agy-watch.cmd", checked)
+        self.assertIn("运行单次体检.bat", checked)
+
+        vbs_raw = (repo_root / "启动反重力监控.vbs").read_bytes()
+        self.assertTrue(vbs_raw.startswith(b"Option Explicit\r\n"))
+        vbs_text = vbs_raw.decode("ascii")
+        self.assertIn(r"\bin\antigravity-monitor.exe", vbs_text)
+        self.assertIn("--python", vbs_text)
+        self.assertIn("QuoteWinArg", vbs_text)
+
+
 if __name__ == "__main__":
     unittest.main()
