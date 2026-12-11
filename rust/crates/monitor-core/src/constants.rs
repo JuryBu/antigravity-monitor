@@ -321,6 +321,13 @@ pub fn hard_403_re() -> &'static Regex {
     })
 }
 
+pub fn verify_challenge_403_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i-u)(?:verify[ \t]+your[ \t]+account|verification[ \t]+required|validation[_\t ]+required|validate[ \t]+your[ \t]+account)").unwrap()
+    })
+}
+
 pub fn oauth_token_503_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {

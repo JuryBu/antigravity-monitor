@@ -198,6 +198,7 @@ pub struct LogEvent {
     pub duration_sec: Option<f64>,
     pub is_heavy_media_timeout: bool,
     pub is_proxy_outage_timeout: bool,
+    pub is_verify_challenge_403: bool,
     pub media_count: i32,
     pub media_bytes: u64,
     pub culprit_cid: String,

@@ -1201,6 +1201,8 @@ class DiagnosticsAndEvaluationMixin:
                         model=resolved_model or ev.model,
                         duration_sec=ev.duration_sec,
                         is_heavy_media_timeout=is_heavy_media_to,
+                        is_proxy_outage_timeout=ev.is_proxy_outage_timeout,
+                        is_verify_challenge_403=ev.is_verify_challenge_403,
                         media_count=best_snap_mc,
                         media_bytes=best_snap_mb,
                         culprit_cid=best_cid,
@@ -1566,6 +1568,8 @@ class DiagnosticsAndEvaluationMixin:
         cache_culprit_summary: str = "",
         downgraded_stale_t1: bool = False,
         t2_affected_model: str = "",
+        recent_verify_403: int = 0,
+        post_verify_403_main_steps: int = 0,
     ) -> Tuple[str, str, str, str, str]:
         win = self.config["log_sliding_window_min"]
         scope_win_txt = history_range_label if is_historical and history_range_label != "近 30 分钟" else f"近 {win} 分钟"
@@ -1605,7 +1609,11 @@ class DiagnosticsAndEvaluationMixin:
         server_timeout_count = max(0, eff_timeout - eff_heavy_timeout - eff_proxy_timeout)
         eff_503 = recent_log["503"] if is_online else 0
 
-        if eff_403 > 0:
+        eff_verify_403 = min(eff_403, max(0, int(recent_verify_403))) if is_online else 0
+        eff_hard_403 = max(0, eff_403 - eff_verify_403)
+        verify_403_recovering_warn = ""
+
+        if eff_hard_403 > 0:
             return (
                 "red",
                 "T3",
@@ -1613,6 +1621,20 @@ class DiagnosticsAndEvaluationMixin:
                 f"{hist_prefix}检测到 403 TOS/权限拒绝，请立即停止使用该账号",
                 "",
             )
+        if eff_verify_403 > 0:
+            if eff_verify_403 == 1 and int(post_verify_403_main_steps) >= 3:
+                verify_403_recovering_warn = (
+                    f"偶发 1 次 403 账号核验 (Verify your account)，"
+                    f"事后主对话已正常连跑 {int(post_verify_403_main_steps)} 步（疑似边缘风控抖动，请留意账号安全）"
+                )
+            else:
+                return (
+                    "red",
+                    "T3",
+                    f"T3 账号核验{hist_head_tag} · {active_model}",
+                    f"{hist_prefix}检测到 {eff_verify_403} 次 403 账号核验挑战 (Verify your account)，请检查客户端验证提示或暂停并发",
+                    "",
+                )
 
         # Dynamic T2 evaluation:
         # - Heavy-media upload timeouts are excluded from server_timeout_count so large image uploads never false-alarm red T2.
@@ -1814,6 +1836,7 @@ class DiagnosticsAndEvaluationMixin:
 
         if (
             prior_hist_warning
+            or verify_403_recovering_warn
             or t2_recovering_warn
             or max_consec_miss >= 2
             or any_single_miss
@@ -1828,6 +1851,8 @@ class DiagnosticsAndEvaluationMixin:
             reasons = []
             if prior_hist_warning:
                 reasons.append(prior_hist_warning)
+            if verify_403_recovering_warn:
+                reasons.append(verify_403_recovering_warn)
             if t2_recovering_warn:
                 reasons.append(t2_recovering_warn)
             if proxy_outage_active and proxy_outage_note and eff_proxy_timeout_active >= 1:
@@ -1956,7 +1981,12 @@ class DiagnosticsAndEvaluationMixin:
             if grade == "T3":
                 for ev in notable_events:
                     if ev.category == "403":
-                        candidates.append((ev.event_key, "Antigravity 封禁告警 (T3)", ev.summary))
+                        t3_title = (
+                            "Antigravity 账号核验告警 (T3)"
+                            if getattr(ev, "is_verify_challenge_403", False)
+                            else "Antigravity 封禁告警 (T3)"
+                        )
+                        candidates.append((ev.event_key, t3_title, ev.summary))
             elif grade == "T2":
                 for ev in notable_events:
                     if ev.category == "503" or (

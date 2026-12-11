@@ -1204,6 +1204,28 @@ class PollPipelineMixin:
             for ev in annotated_notable
             if ev.category == "timeout" and ev.is_proxy_outage_timeout and not ev.is_heavy_media_timeout
         )
+        recent_verify_403 = sum(
+            1
+            for ev in annotated_notable
+            if ev.category == "403" and getattr(ev, "is_verify_challenge_403", False)
+        )
+        last_verify_403_ts = max(
+            (
+                ev.timestamp
+                for ev in annotated_notable
+                if ev.category == "403" and getattr(ev, "is_verify_challenge_403", False)
+            ),
+            default=0.0,
+        )
+        post_verify_403_main_steps = 0
+        if recent_log["403"] > 0 and recent_log["403"] == recent_verify_403 and last_verify_403_ts > 0.0:
+            post_verify_403_main_steps = sum(
+                1
+                for c in recent_active
+                if not c.is_subagent
+                for s in (c._scoped_steps_all or c.recent_steps)
+                if s.timestamp > last_verify_403_ts + 1.0
+            )
         # Recompute last_t2_error_ts strictly excluding heavy-media & proxy-outage timeouts so they never trigger/reset server T2!
         last_t2_error_ts = max(
             (
@@ -1708,6 +1730,8 @@ class PollPipelineMixin:
             cache_culprit_summary=cache_culprit_summary,
             downgraded_stale_t1=downgraded_stale_t1,
             t2_affected_model=t2_affected_model,
+            recent_verify_403=recent_verify_403,
+            post_verify_403_main_steps=post_verify_403_main_steps,
         )
 
         # Lock adaptive thresholds against live non-T0 grades (T1/T2/T3 forbids relaxation/unban; non-T0 clears soft_over_limit)

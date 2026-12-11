@@ -662,6 +662,8 @@ pub struct HealthEvalInput<'a> {
     pub proxy_outage_timeout_recent: usize,
     pub proxy_outage_timeout_active_count: Option<usize>,
     pub recent_403: usize,
+    pub recent_verify_403: usize,
+    pub post_verify_403_main_steps: usize,
     pub today_503: usize,
     pub custom_empty_acct: &'a str,
     pub switched_acct_label: &'a str,
@@ -1234,8 +1236,15 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         .saturating_sub(eff_proxy_timeout);
     let eff_503 = if eff_online { inp.recent_503 } else { 0 };
 
-    // 1. T3 (403 TOS / Ban)
-    if eff_403 > 0 {
+    // 1. T3 (403 TOS / Ban / Unrecovered or Repeated Verify Challenge)
+    let eff_verify_403 = if eff_online {
+        inp.recent_verify_403.min(eff_403)
+    } else {
+        0
+    };
+    let eff_hard_403 = eff_403.saturating_sub(eff_verify_403);
+    let mut verify_403_recovering_warn = String::new();
+    if eff_hard_403 > 0 {
         return build_out(
             "red",
             "T3",
@@ -1243,6 +1252,24 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
             format!("{hist_prefix}检测到 403 TOS/权限拒绝，请立即停止使用该账号"),
             String::new(),
         );
+    }
+    if eff_verify_403 > 0 {
+        if eff_verify_403 == 1 && inp.post_verify_403_main_steps >= 3 {
+            verify_403_recovering_warn = format!(
+                "偶发 1 次 403 账号核验 (Verify your account)，事后主对话已正常连跑 {} 步（疑似边缘风控抖动，请留意账号安全）",
+                inp.post_verify_403_main_steps
+            );
+        } else {
+            return build_out(
+                "red",
+                "T3",
+                format!("T3 账号核验{hist_head_tag} · {}", inp.active_model),
+                format!(
+                    "{hist_prefix}检测到 {eff_verify_403} 次 403 账号核验挑战 (Verify your account)，请检查客户端验证提示或暂停并发"
+                ),
+                String::new(),
+            );
+        }
     }
 
     // 2. Dynamic T2 evaluation (lightweight models NEVER whitewash flagship T2)
@@ -1551,6 +1578,7 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
 
     // 5. WARN
     let has_warn = !prior_warn_txt.is_empty()
+        || !verify_403_recovering_warn.is_empty()
         || !t2_recovering_warn.is_empty()
         || max_consec_miss >= 2
         || any_single_miss
@@ -1566,6 +1594,9 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         let mut reasons: Vec<String> = Vec::new();
         if !prior_warn_txt.is_empty() {
             reasons.push(prior_warn_txt);
+        }
+        if !verify_403_recovering_warn.is_empty() {
+            reasons.push(verify_403_recovering_warn.clone());
         }
         if !t2_recovering_warn.is_empty() {
             reasons.push(t2_recovering_warn.clone());
@@ -1787,6 +1818,8 @@ mod tests {
             proxy_outage_timeout_recent: 0,
             proxy_outage_timeout_active_count: None,
             recent_403: 0,
+            recent_verify_403: 0,
+            post_verify_403_main_steps: 0,
             today_503: 0,
             custom_empty_acct: "",
             switched_acct_label: "",
@@ -1844,6 +1877,45 @@ mod tests {
         inp_t3.recent_403 = 1;
         inp_t3.recent_503 = 5;
         assert_eq!(evaluate_health(&inp_t3).grade, "T3");
+
+        // Isolated Verify-your-account 403 WITHOUT enough post main steps stays red T3 (labeled 账号核验)
+        let mut inp_v_unrec = base_health_input(now_ts, &main_ok, &[]);
+        inp_v_unrec.recent_403 = 1;
+        inp_v_unrec.recent_verify_403 = 1;
+        inp_v_unrec.post_verify_403_main_steps = 2;
+        let out_v_unrec = evaluate_health(&inp_v_unrec);
+        assert_eq!(out_v_unrec.grade, "T3");
+        assert!(out_v_unrec.headline.contains("T3 账号核验"));
+        assert!(out_v_unrec.sub_headline.contains("Verify your account"));
+
+        // Isolated Verify-your-account 403 WITH >=3 post main steps softens to orange WARN
+        let mut inp_v_rec = base_health_input(now_ts, &main_ok, &[]);
+        inp_v_rec.recent_403 = 1;
+        inp_v_rec.recent_verify_403 = 1;
+        inp_v_rec.post_verify_403_main_steps = 10;
+        let out_v_rec = evaluate_health(&inp_v_rec);
+        assert_eq!(out_v_rec.grade, "WARN");
+        assert_eq!(out_v_rec.level, "orange");
+        assert!(out_v_rec.sub_headline.contains("偶发 1 次 403 账号核验"));
+        assert!(out_v_rec.sub_headline.contains("10 步"));
+
+        // Repeated (>=2) Verify-your-account 403 stays red T3 even with post main steps
+        let mut inp_v_rep = base_health_input(now_ts, &main_ok, &[]);
+        inp_v_rep.recent_403 = 2;
+        inp_v_rep.recent_verify_403 = 2;
+        inp_v_rep.post_verify_403_main_steps = 20;
+        let out_v_rep = evaluate_health(&inp_v_rep);
+        assert_eq!(out_v_rep.grade, "T3");
+        assert!(out_v_rep.headline.contains("T3 账号核验"));
+
+        // Mixed 1 hard ban 403 + 1 verify 403 MUST remain red T3 封禁告警
+        let mut inp_v_mix = base_health_input(now_ts, &main_ok, &[]);
+        inp_v_mix.recent_403 = 2;
+        inp_v_mix.recent_verify_403 = 1;
+        inp_v_mix.post_verify_403_main_steps = 50;
+        let out_v_mix = evaluate_health(&inp_v_mix);
+        assert_eq!(out_v_mix.grade, "T3");
+        assert!(out_v_mix.headline.contains("T3 封禁告警"));
     }
 
     #[test]

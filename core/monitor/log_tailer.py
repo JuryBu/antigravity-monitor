@@ -31,6 +31,7 @@ from core.monitor.constants import (
     _PROXY_EOF_RE,
     _PROXY_IGNORED_SOURCES,
     _QUOTA_429_RE,
+    _VERIFY_CHALLENGE_403_RE,
 )
 from core.monitor.formatting import _parse_duration_to_sec, mask_email, parse_iso_timestamp
 from core.monitor.models import LogEvent
@@ -51,7 +52,7 @@ class LanguageServerLogTailer:
         # Bounded O(1) dedup & non-inference goroutine tracking (prevents errorreport.go double counting)
         self._ignored_goroutines: OrderedDict[str, float] = OrderedDict()
         self._ignored_non_inference_403_gids: OrderedDict[str, float] = OrderedDict()
-        self._recent_error_sigs: OrderedDict[Tuple[str, str], Tuple[float, str, str]] = OrderedDict()
+        self._recent_error_sigs: OrderedDict[Tuple[str, str], Tuple[float, str, str, str]] = OrderedDict()
         self._last_event_by_cat: Dict[str, Tuple[float, str, str]] = {}
         self._last_header_gid: str = ""
         self._last_header_src: str = ""
@@ -205,11 +206,19 @@ class LanguageServerLogTailer:
             return False
         return abs(ts - prev) <= window_sec
 
-    def _mark_error_sig(self, goroutine_id: str, category: str, ts: float, source_base: str, attempt_num: str = "") -> None:
+    def _mark_error_sig(
+        self,
+        goroutine_id: str,
+        category: str,
+        ts: float,
+        source_base: str,
+        attempt_num: str = "",
+        body_low_sig: str = "",
+    ) -> None:
         if not goroutine_id:
             return
         key = (goroutine_id, category)
-        self._recent_error_sigs[key] = (ts, source_base, attempt_num)
+        self._recent_error_sigs[key] = (ts, source_base, attempt_num, body_low_sig)
         self._recent_error_sigs.move_to_end(key)
         while len(self._recent_error_sigs) > 64:
             self._recent_error_sigs.popitem(last=False)
@@ -221,16 +230,18 @@ class LanguageServerLogTailer:
         ts: float,
         source_base: str,
         attempt_num: str = "",
+        body_low_sig: str = "",
         window_sec: float = 3.0,
     ) -> bool:
         """Suppress cross-layer duplicate echoes on the same goroutine (e.g. caller.go + errorreport.go)
-        while preserving distinct retry attempts emitted repeatedly by the same source file (e.g. run.go attempt 1..4)."""
+        and same-goroutine nested errorreport.go wrapper unwraps within 0.5s,
+        while preserving distinct retry attempts or distinct error reasons."""
         if not goroutine_id:
             return False
         prev = self._recent_error_sigs.get((goroutine_id, category))
         if prev is None:
             return False
-        prev_ts, prev_src, prev_attempt = prev
+        prev_ts, prev_src, prev_attempt, prev_body = prev
         if abs(ts - prev_ts) > window_sec:
             return False
         # Distinct explicit retry attempt number (e.g. attempt 1 -> attempt 2) is always a genuine new upstream try
@@ -242,6 +253,20 @@ class LanguageServerLogTailer:
             return True
         if prev_src and source_base and prev_src != source_base:
             return True
+        # Same-goroutine nested errorreport.go wrapper unwrap echo within 0.5s
+        if (
+            source_base == "errorreport.go"
+            and prev_src == "errorreport.go"
+            and abs(ts - prev_ts) <= 0.5
+            and prev_body
+            and body_low_sig
+        ):
+            if (
+                prev_body == body_low_sig
+                or (len(body_low_sig) >= 24 and body_low_sig in prev_body)
+                or (len(prev_body) >= 24 and prev_body in body_low_sig)
+            ):
+                return True
         return False
 
     def poll(self, now_ts: Optional[float] = None) -> None:
@@ -648,6 +673,7 @@ class LanguageServerLogTailer:
         category: Optional[str] = None
         label = ""
         parsed_dur_sec: Optional[float] = None
+        is_verify_challenge_403 = False
         m_to = STREAM_TIMEOUT_RE.search(body) if ("timeout" in body_low or "timed out" in body_low) else None
         if (
             (
@@ -661,7 +687,11 @@ class LanguageServerLogTailer:
             and TOS_403_RE.search(body)
         ):
             category = "403"
-            label = "403 TOS/权限拒绝"
+            if (_ACCOUNT_BAN_403_RE.search(body) is None) and (_VERIFY_CHALLENGE_403_RE.search(body) is not None):
+                is_verify_challenge_403 = True
+                label = "403 账号核验挑战 (Verify your account)"
+            else:
+                label = "403 TOS/权限拒绝"
         elif m_to is not None:
             is_explicit_stream = m_to.group(1) is not None or ("stream idle timeout" in body_low)
             raw_dur = (m_to.group(1) or m_to.group(2) or "").strip().lower()
@@ -730,9 +760,17 @@ class LanguageServerLogTailer:
 
         m_att = ATTEMPT_NUM_RE.search(body)
         attempt_num = m_att.group(1) if m_att else ""
+        body_low_sig = body_low.strip()[:256]
 
         # Deduplicate cross-layer echoes of the exact same goroutine error (e.g. http_helpers/caller + errorreport.go)
-        if goroutine_id and self._is_cross_layer_echo(goroutine_id, category, effective_ts, src_base, attempt_num=attempt_num):
+        if goroutine_id and self._is_cross_layer_echo(
+            goroutine_id,
+            category,
+            effective_ts,
+            src_base,
+            attempt_num=attempt_num,
+            body_low_sig=body_low_sig,
+        ):
             return None
 
         # Fallback echo suppression when prior line had no goroutine ID and errorreport.go echoes within 1.5s
@@ -744,7 +782,14 @@ class LanguageServerLogTailer:
                     return None
 
         self._block_emitted_cats.add(category)
-        self._mark_error_sig(goroutine_id, category, effective_ts, src_base, attempt_num=attempt_num)
+        self._mark_error_sig(
+            goroutine_id,
+            category,
+            effective_ts,
+            src_base,
+            attempt_num=attempt_num,
+            body_low_sig=body_low_sig,
+        )
         self._last_event_by_cat[category] = (effective_ts, goroutine_id, src_base)
 
         hm = datetime.datetime.fromtimestamp(effective_ts).strftime("%H:%M:%S")
@@ -759,6 +804,7 @@ class LanguageServerLogTailer:
             summary=summary,
             event_key=event_key,
             duration_sec=parsed_dur_sec,
+            is_verify_challenge_403=is_verify_challenge_403,
         )
 
     @staticmethod

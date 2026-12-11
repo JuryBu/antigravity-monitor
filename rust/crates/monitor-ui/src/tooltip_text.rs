@@ -349,6 +349,26 @@ pub fn build_conversation_tooltip(c: &ConversationSummary, t: &ThemePalette) -> 
     out
 }
 
+fn strip_leading_hms_bracket(s: &str) -> &str {
+    let trimmed = s.trim();
+    let b = trimmed.as_bytes();
+    if b.len() >= 10
+        && b[0] == b'['
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3] == b':'
+        && b[4].is_ascii_digit()
+        && b[5].is_ascii_digit()
+        && b[6] == b':'
+        && b[7].is_ascii_digit()
+        && b[8].is_ascii_digit()
+        && b[9] == b']'
+    {
+        return trimmed[10..].trim_start();
+    }
+    trimmed
+}
+
 pub fn build_log_cell_tooltip(snap: &MonitorSnapshot, category: &str, t: &ThemePalette) -> TipLines {
     let mut out = Vec::new();
     let title = match category {
@@ -375,8 +395,22 @@ pub fn build_log_cell_tooltip(snap: &MonitorSnapshot, category: &str, t: &ThemeP
                 } else {
                     t.text_primary
                 };
+                let clean_summary = strip_leading_hms_bracket(&ev.summary);
+                let mut parts: Vec<String> = Vec::new();
+                let mod_s = ev.model.trim();
+                if !mod_s.is_empty() && !clean_summary.contains(mod_s) {
+                    parts.push(mod_s.to_string());
+                }
+                if !clean_summary.is_empty() {
+                    parts.push(clean_summary.to_string());
+                }
+                let detail = if parts.is_empty() {
+                    title.to_string()
+                } else {
+                    parts.join(" · ")
+                };
                 out.push((
-                    format!("{} {tag}{}", epoch_to_local_mdhms(ev.timestamp), ev.summary),
+                    format!("{} {tag}{detail}", epoch_to_local_mdhms(ev.timestamp)),
                     col,
                     false,
                 ));
@@ -386,4 +420,34 @@ pub fn build_log_cell_tooltip(snap: &MonitorSnapshot, category: &str, t: &ThemeP
     }
     out.push(("当前观测窗口内无该类日志记录".to_string(), t.text_secondary, false));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::themes::get_base_theme;
+    use monitor_core::models::LogEvent;
+
+    #[test]
+    fn log_cell_tooltip_strips_duplicate_hms_timestamp() {
+        let mut snap = MonitorSnapshot::default();
+        snap.recent_events_by_cat.insert(
+            "403".to_string(),
+            vec![LogEvent {
+                timestamp: 1_796_969_215.588,
+                category: "403".to_string(),
+                summary: "[14:06:55] 403 账号核验挑战 (Verify your account)".to_string(),
+                event_key: "log:403:1:abcd".to_string(),
+                model: "Neon XHigh".to_string(),
+                is_verify_challenge_403: true,
+                ..Default::default()
+            }],
+        );
+        let t = get_base_theme("obsidian_dark");
+        let lines = build_log_cell_tooltip(&snap, "403", &t);
+        assert_eq!(lines.len(), 2);
+        let row = &lines[1].0;
+        assert!(!row.contains("[14:06:55]"), "duplicate [HH:MM:SS] leaked: {row}");
+        assert!(row.contains("Neon XHigh · 403 账号核验挑战 (Verify your account)"));
+    }
 }

@@ -110,7 +110,13 @@ fn short_grade_text(snap: &MonitorSnapshot) -> String {
         "WARN" => "留意预警",
         "T1" => "T1 掉缓存",
         "T2" => "T2 限流",
-        "T3" => "T3 封禁",
+        "T3" => {
+            if snap.headline.contains("账号核验") {
+                "T3 核验"
+            } else {
+                "T3 封禁"
+            }
+        }
         other => other,
     };
     if snap.is_historical_rating && matches!(snap.grade.as_str(), "T0" | "WARN" | "T1" | "T2" | "T3") {

@@ -1169,5 +1169,142 @@ class TestWindowsEntryScriptsEncoding(unittest.TestCase):
         self.assertIn("QuoteWinArg", vbs_text)
 
 
+class TestVerifyChallenge403AndDedup(unittest.TestCase):
+    """Verify Google 403 'Verify your account' classification, nested errorreport.go dedup, and post-recovery WARN softening."""
+
+    def test_nested_errorreport_dedup_and_verify_403_recovery_softening(self) -> None:
+        from core.log_monitor import AntigravityMonitorEngine, LanguageServerLogTailer
+        from core.monitor.models import ConversationSummary, StepRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "language_server.log"
+            now_dt = datetime.datetime.now()
+            mmdd = now_dt.strftime("%m%d")
+            hms = (now_dt - datetime.timedelta(seconds=90)).strftime("%H:%M:%S")
+            lines = [
+                # Real 5ms nested errorreport.go unwrap pair -> MUST dedup to 1 verify challenge
+                f"ERROR: logging before google.Init: E{mmdd} {hms}.588970 4325300 errorreport.go:282] agent executor error: generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue.",
+                f"ERROR: logging before google.Init: E{mmdd} {hms}.593875 4325300 errorreport.go:282] generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue.",
+            ]
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tailer = LanguageServerLogTailer(log_path)
+            tailer.poll(now_ts=now_dt.timestamp())
+            recent, _today, evs = tailer.get_counts(now_ts=now_dt.timestamp(), window_min=30)
+            self.assertEqual(recent["403"], 1)
+            self.assertEqual(len(evs), 1)
+            self.assertTrue(evs[0].is_verify_challenge_403)
+            self.assertIn("403 账号核验挑战 (Verify your account)", evs[0].summary)
+
+            # Evaluate health transitions
+            eng = AntigravityMonitorEngine(read_only=True)
+            now_ts = now_dt.timestamp()
+            main_conv = ConversationSummary(
+                conversation_id="ea303c75-test",
+                short_id="ea303c",
+                model="Neon XHigh",
+                model_raw="gemini-4-neon-xhigh",
+                context_tokens=100_000,
+                max_context_tokens=512_000,
+                latest_hit_rate=99.0,
+                latest_cached_in=100_000,
+                latest_uncached_in=2000,
+                latest_timestamp=now_ts - 5.0,
+                recent_steps=[
+                    StepRecord(
+                        step_index=i,
+                        timestamp=now_ts - 60.0 + i * 5.0,
+                        model="Neon XHigh",
+                        input_tokens=2000,
+                        cache_read_tokens=100_000,
+                        output_tokens=500,
+                        total_tokens=102_000,
+                        hit_rate=98.0,
+                        classification="hit",
+                        reason="cached",
+                        context_delta=2000,
+                    )
+                    for i in range(1, 6)
+                ],
+                consec_miss=0,
+                consec_miss_start_step=0,
+                single_miss=False,
+                wasted_cold_tokens=0,
+                freshness_remaining_sec=180,
+                title="test",
+                is_subagent=False,
+            )
+            recent_log = {"503": 0, "timeout": 0, "403": 1, "retry": 0}
+            today_log = {"503": 0, "timeout": 0, "403": 1, "retry": 0}
+
+            # 1) Unrecovered (<3 post main steps) -> red T3 账号核验
+            lvl, grd, head, sub, _ = eng._evaluate_health(
+                active_model="Neon XHigh",
+                recent_log=recent_log,
+                today_log=today_log,
+                max_consec_miss=0,
+                any_single_miss=False,
+                any_slow=False,
+                today_steps=100,
+                primary=main_conv,
+                is_online=True,
+                recent_verify_403=1,
+                post_verify_403_main_steps=2,
+            )
+            self.assertEqual((lvl, grd), ("red", "T3"))
+            self.assertIn("T3 账号核验", head)
+
+            # 2) Isolated verify 403 + >=3 post main steps -> orange WARN recovery watch
+            lvl2, grd2, head2, sub2, _ = eng._evaluate_health(
+                active_model="Neon XHigh",
+                recent_log=recent_log,
+                today_log=today_log,
+                max_consec_miss=0,
+                any_single_miss=False,
+                any_slow=False,
+                today_steps=100,
+                primary=main_conv,
+                is_online=True,
+                recent_verify_403=1,
+                post_verify_403_main_steps=10,
+            )
+            self.assertEqual((lvl2, grd2), ("orange", "WARN"))
+            self.assertIn("偶发 1 次 403 账号核验", sub2)
+            self.assertIn("10 步", sub2)
+
+            # 3) Repeated (>=2) verify 403 -> strictly red T3 账号核验 even with many post steps
+            lvl3, grd3, head3, _sub3, _ = eng._evaluate_health(
+                active_model="Neon XHigh",
+                recent_log={"503": 0, "timeout": 0, "403": 2, "retry": 0},
+                today_log={"503": 0, "timeout": 0, "403": 2, "retry": 0},
+                max_consec_miss=0,
+                any_single_miss=False,
+                any_slow=False,
+                today_steps=100,
+                primary=main_conv,
+                is_online=True,
+                recent_verify_403=2,
+                post_verify_403_main_steps=30,
+            )
+            self.assertEqual((lvl3, grd3), ("red", "T3"))
+            self.assertIn("T3 账号核验", head3)
+
+            # 4) Hard TOS ban (recent_verify_403=0) -> strictly red T3 封禁告警
+            lvl4, grd4, head4, _sub4, _ = eng._evaluate_health(
+                active_model="Neon XHigh",
+                recent_log=recent_log,
+                today_log=today_log,
+                max_consec_miss=0,
+                any_single_miss=False,
+                any_slow=False,
+                today_steps=100,
+                primary=main_conv,
+                is_online=True,
+                recent_verify_403=0,
+                post_verify_403_main_steps=50,
+            )
+            self.assertEqual((lvl4, grd4), ("red", "T3"))
+            self.assertIn("T3 封禁告警", head4)
+
+
 if __name__ == "__main__":
     unittest.main()

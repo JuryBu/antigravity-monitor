@@ -268,6 +268,7 @@ class LogEvent:
     duration_sec: Optional[float] = None
     is_heavy_media_timeout: bool = False
     is_proxy_outage_timeout: bool = False
+    is_verify_challenge_403: bool = False
     media_count: int = 0
     media_bytes: int = 0
     culprit_cid: str = ""

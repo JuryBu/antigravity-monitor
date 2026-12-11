@@ -4,9 +4,9 @@
 use crate::constants::{
     account_ban_403_matches, attempt_num_re, explicit_http_503_re, full_ts_re,
     hard_403_re, http_503_re, oauth_token_503_re, proxy_eof_re, quota_429_re, retry_re,
-    stream_timeout_re, tos_403_re, CONTENT_ECHO_IGNORED_SOURCES, EXTERNAL_TOOL_IGNORED_SOURCES,
-    LOG_FAST_KEYWORDS, NON_INFERENCE_403_POLL_MARKERS, NON_INFERENCE_IGNORED_SOURCES,
-    NON_INFERENCE_RPC_MARKERS, PROXY_IGNORED_SOURCES,
+    stream_timeout_re, tos_403_re, verify_challenge_403_re, CONTENT_ECHO_IGNORED_SOURCES,
+    EXTERNAL_TOOL_IGNORED_SOURCES, LOG_FAST_KEYWORDS, NON_INFERENCE_403_POLL_MARKERS,
+    NON_INFERENCE_IGNORED_SOURCES, NON_INFERENCE_RPC_MARKERS, PROXY_IGNORED_SOURCES,
 };
 use crate::formatting::{mask_email, parse_duration_to_sec, parse_iso_timestamp};
 use crate::models::LogEvent;
@@ -86,7 +86,7 @@ pub struct LanguageServerLogTailer {
     cached_fallback_year: Option<i32>,
     ignored_goroutines: BoundedLru<String, f64>,
     ignored_non_inference_403_gids: BoundedLru<String, f64>,
-    recent_error_sigs: BoundedLru<(String, String), (f64, String, String)>,
+    recent_error_sigs: BoundedLru<(String, String), (f64, String, String, String)>,
     last_event_by_cat: HashMap<String, (f64, String, String)>,
     last_header_gid: String,
     last_header_src: String,
@@ -425,11 +425,17 @@ impl LanguageServerLogTailer {
         ts: f64,
         source_base: &str,
         attempt_num: &str,
+        body_low_sig: &str,
     ) {
         if !goroutine_id.is_empty() {
             self.recent_error_sigs.insert(
                 (goroutine_id.to_string(), category.to_string()),
-                (ts, source_base.to_string(), attempt_num.to_string()),
+                (
+                    ts,
+                    source_base.to_string(),
+                    attempt_num.to_string(),
+                    body_low_sig.to_string(),
+                ),
             );
         }
     }
@@ -441,12 +447,13 @@ impl LanguageServerLogTailer {
         ts: f64,
         source_base: &str,
         attempt_num: &str,
+        body_low_sig: &str,
         window_sec: f64,
     ) -> bool {
         if goroutine_id.is_empty() {
             return false;
         }
-        let Some((prev_ts, prev_src, prev_attempt)) = self
+        let Some((prev_ts, prev_src, prev_attempt, prev_body)) = self
             .recent_error_sigs
             .get(&(goroutine_id.to_string(), category.to_string()))
         else {
@@ -463,6 +470,22 @@ impl LanguageServerLogTailer {
         }
         if !prev_src.is_empty() && !source_base.is_empty() && prev_src != source_base {
             return true;
+        }
+        // Same-goroutine nested errorreport.go wrapper unwrap echo within 0.5s
+        // (e.g. "agent executor error: <err>" followed 5ms later by "<err>").
+        // Distinct messages on the same goroutine (e.g. account_disabled vs account banned) never contain each other.
+        if source_base == "errorreport.go"
+            && prev_src == "errorreport.go"
+            && (ts - *prev_ts).abs() <= 0.5
+            && !prev_body.is_empty()
+            && !body_low_sig.is_empty()
+        {
+            if prev_body == body_low_sig
+                || (body_low_sig.len() >= 24 && prev_body.contains(body_low_sig))
+                || (prev_body.len() >= 24 && body_low_sig.contains(prev_body.as_str()))
+            {
+                return true;
+            }
         }
         false
     }
@@ -1000,6 +1023,7 @@ impl LanguageServerLogTailer {
         let mut category: Option<&'static str> = None;
         let mut label = String::new();
         let mut parsed_dur_sec: Option<f64> = None;
+        let mut is_verify_challenge_403 = false;
 
         let m_to = if body_low.contains("timeout") || body_low.contains("timed out") {
             stream_timeout_re().captures(body)
@@ -1016,7 +1040,12 @@ impl LanguageServerLogTailer {
             && tos_403_re().is_match(body)
         {
             category = Some("403");
-            label = "403 TOS/权限拒绝".to_string();
+            if !account_ban_403_matches(body) && verify_challenge_403_re().is_match(body) {
+                is_verify_challenge_403 = true;
+                label = "403 账号核验挑战 (Verify your account)".to_string();
+            } else {
+                label = "403 TOS/权限拒绝".to_string();
+            }
         } else if let Some(cap_to) = m_to {
             let is_explicit_stream =
                 cap_to.get(1).is_some() || body_low.contains("stream idle timeout");
@@ -1100,8 +1129,18 @@ impl LanguageServerLogTailer {
             .and_then(|c| c.get(1))
             .map_or("", |m| m.as_str());
 
+        let body_low_sig = prefix_chars(body_low.trim(), 256);
+
         if !goroutine_id.is_empty()
-            && self.is_cross_layer_echo(&goroutine_id, cat, effective_ts, &src_base, attempt_num, 3.0)
+            && self.is_cross_layer_echo(
+                &goroutine_id,
+                cat,
+                effective_ts,
+                &src_base,
+                attempt_num,
+                body_low_sig,
+                3.0,
+            )
         {
             return None;
         }
@@ -1119,7 +1158,14 @@ impl LanguageServerLogTailer {
         }
 
         self.block_emitted_cats.insert(cat.to_string());
-        self.mark_error_sig(&goroutine_id, cat, effective_ts, &src_base, attempt_num);
+        self.mark_error_sig(
+            &goroutine_id,
+            cat,
+            effective_ts,
+            &src_base,
+            attempt_num,
+            body_low_sig,
+        );
         self.last_event_by_cat.insert(
             cat.to_string(),
             (effective_ts, goroutine_id, src_base),
@@ -1146,6 +1192,7 @@ impl LanguageServerLogTailer {
             duration_sec: parsed_dur_sec,
             is_heavy_media_timeout: false,
             is_proxy_outage_timeout: false,
+            is_verify_challenge_403,
             media_count: 0,
             media_bytes: 0,
             culprit_cid: String::new(),
@@ -1556,6 +1603,55 @@ mod tests {
         assert_eq!(evs[0].category, "timeout");
         assert_eq!(evs[0].duration_sec, Some(600.0));
         assert!(evs[0].summary.contains("流超时 (10m)"));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn verify_challenge_403_dedups_nested_errorreport_and_preserves_distinct_bans() {
+        let p = temp_log_path("verify_403_dedup");
+        {
+            let mut f = File::create(&p).unwrap();
+            // 1. Real 5ms nested errorreport.go unwrap pair for Verify your account -> MUST dedup to 1 verify challenge
+            writeln!(
+                f,
+                "ERROR: logging before google.Init: E1211 14:06:55.588970 4325300 errorreport.go:282] agent executor error: generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue."
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "ERROR: logging before google.Init: E1211 14:06:55.593875 4325300 errorreport.go:282] generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue."
+            )
+            .unwrap();
+            // 2. Two distinct ban reasons on same goroutine within 10ms -> MUST keep both as hard bans (not verify!)
+            writeln!(
+                f,
+                "ERROR: logging before google.Init: E1211 14:07:10.310000 91002 errorreport.go:307] PERMISSION_DENIED (code 403): account_disabled"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "ERROR: logging before google.Init: E1211 14:07:10.320000 91002 errorreport.go:307] PERMISSION_DENIED (code 403): account banned"
+            )
+            .unwrap();
+            // 3. Explicit TOS_VIOLATION even if text mentions verify -> MUST remain hard ban!
+            writeln!(
+                f,
+                "ERROR: logging before google.Init: E1211 14:07:20.100000 91003 errorreport.go:307] PERMISSION_DENIED (code 403): TOS_VIOLATION Verify your account"
+            )
+            .unwrap();
+        }
+        let now_dt = Local.with_ymd_and_hms(2026, 12, 11, 14, 10, 0).single().unwrap();
+        let now_ts = now_dt.timestamp() as f64;
+        let mut tailer = LanguageServerLogTailer::new(p.clone());
+        tailer.poll(now_ts);
+        let evs = tailer.query_window(now_ts - 600.0, now_ts);
+        assert_eq!(evs.len(), 4);
+        assert!(evs[0].is_verify_challenge_403);
+        assert!(evs[0].summary.contains("403 账号核验挑战 (Verify your account)"));
+        assert!(!evs[1].is_verify_challenge_403);
+        assert!(!evs[2].is_verify_challenge_403);
+        assert!(!evs[3].is_verify_challenge_403);
+        assert!(evs[3].summary.contains("403 TOS/权限拒绝"));
         let _ = fs::remove_file(&p);
     }
 }

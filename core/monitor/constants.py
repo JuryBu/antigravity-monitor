@@ -206,6 +206,12 @@ _ACCOUNT_BAN_403_RE = re.compile(
     re.I,
 )
 
+# Google account verification challenge 403 pattern (distinct from permanent TOS ban)
+_VERIFY_CHALLENGE_403_RE = re.compile(
+    r"(?:verify[ \t]+your[ \t]+account|verification[ \t]+required|validation[_\t ]+required|validate[ \t]+your[ \t]+account)",
+    re.I,
+)
+
 
 # Narrow pattern for an OAuth token endpoint 503 wrapped inside an inference URL error (never mutes 403/retry/goroutine)
 _OAUTH_TOKEN_503_RE = re.compile(

@@ -2760,6 +2760,8 @@ impl AntigravityMonitorEngine {
         let mut r503 = 0usize;
         let mut rto = 0usize;
         let mut r403 = 0usize;
+        let mut r403_verify = 0usize;
+        let mut last_verify_403_ts = 0.0_f64;
         let mut rret = 0usize;
         let mut heavy_to = 0usize;
         let mut proxy_to = 0usize;
@@ -2800,6 +2802,12 @@ impl AntigravityMonitorEngine {
                 }
                 "403" => {
                     r403 += 1;
+                    if ev.is_verify_challenge_403 {
+                        r403_verify += 1;
+                        if ev.timestamp >= last_verify_403_ts {
+                            last_verify_403_ts = ev.timestamp;
+                        }
+                    }
                     notable.push(ev.clone());
                 }
                 "retry" => {
@@ -2895,6 +2903,21 @@ impl AntigravityMonitorEngine {
                 }
             }
         }
+
+        let post_verify_403_main_steps: usize =
+            if r403 > 0 && r403 == r403_verify && last_verify_403_ts > 0.0 {
+                recent_bundles
+                    .iter()
+                    .filter(|b| !b.0.is_subagent)
+                    .map(|b| {
+                        b.1.iter()
+                            .filter(|s| s.timestamp > last_verify_403_ts + 1.0)
+                            .count()
+                    })
+                    .sum()
+            } else {
+                0
+            };
 
         // 7. Model performance stats & Steps aggregation (move-drop heavy step/gen vecs BEFORE 15d hist scan!)
         let model_stats = self.compute_recent_model_stats(
@@ -3241,6 +3264,8 @@ impl AntigravityMonitorEngine {
             proxy_outage_timeout_recent: proxy_to,
             proxy_outage_timeout_active_count: Some(proxy_outage_timeout_active_count),
             recent_403: r403,
+            recent_verify_403: r403_verify,
+            post_verify_403_main_steps,
             today_503: t503,
             custom_empty_acct,
             switched_acct_label,
