@@ -26,6 +26,37 @@ fn level_color(snap: &MonitorSnapshot, t: &ThemePalette) -> Rgb {
     }
 }
 
+fn format_cache_culprit_banner(snap: &MonitorSnapshot) -> String {
+    let culprit = snap.cache_culprit_summary.trim();
+    if culprit.is_empty() {
+        return String::new();
+    }
+    let waste_part = if snap.wasted_cold_tokens_total > 0 {
+        format!(" · 多耗冷算 {}", format_tokens(snap.wasted_cold_tokens_total))
+    } else {
+        String::new()
+    };
+    if snap.max_consec_miss >= 3 {
+        format!("连续 {} 步异常掉缓存：{culprit}{waste_part}", snap.max_consec_miss)
+    } else if snap.max_consec_miss == 2 {
+        format!("连续 2 步异常掉缓存(观察中)：{culprit}{waste_part}")
+    } else if snap.max_abnormal_recent10 >= 4 {
+        format!(
+            "近 10 步频繁掉缓存 ({} 次)：{culprit}{waste_part}",
+            snap.max_abnormal_recent10
+        )
+    } else if snap.is_historical_rating || snap.history_range != "30m" {
+        let win_lbl = if snap.history_range_label.trim().is_empty() {
+            "历史窗口"
+        } else {
+            snap.history_range_label.trim()
+        };
+        format!("{win_lbl}内曾掉缓存：{culprit}{waste_part}")
+    } else {
+        format!("单步异常掉缓存：{culprit}{waste_part}")
+    }
+}
+
 pub fn render_expanded_panel(
     view: &mut ExpandedPanelView,
     dpi: DpiScale,
@@ -825,7 +856,7 @@ pub fn render_expanded_panel(
         let banner_txt = if !snap.proxy_outage_note.is_empty() {
             snap.proxy_outage_note.clone()
         } else if !snap.cache_culprit_summary.is_empty() {
-            snap.cache_culprit_summary.clone()
+            format_cache_culprit_banner(snap)
         } else if !snap.t2_recovery_note.is_empty() {
             snap.t2_recovery_note.clone()
         } else if let Some((ref msg, _, exp)) = state.toast_banner {
@@ -1022,4 +1053,31 @@ fn draw_conv_row(
     let tps_col = if c.speed_status == "slow" { t.orange } else { t.cyan };
     view.canvas
         .draw_text_single(x, y, cols[8] - 2, h, &tps_s, f_mono, tps_col, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_culprit_banner_includes_human_readable_prefix_and_waste() {
+        let mut snap = MonitorSnapshot::default();
+        snap.history_range = "30m".to_string();
+        snap.cache_culprit_summary = "feb5f8 (12-12)".to_string();
+        snap.wasted_cold_tokens_total = 379_667;
+        let single = format_cache_culprit_banner(&snap);
+        assert!(single.starts_with("单步异常掉缓存：feb5f8 (12-12)"), "got: {single}");
+        assert!(single.contains("多耗冷算 379.7K"), "got: {single}");
+
+        snap.max_consec_miss = 3;
+        let consec = format_cache_culprit_banner(&snap);
+        assert!(consec.starts_with("连续 3 步异常掉缓存：feb5f8 (12-12)"), "got: {consec}");
+
+        snap.max_consec_miss = 0;
+        snap.is_historical_rating = true;
+        snap.history_range = "6h".to_string();
+        snap.history_range_label = "近 6 小时".to_string();
+        let hist = format_cache_culprit_banner(&snap);
+        assert!(hist.starts_with("近 6 小时内曾掉缓存：feb5f8 (12-12)"), "got: {hist}");
+    }
 }
