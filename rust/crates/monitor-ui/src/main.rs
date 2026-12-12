@@ -278,8 +278,8 @@ struct AppRuntime {
     hover_source: u8, // 0=none, 1=capsule, 2=panel
     hover_cursor: (i32, i32),
     last_watchdog: Instant,
-    last_poll_sent: Instant,
-    last_update_check: Instant,
+    last_poll_sent: Option<Instant>,
+    next_update_check_at: Instant,
     mouse_tracking_capsule: bool,
     mouse_tracking_panel: bool,
     restart_requested: bool,
@@ -964,7 +964,7 @@ impl AppRuntime {
     }
 
     fn request_poll(&mut self, force_account: bool) {
-        self.last_poll_sent = Instant::now();
+        self.last_poll_sent = Some(Instant::now());
         let _ = self.cmd_tx.send(EngineCmd::PollNow {
             force_account,
             view_account: self.state.view_account.clone(),
@@ -1076,7 +1076,11 @@ impl AppRuntime {
         }
         // Poll scheduling
         let poll_ms = self.state.config.poll_interval_ms.clamp(1000, 30_000) as u64;
-        if !self.state.dragging_any && self.last_poll_sent.elapsed() >= Duration::from_millis(poll_ms) {
+        if !self.state.dragging_any
+            && self
+                .last_poll_sent
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(poll_ms))
+        {
             self.request_poll(false);
         }
         // Topmost watchdog (every ~700ms)
@@ -1109,13 +1113,11 @@ impl AppRuntime {
                 }
             }
         }
-        // Periodic update check
-        if self.state.config.update_check_enabled {
+        // Periodic update check (forward deadline; never subtract Duration from Instant on low-uptime Windows boot!)
+        if self.state.config.update_check_enabled && Instant::now() >= self.next_update_check_at {
             let mins = self.state.config.update_check_interval_min.max(15) as u64;
-            if self.last_update_check.elapsed() >= Duration::from_secs(mins * 60) {
-                self.last_update_check = Instant::now();
-                let _ = self.cmd_tx.send(EngineCmd::CheckUpdate { is_manual: false });
-            }
+            self.next_update_check_at = Instant::now() + Duration::from_secs(mins * 60);
+            let _ = self.cmd_tx.send(EngineCmd::CheckUpdate { is_manual: false });
         }
     }
 
@@ -2552,8 +2554,8 @@ fn main() -> ExitCode {
             hover_source: 0,
             hover_cursor: (0, 0),
             last_watchdog: Instant::now(),
-            last_poll_sent: Instant::now() - Duration::from_secs(60),
-            last_update_check: Instant::now(),
+            last_poll_sent: None,
+            next_update_check_at: Instant::now() + Duration::from_secs(3600),
             mouse_tracking_capsule: false,
             mouse_tracking_panel: false,
             restart_requested: false,
@@ -2725,9 +2727,8 @@ fn main() -> ExitCode {
         hover_source: 0,
         hover_cursor: (0, 0),
         last_watchdog: Instant::now(),
-        last_poll_sent: Instant::now() - Duration::from_secs(60),
-        last_update_check: Instant::now()
-            - Duration::from_secs(cfg.update_check_interval_min.max(15) as u64 * 60 - 8),
+        last_poll_sent: None,
+        next_update_check_at: Instant::now() + Duration::from_secs(8),
         mouse_tracking_capsule: false,
         mouse_tracking_panel: false,
         restart_requested: false,

@@ -1168,6 +1168,33 @@ class TestWindowsEntryScriptsEncoding(unittest.TestCase):
         self.assertIn("--python", vbs_text)
         self.assertIn("QuoteWinArg", vbs_text)
 
+    def test_rust_never_subtracts_duration_from_instant(self) -> None:
+        """Guard against Windows low-uptime boot panics (`overflow when subtracting duration from instant`).
+
+        On Windows, std::time::Instant::now() starts at 0 on boot (QueryPerformanceCounter).
+        Subtracting Duration directly (e.g. `Instant::now() - Duration::from_secs(3600)`) panics and aborts
+        the GUI process whenever system uptime is shorter than the subtracted duration.
+        """
+        repo_root = Path(__file__).resolve().parent.parent
+        rust_crates = repo_root / "rust" / "crates"
+        if not rust_crates.is_dir():
+            return
+        import re
+
+        bad_re = re.compile(r"Instant::now\(\)\s*(?:-\s*Duration|\.\s*sub\s*\()", re.DOTALL)
+        offenders = []
+        for rs_file in sorted(rust_crates.rglob("*.rs")):
+            raw = rs_file.read_text(encoding="utf-8", errors="replace")
+            # Strip single-line // comments before scanning multi-line subtraction patterns
+            code_only = "\n".join(line.split("//", 1)[0] for line in raw.splitlines())
+            if bad_re.search(code_only):
+                offenders.append(str(rs_file.relative_to(repo_root)))
+        self.assertEqual(
+            offenders,
+            [],
+            f"Unchecked Instant::now() - Duration found (panics after Windows reboot!): {offenders}",
+        )
+
 
 class TestVerifyChallenge403AndDedup(unittest.TestCase):
     """Verify Google 403 'Verify your account' classification, nested errorreport.go dedup, and post-recovery WARN softening."""
