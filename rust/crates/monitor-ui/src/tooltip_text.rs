@@ -1,12 +1,12 @@
 //! Tooltip text builders covering all 7+ HUD categories and 10-step conversation breakdowns.
 
-use crate::focus::resolve_focus;
+use crate::focus::{live_snap_elapsed_sec, resolve_focus};
 use crate::themes::{Rgb, ThemePalette};
-use monitor_core::constants::{cache_reason_cn, T1_CONSEC_MISS_THRESHOLD};
+use monitor_core::constants::{cache_reason_cn, FRESHNESS_RESCUE_WINDOW_SEC, T1_CONSEC_MISS_THRESHOLD};
 use monitor_core::formatting::{
-    epoch_to_local_mdhms, format_bytes_human, format_countdown, format_delta_tokens,
-    format_freshness_card_main, format_media_size, format_relative_age, format_thousands,
-    format_tokens, resolve_cache_visual_tier,
+    compute_freshness_zone, epoch_to_local_mdhms, format_bytes_human, format_countdown,
+    format_delta_tokens, format_freshness_card_main, format_media_size, format_relative_age,
+    format_thousands, format_tokens, resolve_cache_visual_tier,
 };
 use monitor_core::models::{ConversationSummary, MonitorSnapshot};
 
@@ -91,8 +91,20 @@ pub fn build_cache_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &The
 pub fn build_speed_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &ThemePalette) -> TipLines {
     let mut out = Vec::new();
     let focus = resolve_focus(snap, pinned);
-    let model = if focus.model.is_empty() { snap.active_model.as_str() } else { focus.model };
-    out.push((format!("平均速度与首字延迟 ({model})"), t.cyan, true));
+    let head_title = if focus.is_pinned {
+        let model = if focus.model.is_empty() { snap.active_model.as_str() } else { focus.model };
+        format!("平均速度与首字延迟 ({model} · 已固定)")
+    } else if focus.speed_conv_count > 1 {
+        if let Some(m) = focus.pooled_uniform_model {
+            format!("平均速度与首字延迟 ({m} · 活跃{}对话)", focus.speed_conv_count)
+        } else {
+            format!("平均速度与首字延迟 (活跃{}对话综合)", focus.speed_conv_count)
+        }
+    } else {
+        let model = if focus.model.is_empty() { snap.active_model.as_str() } else { focus.model };
+        format!("平均速度与首字延迟 ({model})")
+    };
+    out.push((head_title, t.cyan, true));
     for (i, line) in focus.speed_tooltip_lines().into_iter().enumerate() {
         let col = if i == 0 {
             if focus.speed_status == "slow" { t.orange } else { t.text_primary }
@@ -151,13 +163,29 @@ pub fn build_freshness_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: 
         out.push(("当前暂无活跃大上下文主对话（≥100K）".to_string(), t.text_secondary, false));
         return out;
     }
+    let live_dt = live_snap_elapsed_sec(snap);
     for fc in snap.large_freshness_list.iter().take(6) {
-        let expire_left = fc
-            .freshness_remaining_sec
-            .map(|rem| rem.saturating_add(fc.freshness_rescue_sec.max(0)));
+        let rem_live = if live_dt > 0 && fc.freshness_invalid_reason.is_empty() {
+            fc.freshness_remaining_sec.map(|r| r.saturating_sub(live_dt))
+        } else {
+            fc.freshness_remaining_sec
+        };
+        let rw = if fc.freshness_expire_sec > 0 {
+            fc.freshness_rescue_sec.max(0)
+        } else if fc.freshness_rescue_sec > 0 {
+            fc.freshness_rescue_sec
+        } else {
+            FRESHNESS_RESCUE_WINDOW_SEC
+        };
+        let zone_live = if live_dt > 0 && fc.freshness_invalid_reason.is_empty() && rem_live.is_some() {
+            compute_freshness_zone(rem_live, &fc.freshness_invalid_reason, rw)
+        } else {
+            fc.freshness_zone.as_str()
+        };
+        let expire_left = rem_live.map(|rem| rem.saturating_add(rw));
         let (st_txt, col_k) = format_freshness_card_main(
-            &fc.freshness_zone,
-            fc.freshness_remaining_sec,
+            zone_live,
+            rem_live,
             expire_left,
             fc.freshness_hit_prob_pct,
             fc.consec_miss,

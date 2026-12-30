@@ -1082,7 +1082,8 @@ class SlotSubagentCleaner:
                 tmp_tar.unlink(missing_ok=True)
             except OSError:
                 pass
-            return False, f"tar_archive_failed:{exc}", []
+            from core.monitor.formatting import sanitize_local_paths
+            return False, f"tar_archive_failed:{sanitize_local_paths(str(exc))}", []
 
     def _remove_single_path(self, target: Path, mode: str) -> Tuple[bool, str]:
         if _is_reparse_or_symlink(target):
@@ -1411,7 +1412,7 @@ class SlotSubagentCleaner:
                     "last_skip_reason": res.last_skip_reason,
                     "brain_remove_failed": brain_fail_count,
                     "remaining_db": res.remaining_db_count,
-                    "archive_path": archive_tar_str,
+                    "archive_path": (lambda _p: __import__("core.monitor.formatting", fromlist=["sanitize_local_paths"]).sanitize_local_paths(_p))(archive_tar_str),
                 }
             )
             return res

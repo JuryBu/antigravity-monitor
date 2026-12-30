@@ -1734,13 +1734,35 @@ impl AccountSwitchLedger {
 }
 
 fn parse_cockpit_log_file(path: &Path) -> Vec<(f64, String)> {
-    let Ok(bytes) = fs::read(path) else {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    const MAX_COCKPIT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+    let Ok(mut fh) = fs::File::open(path) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let size = fh.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut skip_first = false;
+    if size > MAX_COCKPIT_TAIL_BYTES {
+        if fh.seek(SeekFrom::Start(size - MAX_COCKPIT_TAIL_BYTES)).is_ok() {
+            skip_first = true;
+        }
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, fh);
     let mut rows = Vec::new();
-    for line in text.lines() {
-        if let Some(ev) = parse_cockpit_switch_line(line) {
+    let mut line_buf = Vec::with_capacity(512);
+    loop {
+        line_buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if skip_first {
+            skip_first = false;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line_buf);
+        if let Some(ev) = parse_cockpit_switch_line(line.trim_end_matches(&['\r', '\n'][..])) {
             rows.push(ev);
         }
     }

@@ -854,7 +854,12 @@ impl LanguageServerLogTailer {
 
         let is_cold_start = !self.initialized;
         let mut discard_first_partial = false;
+        const STEADY_MAX_CATCHUP_BYTES: u64 = 4 * 1024 * 1024;
         if is_cold_start && size > COLD_START_TAIL_BYTES {
+            self.offset = size - COLD_START_TAIL_BYTES;
+            discard_first_partial = true;
+        } else if !is_cold_start && size.saturating_sub(self.offset) > STEADY_MAX_CATCHUP_BYTES {
+            // Bound single-poll steady-state catch-up (e.g. post-sleep / log storm) so GUI RAM stays <25 MB
             self.offset = size - COLD_START_TAIL_BYTES;
             discard_first_partial = true;
         }

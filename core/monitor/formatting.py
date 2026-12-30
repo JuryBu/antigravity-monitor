@@ -542,6 +542,30 @@ def _mask_identifier(ident: str) -> str:
     return f"{clean[:2]}***{clean[-1]}"
 
 
+_WIN_USERS_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/])([^\\/\s'\"\)\],;]+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_local_paths(text: str) -> str:
+    """Mask emails, OS usernames, and absolute home/profile paths across any Windows drive letter."""
+    if not text:
+        return ""
+    s = mask_email(str(text))
+    for env_k, token in (
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("APPDATA", "%APPDATA%"),
+        ("USERPROFILE", "%USERPROFILE%"),
+        ("TEMP", "%TEMP%"),
+    ):
+        val = (os.environ.get(env_k) or "").strip()
+        if len(val) >= 4:
+            for pat in (val, val.replace("\\", "/")):
+                s = re.sub(re.escape(pat), lambda _m, tok=token: tok, s, flags=re.IGNORECASE)
+    return _WIN_USERS_PATH_RE.sub(r"\1***", s)
+
+
 def short_email_label(email: str) -> str:
     """Short masked label for compact HUD display (masks both email & plain usernames)."""
     if not email or not email.strip():

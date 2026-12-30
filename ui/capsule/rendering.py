@@ -1027,6 +1027,11 @@ class CapsuleRenderingMixin:
             pass
 
     def _on_resize_start(self, event: tk.Event) -> None:
+        self._dragging = True
+        try:
+            self._drag_idle_event.clear()
+        except Exception:
+            pass
         self._resize_origin_y = event.y_root
         self._resize_origin_rows = self._conv_list_rows
 
@@ -1045,8 +1050,20 @@ class CapsuleRenderingMixin:
                 self._sync_custom_scrollbar()
 
     def _on_resize_end(self, _event: tk.Event) -> None:
+        self._dragging = False
+        try:
+            self._drag_idle_event.set()
+        except Exception:
+            pass
         self._save_config_patch({"conv_list_rows": self._conv_list_rows})
-        self._clamp_window_to_screen()
+        self._clamp_window_to_screen(force=True)
+        pending = getattr(self, "_pending_drag_snapshot", None)
+        if pending is not None:
+            self._pending_drag_snapshot = None
+            try:
+                self._render_snapshot(pending)
+            except Exception:
+                pass
 
     def _draw_conversation_bars(self, snap: MonitorSnapshot) -> None:
         if not self._expanded_built:

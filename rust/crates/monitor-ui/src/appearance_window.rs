@@ -98,6 +98,7 @@ pub struct AppearanceWindowView {
     pub dragging: bool,
     pub drag_start_screen: (i32, i32),
     pub drag_win_start: (i32, i32),
+    pub suppress_edit_change: bool,
 }
 
 impl Default for AppearanceWindowView {
@@ -124,6 +125,7 @@ impl Default for AppearanceWindowView {
             dragging: false,
             drag_start_screen: (0, 0),
             drag_win_start: (0, 0),
+            suppress_edit_change: false,
         }
     }
 }
@@ -206,11 +208,25 @@ impl AppearanceWindowView {
         self.draft = cfg.clone();
         self.status_msg.clear();
         self.status_is_err = false;
+        self.suppress_edit_change = true;
         set_edit_text(self.accent_edit, &self.draft.accent_color);
         set_edit_text(self.subtitle_edit, &self.draft.custom_subtitle);
+        self.suppress_edit_change = false;
+    }
+
+    pub fn cancel_interaction(&mut self) {
+        self.dragging = false;
+        self.active_slider = ActiveSlider::None;
+    }
+
+    pub fn has_active_capture(&self) -> bool {
+        self.dragging || self.active_slider != ActiveSlider::None
     }
 
     pub fn sync_edits(&mut self) -> Option<UiAction> {
+        if self.suppress_edit_change {
+            return None;
+        }
         let mut changed = false;
         let raw_acc = get_edit_text(self.accent_edit);
         let norm_acc = if raw_acc.trim().is_empty() {
@@ -384,7 +400,9 @@ impl AppearanceWindowView {
             }
             AppearanceHit::Accent(hex) => {
                 self.draft.accent_color = hex.to_string();
+                self.suppress_edit_change = true;
                 set_edit_text(self.accent_edit, hex);
+                self.suppress_edit_change = false;
             }
             AppearanceHit::WpSource(s) => {
                 self.draft.wallpaper_source = s.to_string();

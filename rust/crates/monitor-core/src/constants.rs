@@ -18,7 +18,7 @@ pub const HELIUM_DEFAULT_SLOW_TTFT_SEC: f64 = 40.0;
 pub const HELIUM_DEFAULT_FULL_SPEED_TPS: f64 = 100.0;
 pub const HELIUM_DEFAULT_FRESHNESS_WINDOW_SEC: i64 = 150;
 
-/// Exact cross-version Win32 kernel object names (100% compatible with Python v7.4.3).
+/// Exact cross-version Win32 kernel object names (compatible across Python and Rust runtimes).
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AntigravityMonitorSingleInstanceMutex_v1";
 pub const SINGLE_INSTANCE_WAKE_EVENT_NAME: &str = "Local\\AntigravityMonitorWakeupEvent_v1";
 pub const SLOT_CLEANUP_MUTEX_NAME: &str = "Local\\AntigravityMonitorSlotCleanupMutex_v1";

@@ -1360,8 +1360,8 @@ class CapsuleBuilderMixin:
                 self.root.wm_minsize(target_w, 1)
                 dwin.wm_minsize(target_w, 1)
                 self._root_min_w = target_w
-                self.root.geometry(f"+{new_x}+{new_y}")
-                dwin.geometry(f"+{det_x}+{det_y}")
+                self.root.geometry(f"{target_w}x{bar_req_h}+{new_x}+{new_y}")
+                dwin.geometry(f"{target_w}x{det_req_h}+{det_x}+{det_y}")
                 dwin_just_shown = dwin.state() == "withdrawn"
                 if dwin_just_shown:
                     dwin.deiconify()

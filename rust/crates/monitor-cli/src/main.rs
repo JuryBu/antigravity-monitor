@@ -165,21 +165,7 @@ fn write_json_error(err: &str) {
 }
 
 fn sanitize_path_for_output(p: &str) -> String {
-    let masked = mask_email(p);
-    if masked.is_empty() {
-        return masked;
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        let prof = profile.trim();
-        if !prof.is_empty() {
-            let prof_low = prof.to_ascii_lowercase();
-            let cur_low = masked.to_ascii_lowercase();
-            if cur_low.starts_with(&prof_low) {
-                return format!("%USERPROFILE%{}", &masked[prof.len()..]);
-            }
-        }
-    }
-    masked
+    monitor_core::formatting::sanitize_local_paths(p)
 }
 
 fn run_inner(want_json_early: bool) -> i32 {
@@ -245,11 +231,11 @@ fn run_inner(want_json_early: bool) -> i32 {
                 "summary": res.summary,
                 "released_at": res.released_at,
                 "install_mode": res.install_mode,
-                "error": res.error,
+                "error": sanitize_path_for_output(&res.error),
             });
             write_stdout_line(&mask_email(&serde_json::to_string_pretty(&payload).unwrap()));
         } else if !res.error.is_empty() {
-            eprintln!("{}", mask_email(&res.error));
+            eprintln!("{}", sanitize_path_for_output(&res.error));
         } else if res.has_update {
             write_stdout_line(&mask_email(&format!(
                 "发现新版本 v{}（当前 v{}，安装模式={}）：{}",
@@ -311,11 +297,11 @@ fn run_inner(want_json_early: bool) -> i32 {
                 "skipped_recycle_unavailable_count": res.skipped_recycle_unavailable_count,
                 "remaining_db_count": res.remaining_db_count,
                 "archive_path": sanitize_path_for_output(&res.archive_path),
-                "error": mask_email(&res.error),
+                "error": sanitize_path_for_output(&res.error),
             });
             write_stdout_line(&mask_email(&serde_json::to_string_pretty(&payload).unwrap()));
         } else if !res.error.is_empty() {
-            eprintln!("子代理清理中止: {}", mask_email(&res.error));
+            eprintln!("子代理清理中止: {}", sanitize_path_for_output(&res.error));
         } else if res.dry_run {
             write_stdout_line(&mask_email(&format!(
                 "[预览模式] 保护期 {}m · 可安全清理 {} 条老旧子代理（约 {}），当前本地会话 {} 条",

@@ -162,6 +162,7 @@ impl StackTailSig {
         &self.buf[..self.len]
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
@@ -372,15 +373,23 @@ fn read_bounded_jsonl_line(
             if out_buf.len() + take <= eff_cap {
                 out_buf.extend_from_slice(slice);
             } else {
-                let need_head = LONG_LINE_KEEP_HEAD.saturating_sub(out_buf.len());
-                if need_head > 0 {
-                    out_buf.extend_from_slice(&slice[..need_head.min(take)]);
-                } else if out_buf.len() > LONG_LINE_KEEP_HEAD {
-                    out_buf.truncate(LONG_LINE_KEEP_HEAD);
-                }
-                truncated = true;
+                // Preserve tail bytes already buffered in `out_buf` before truncating to head!
                 long_tail.clear_with_cap(keep_tail);
                 long_tail_init = true;
+                if out_buf.len() > LONG_LINE_KEEP_HEAD {
+                    let prev_tail_start = out_buf
+                        .len()
+                        .saturating_sub(keep_tail)
+                        .max(LONG_LINE_KEEP_HEAD);
+                    long_tail.push_slice(&out_buf[prev_tail_start..]);
+                    out_buf.truncate(LONG_LINE_KEEP_HEAD);
+                } else {
+                    let need_head = LONG_LINE_KEEP_HEAD.saturating_sub(out_buf.len());
+                    if need_head > 0 {
+                        out_buf.extend_from_slice(&slice[..need_head.min(take)]);
+                    }
+                }
+                truncated = true;
                 long_tail.push_slice(slice);
             }
         } else {
@@ -440,8 +449,14 @@ fn read_head_tail_jsonl_line(
                 if need > 0 {
                     out_buf.extend_from_slice(&slice[..need.min(take)]);
                 }
+                let rem = &slice[need.min(take)..];
+                if rem.len() < max_tail && !out_buf.is_empty() {
+                    let want_prev = max_tail - rem.len();
+                    let prev_start = out_buf.len().saturating_sub(want_prev);
+                    tail_ring.push_slice(&out_buf[prev_start..]);
+                }
                 truncated = true;
-                tail_ring.push_slice(slice);
+                tail_ring.push_slice(rem);
             }
         } else {
             tail_ring.push_slice(slice);
@@ -865,18 +880,29 @@ impl CompactTranscript {
             ct.push_step(s);
         }
         if trim {
-            ct.trim_for_steady_cache(0.0);
+            ct.trim_for_steady_cache(0.0, 0.0);
         }
         ct.raw_steps.shrink_to_fit();
         ct
     }
 
-    fn trim_for_steady_cache(&mut self, now_ts: f64) {
+    fn trim_for_steady_cache(&mut self, now_ts: f64, preserve_from_ts: f64) {
         if self.raw_steps.len() > COMPACT_STEP_MIN_TAIL {
-            let keep_cutoff = if now_ts > 0.0 {
+            let mut keep_cutoff = if now_ts > 0.0 {
                 now_ts - COMPACT_STEP_RETENTION_SEC
             } else {
                 self.inc.max_step_ts - COMPACT_STEP_RETENTION_SEC
+            };
+            // Honor wider requested lookback (e.g. 7d view or idle Pass 1 fallback) so steady cache
+            // never trims back to 25h and triggers perpetual every-2.5s 190MB cold rescans!
+            let widened = preserve_from_ts > 0.0 && preserve_from_ts < keep_cutoff;
+            if widened {
+                keep_cutoff = preserve_from_ts;
+            }
+            let soft_cap = if widened {
+                COMPACT_STEP_SOFT_CAP * 4
+            } else {
+                COMPACT_STEP_SOFT_CAP
             };
             let tail_floor = self.raw_steps.len().saturating_sub(COMPACT_STEP_MIN_TAIL);
             let mut drop_n = 0usize;
@@ -888,8 +914,8 @@ impl CompactTranscript {
                     .unwrap_or(tail_floor);
                 drop_n = first_recent.min(tail_floor);
             }
-            if self.raw_steps.len().saturating_sub(drop_n) > COMPACT_STEP_SOFT_CAP {
-                drop_n = self.raw_steps.len() - COMPACT_STEP_SOFT_CAP;
+            if self.raw_steps.len().saturating_sub(drop_n) > soft_cap {
+                drop_n = self.raw_steps.len() - soft_cap;
             }
             if drop_n > 0 {
                 self.raw_steps.drain(..drop_n);
@@ -1286,7 +1312,11 @@ fn extract_json_i64_fast(buf: &[u8], key_quoted: &[u8]) -> Option<i64> {
     while i < buf.len() && buf[i].is_ascii_digit() {
         i += 1;
     }
-    if i == digit_start {
+    // Reject numbers split across the 640B/1024B head boundary (must terminate on a JSON delimiter)
+    if i == digit_start
+        || i >= buf.len()
+        || !matches!(buf[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+    {
         return None;
     }
     std::str::from_utf8(&buf[start..i]).ok()?.parse::<i64>().ok()
@@ -1670,8 +1700,13 @@ fn parse_transcript_cold_standalone(
                 },
             );
         } else {
+            // Only accept an EOF line without '\n' if it parses as a genuinely complete JSON object;
+            // never swallow nested-'}' truncated half-lines and NEVER reset consumed_offset to 0!
             let tr_strip = trim_ascii_whitespace(&line_buf);
-            if tr_strip.starts_with(b"{") && tr_strip.ends_with(b"}") {
+            if tr_strip.starts_with(b"{")
+                && tr_strip.ends_with(b"}")
+                && serde_json::from_slice::<serde_json::Value>(tr_strip).is_ok()
+            {
                 Self::parse_line_with_media_lookup_ex(
                     tr_strip,
                     &mut full_entry,
@@ -1697,8 +1732,6 @@ fn parse_transcript_cold_standalone(
                         sz
                     },
                 );
-                consumed_offset = 0;
-                tail_sig.clear();
             }
         }
     }
@@ -1749,10 +1782,8 @@ fn parse_transcript_cold_standalone(
     }
     trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
     trim_tail_vec(&mut full_entry.user_input_snaps, MAX_TAIL_EVENTS);
-    let mut ct = CompactTranscript::from_entry(full_entry, full_inc, 0, retain_cache);
-    if retain_cache {
-        ct.trim_for_steady_cache(now_ts);
-    }
+    // Do NOT trim before caller materializes this poll's full entry (caller trims before cache insert).
+    let ct = CompactTranscript::from_entry(full_entry, full_inc, 0, false);
     Some(ct)
 }
 
@@ -2537,7 +2568,7 @@ fn parse_line_with_media_lookup_ex(
                             if !delta_entry.user_input_snaps.is_empty() {
                                 prev_ct.user_input_snaps.extend(delta_entry.user_input_snaps);
                             }
-                            prev_ct.trim_for_steady_cache(now_ts);
+                            prev_ct.trim_for_steady_cache(now_ts, lookback_cutoff);
                             prev_ct.last_access_seq = self.next_seq();
                             final_compact = Some(prev_ct);
                             inc_done = true;
@@ -2622,7 +2653,10 @@ fn parse_line_with_media_lookup_ex(
                     );
                 } else {
                     let tr_strip = trim_ascii_whitespace(&line_buf);
-                    if tr_strip.starts_with(b"{") && tr_strip.ends_with(b"}") {
+                    if tr_strip.starts_with(b"{")
+                        && tr_strip.ends_with(b"}")
+                        && serde_json::from_slice::<serde_json::Value>(tr_strip).is_ok()
+                    {
                         Self::parse_line_with_media_lookup_ex(
                             tr_strip,
                             &mut full_entry,
@@ -2631,8 +2665,6 @@ fn parse_line_with_media_lookup_ex(
                             media_stat_floor,
                             &mut |uri| self.get_local_media_size_cached(uri),
                         );
-                        consumed_offset = 0;
-                        tail_sig.clear();
                     }
                 }
             }
@@ -2642,16 +2674,14 @@ fn parse_line_with_media_lookup_ex(
             trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
             trim_tail_vec(&mut full_entry.user_input_snaps, MAX_TAIL_EVENTS);
             let seq = self.next_seq();
-            let mut ct = CompactTranscript::from_entry(full_entry, full_inc, seq, retain_cache);
-            if retain_cache {
-                ct.trim_for_steady_cache(now_ts);
-            }
+            let ct = CompactTranscript::from_entry(full_entry, full_inc, seq, false);
             final_compact = Some(ct);
         }
 
-        let ct = final_compact?;
+        let mut ct = final_compact?;
         let ret = Arc::new(ct.materialize_entry());
         if retain_cache {
+            ct.trim_for_steady_cache(now_ts, lookback_cutoff);
             self.cache.insert(cid.to_string(), ct);
             self.evict_transcript_cache_if_needed();
         }
@@ -2982,7 +3012,7 @@ fn parse_line_with_media_lookup_ex(
             cold_jobs.sort_by(|a, b| (a.0 / 16).cmp(&(b.0 / 16)).then_with(|| b.4.cmp(&a.4)));
             let next_job = std::sync::atomic::AtomicUsize::new(0);
             let n_workers = max_workers.min(cold_jobs.len());
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, CompactTranscript, u128, u64)>(8);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, CompactTranscript, u128, u64, f64)>(8);
             let mut next_emit_idx = 0usize;
             let mut cold_pending_indices: BTreeMap<usize, ()> =
                 cold_jobs.iter().map(|j| (j.0, ())).collect();
@@ -3009,7 +3039,7 @@ fn parse_line_with_media_lookup_ex(
                             now_ts,
                         ) {
                             let ms = tf.map_or(0, |t| t.elapsed().as_millis());
-                            if tx_w.send((global_i, ct, ms, size)).is_err() {
+                            if tx_w.send((global_i, ct, ms, size, file_seek_cutoff)).is_err() {
                                 break;
                             }
                         }
@@ -3017,13 +3047,14 @@ fn parse_line_with_media_lookup_ex(
                 }
                 drop(tx);
 
-                while let Ok((global_i, mut ct, ms, sz)) = rx.recv() {
+                while let Ok((global_i, mut ct, ms, sz, file_seek_cutoff)) = rx.recv() {
                     cold_pending_indices.remove(&global_i);
                     if prof && ms >= 20 {
                         prof_slow.push((ms, sz, ct.cid.clone()));
                     }
                     let ent_arc = Arc::new(ct.materialize_entry());
                     if retain_cache && global_i < TRANSCRIPT_CACHE_CAP {
+                        ct.trim_for_steady_cache(now_ts, file_seek_cutoff);
                         ct.last_access_seq = self.next_seq();
                         self.cache.insert(ct.cid.clone(), ct);
                         cached_inserted = true;
@@ -3604,6 +3635,62 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].step_index, Some(1));
         assert_eq!(steps[1].step_index, Some(2));
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn carbon_v811_boundary_guards_chunk_media_split_int_half_nested_and_7d_cache() {
+        // 1. extract_json_i64_fast rejects integer split right at slice end (640B boundary)
+        let split_head = br#"{"type":"PLANNER_RESPONSE","input_tokens":50"#;
+        assert_eq!(extract_json_i64_fast(split_head, b"\"input_tokens\""), None);
+        let full_head = br#"{"type":"PLANNER_RESPONSE","input_tokens":50000,"#;
+        assert_eq!(extract_json_i64_fast(full_head, b"\"input_tokens\""), Some(50_000));
+
+        // 2. read_bounded_jsonl_line preserves trailing `"media":[...]` across the 64 KiB boundary
+        let td = env::temp_dir().join(format!("agy_carbon_v811_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let tp = td.join("media_boundary.jsonl");
+        let pad = "a".repeat(65_420);
+        let line = format!(
+            "{{\"type\":\"USER_INPUT\",\"step_index\":1,\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"{pad}\",\"media\":[{{\"uri\":\"file:///C:/sample/pic1.png\"}}]}}\n"
+        );
+        assert!(line.len() > 65_536);
+        fs::write(&tp, line.as_bytes()).unwrap();
+        let fh = File::open(&tp).unwrap();
+        let mut reader = BufReader::with_capacity(65_500, fh);
+        let mut out_buf = Vec::new();
+        let mut tail_sig = StackTailSig::default();
+        let mut long_tail = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+        let (_n, ended_nl, trunc) = read_bounded_jsonl_line(&mut reader, &mut out_buf, &mut tail_sig, &mut long_tail, true);
+        assert!(ended_nl && trunc);
+        let uris = extract_media_uris_fast(&out_buf);
+        assert_eq!(uris, vec!["file:///C:/sample/pic1.png"]);
+
+        // 3. EOF unterminated half-line ending in nested `}` is NOT swallowed and never resets offset=0
+        let tp2 = td.join("half_nested.jsonl");
+        let line1 = "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"2026-12-30T10:00:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":100}\n";
+        let half_nested = "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"created_at\":\"2026-12-30T10:00:10Z\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"tool_calls\":[{\"args\":{\"x\":1}}";
+        fs::write(&tp2, format!("{line1}{half_nested}")).unwrap();
+        let mut sc = TranscriptScanner::new(td.clone(), td.clone());
+        let ent = sc.read_transcript_cached_ex("half_nested", &tp2, None, true, 0.0, 0.0).unwrap();
+        assert_eq!(ent.raw_steps.len(), 1);
+        assert_eq!(ent.offset, line1.len() as u64);
+
+        // 4. trim_for_steady_cache honors wider 7d preserve_from_ts so Pass 1 / 7d never loops
+        let now_ts = 1_767_100_000.0;
+        let mut ct = CompactTranscript::default();
+        for i in 0..3000 {
+            let ts = now_ts - 6.0 * 86_400.0 + (i as f64) * 160.0;
+            ct.push_step(RawStepSlot {
+                step_index: Some(i),
+                timestamp: ts,
+                ..Default::default()
+            });
+        }
+        ct.inc.max_step_ts = now_ts;
+        ct.trim_for_steady_cache(now_ts, now_ts - 7.0 * 86_400.0);
+        assert_eq!(ct.raw_steps.len(), 3000);
         let _ = fs::remove_dir_all(&td);
     }
 }

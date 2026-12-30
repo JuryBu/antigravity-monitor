@@ -400,7 +400,8 @@ class ConversationDbReader:
         try:
             cur = conn.cursor()
             rows = cur.execute(
-                "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT ?",
+                "SELECT idx, CASE WHEN length(data) <= 262144 THEN data ELSE substr(data, 1, 262144) END "
+                "FROM gen_metadata ORDER BY idx DESC LIMIT ?",
                 (self.tail_rows,),
             ).fetchall()
             parsed: List[GenTelemetry] = []
@@ -427,7 +428,10 @@ class ConversationDbReader:
 
             is_subagent_hint = False
             try:
-                tmb_row = cur.execute("SELECT length(data), data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+                tmb_row = cur.execute(
+                    "SELECT length(data), CASE WHEN length(data) > 16384 THEN substr(data, 1, 262144) ELSE NULL END "
+                    "FROM trajectory_metadata_blob LIMIT 1"
+                ).fetchone()
                 if tmb_row and tmb_row[0] and int(tmb_row[0]) > 16384 and tmb_row[1]:
                     low_blob = bytes(tmb_row[1]).lower()
                     if b"subagent" in low_blob or b"swarm" in low_blob or b"worker" in low_blob:
@@ -612,24 +616,35 @@ class ConversationDbReader:
                                         self._full_cache.popitem(last=False)
                                     return new_gens
 
-                # Safe full re-read fallback (first load, inode changed, rollback, rewrite, or mismatch)
-                rows = cur.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
+                # Safe full re-read fallback (stream row-by-row with 256 KiB blob prefix guard; never fetchall 1.5GB)
                 parsed: List[GenTelemetry] = []
-                for idx, data in rows:
-                    item = parse_gen_metadata_row(int(idx), bytes(data) if data else b"")
+                total_cnt = 0
+                f_min: Optional[int] = None
+                f_last: Optional[int] = None
+                tail2_sigs: List[_TailRowSig] = []
+                for idx, blen, data_pfx, data_sfx in cur.execute(
+                    "SELECT idx, length(data), "
+                    "CASE WHEN length(data) <= 262144 THEN data ELSE substr(data, 1, 262144) END, "
+                    "substr(data, -32) "
+                    "FROM gen_metadata ORDER BY idx ASC"
+                ):
+                    idx_i = int(idx)
+                    total_cnt += 1
+                    if f_min is None:
+                        f_min = idx_i
+                    f_last = idx_i
+                    raw_b = bytes(data_pfx) if data_pfx else b""
+                    item = parse_gen_metadata_row(idx_i, raw_b)
                     if item is not None and (item.total_in > 0 or item.output_tokens > 0):
                         parsed.append(item)
-                total_cnt = len(rows)
-                if total_cnt > 0:
-                    f_min: Optional[int] = int(rows[0][0])
-                    f_last: Optional[int] = int(rows[-1][0])
-                    f_tail_sig: Tuple[_TailRowSig, ...] = tuple(
-                        _make_raw_row_sig(r[0], r[1]) for r in reversed(rows[-2:])
-                    )
-                else:
-                    f_min = None
-                    f_last = None
-                    f_tail_sig = ()
+                    if blen is None:
+                        sig = (idx_i, -1, b"", b"")
+                    else:
+                        sig = (idx_i, int(blen), raw_b[:32], bytes(data_sfx) if data_sfx else b"")
+                    tail2_sigs.append(sig)
+                    if len(tail2_sigs) > 2:
+                        tail2_sigs.pop(0)
+                f_tail_sig: Tuple[_TailRowSig, ...] = tuple(reversed(tail2_sigs))
                 self._full_cache[conversation_id] = (
                     combined_key, db_ino, total_cnt, f_min, f_last, f_tail_sig, parsed
                 )
@@ -661,7 +676,10 @@ class ConversationDbReader:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=0.25)
-            tmb_row = conn.execute("SELECT length(data), data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+            tmb_row = conn.execute(
+                "SELECT length(data), CASE WHEN length(data) > 16384 THEN substr(data, 1, 262144) ELSE NULL END "
+                "FROM trajectory_metadata_blob LIMIT 1"
+            ).fetchone()
             if tmb_row and tmb_row[0] and int(tmb_row[0]) > 16384 and tmb_row[1]:
                 low_blob = bytes(tmb_row[1]).lower()
                 return (b"subagent" in low_blob) or (b"swarm" in low_blob) or (b"worker" in low_blob)

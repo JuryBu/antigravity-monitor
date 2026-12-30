@@ -1,8 +1,8 @@
 {
-  "version": "8.1.0",
+  "version": "8.1.1",
   "channel": "main",
   "released_at": "2026-12-30",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "六大体验与算法深度升级：过滤非推理后台流超时与网络重试降敏、新一代无重叠包络/外生权重/同档分层贝叶斯自适应步数线 v3、单源 FocusView 与低方差近10步平均速度/平均命中、基于历史生存曲线(Beta-Binomial+PAVA)的动态大上下文保鲜与三门限归因、Helium/Orchestrator 完整短名零截断，以及 Rust 引擎冷/热查询 47x 提速与拖动零重绘丝滑优化"
+  "summary": "全套自绘主题化弹出菜单（告别亮白原生选择框）、保鲜倒计时与时钟逐秒丝滑跳动，以及 Carbon 终审全量性能/超大文件/跨DPI/路径与邮箱脱敏边界根治"
 }

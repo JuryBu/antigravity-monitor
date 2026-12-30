@@ -158,10 +158,15 @@ def _sanitize_hex_color(value: Any) -> str:
 
 def export_appearance_preset(cfg: Dict[str, Any], *, include_local_wallpaper_path: bool = False) -> Dict[str, Any]:
     """Build a portable, privacy-safe appearance preset JSON payload for sharing."""
+    from core.monitor.formatting import mask_email
+
     clean = sanitize_config(cfg)
     out: Dict[str, Any] = {"preset_schema": "antigravity-monitor-appearance-v1"}
     for k in APPEARANCE_PRESET_KEYS:
-        out[k] = clean[k]
+        if k == "custom_subtitle":
+            out[k] = mask_email(str(clean[k]))
+        else:
+            out[k] = clean[k]
     if clean["wallpaper_source"] == "file":
         if include_local_wallpaper_path and clean["wallpaper_path"]:
             out["wallpaper_path"] = clean["wallpaper_path"]

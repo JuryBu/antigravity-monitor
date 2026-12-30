@@ -1007,7 +1007,7 @@ impl ConversationDbReader {
 
         let is_subagent_hint: bool = conn
             .query_row(
-                "SELECT length(data), CASE WHEN length(data) > 16384 THEN data ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
+                "SELECT length(data), CASE WHEN length(data) > 16384 THEN substr(data, 1, 262144) ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
                 [],
                 |r| {
                     let len = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
@@ -1133,7 +1133,7 @@ impl ConversationDbReader {
             return false;
         };
         conn.query_row(
-            "SELECT length(data), CASE WHEN length(data) > 16384 THEN data ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
+            "SELECT length(data), CASE WHEN length(data) > 16384 THEN substr(data, 1, 262144) ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
             [],
             |r| {
                 let len = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);

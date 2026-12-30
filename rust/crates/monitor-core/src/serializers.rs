@@ -462,7 +462,7 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
             "risk_message": si.risk_message,
             "risk_headline": si.risk_message,
             "summary_db_ok": si.summary_db_ok,
-            "last_auto_clean_summary": si.last_auto_clean_summary,
+            "last_auto_clean_summary": crate::formatting::sanitize_local_paths(&si.last_auto_clean_summary),
         }),
         None => Value::Null,
     };
@@ -1184,10 +1184,13 @@ pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
                 format_delta_tokens(tc.latest_context_delta)
             ));
         } else {
-            lines.push(format!(
-                "定向对话 ({}): 未找到匹配记录",
-                snap.target_conversation_query
-            ));
+            let q = snap.target_conversation_query.trim();
+            let q_disp = if q.len() >= 24 && q.contains('-') {
+                format!("{}…", &q[..q.len().min(6)])
+            } else {
+                q.to_string()
+            };
+            lines.push(format!("定向对话 ({q_disp}): 未找到匹配记录"));
         }
     }
 

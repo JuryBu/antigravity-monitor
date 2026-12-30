@@ -245,9 +245,10 @@ pub fn render_expanded_panel(
     let cw = inner_w - card_px * 2;
     let mut cy = y + card_py;
 
-    // Row 1: Headline + Clock
+    // Row 1: Headline + Clock (advances smoothly every 1s between 2.5s engine polls)
+    let live_clock_ts = (snap.generated_at as i64).saturating_add(crate::focus::live_snap_elapsed_sec(snap));
     let clock_s = Local
-        .timestamp_opt(snap.generated_at as i64, 0)
+        .timestamp_opt(live_clock_ts, 0)
         .single()
         .map(|dt| dt.format("%H:%M:%S").to_string())
         .unwrap_or_default();

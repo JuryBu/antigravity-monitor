@@ -383,6 +383,42 @@ pub fn run_self_test_suite(
     record_cap(capsule_hwnd, &capsule_view.canvas, "10_capsule_expanded_matched.png");
     state.expanded = false;
 
+    // 5b. Render theme-styled custom account popup menu preview (zero native white menu!)
+    let menu_canvas = crate::popup_menu::render_menu_preview(
+        dpi,
+        vec![
+            crate::popup_menu::PopupMenuItem::Action {
+                id: 1,
+                label: "自动跟随当前在线账号".to_string(),
+                checked: true,
+            },
+            crate::popup_menu::PopupMenuItem::Action {
+                id: 2,
+                label: "全机全部账号汇总".to_string(),
+                checked: false,
+            },
+            crate::popup_menu::PopupMenuItem::Separator,
+            crate::popup_menu::PopupMenuItem::Action {
+                id: 10,
+                label: "ge***y".to_string(),
+                checked: false,
+            },
+            crate::popup_menu::PopupMenuItem::Action {
+                id: 11,
+                label: "da***3".to_string(),
+                checked: false,
+            },
+            crate::popup_menu::PopupMenuItem::Action {
+                id: 12,
+                label: "bo***9".to_string(),
+                checked: false,
+            },
+        ],
+        &state.theme,
+        Some(3),
+    );
+    let _ = save_dib_canvas_png(&menu_canvas, &out_dir.join("11_themed_account_menu.png"));
+
     // 6. Capture all 4 modal windows + assert ZERO WS_EX_LAYERED on modals & tooltip
     if !detail_cid.is_empty() {
         detail_view.open_for(&detail_cid);

@@ -1005,10 +1005,17 @@ class TranscriptAndHistoryMixin:
         for _mtime, cid, tp in cands[:600]:
             self._maybe_yield_for_ui()
             cached = self._transcript_cache.get(cid)
+            inc_meta_h = self._transcript_inc_state.get(cid)
+            inc_trunc_h = bool(inc_meta_h.get("truncated_head", False)) if isinstance(inc_meta_h, dict) else False
+            inc_cov_h = float(inc_meta_h.get("covered_from_ts", 0.0) or 0.0) if isinstance(inc_meta_h, dict) else 0.0
+            can_reuse_cached = (
+                cached is not None
+                and (not inc_trunc_h or (inc_cov_h > 0.0 and inc_cov_h <= hist_cutoff))
+            )
             raw_steps: List[Any]
             has_ue_h = False
             has_sm_h = False
-            if cached is not None:
+            if can_reuse_cached and cached is not None:
                 raw_steps = cached[1]
                 has_ue_h = bool(cached[2])
                 has_sm_h = bool(cached[3])
@@ -1424,6 +1431,7 @@ class TranscriptAndHistoryMixin:
         tp: Path,
         prefetched_stamp: Optional[Tuple[int, int]] = None,
         lookback_cutoff: float = 0.0,
+        retain_cache: bool = True,
     ) -> Tuple[List[Any], bool, bool]:
         if prefetched_stamp is not None:
             stamp = prefetched_stamp
@@ -1616,7 +1624,18 @@ class TranscriptAndHistoryMixin:
                         continue
 
                 if not has_pr:
-                    if b'"media"' in raw_line:
+                    # Skip explicit non-media/non-user types (e.g. 25MB TOOL_RESULT / VIEW_FILE lines)
+                    # before calling json.loads so giant tool outputs never spike RAM.
+                    if b'"media"' in raw_line and len(raw_line) <= 262144:
+                        head_t = raw_line[:256]
+                        if b'"type"' in head_t and (
+                            b'"TOOL_RESULT"' in head_t
+                            or b'"TOOL_CALL"' in head_t
+                            or b'"VIEW_FILE"' in head_t
+                            or b'"COMMAND_STATUS"' in head_t
+                            or b'"THINKING"' in head_t
+                        ):
+                            continue
                         try:
                             m_obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                         except (ValueError, TypeError):
@@ -1900,9 +1919,11 @@ class TranscriptAndHistoryMixin:
                         else:
                             tr_strip = raw_line.strip()
                             if tr_strip.startswith(b"{") and tr_strip.endswith(b"}"):
+                                try:
+                                    json.loads(tr_strip.decode("utf-8", errors="replace"))
+                                except (ValueError, TypeError):
+                                    continue
                                 _parse_lines_into([tr_strip], full_state)
-                                consumed_offset = 0
-                                tail_ring.clear()
                     new_offset = consumed_offset
                     new_tail_sig = bytes(tail_ring)
                     inc_state = full_state
@@ -1918,6 +1939,9 @@ class TranscriptAndHistoryMixin:
         active_media: List[Tuple[int, str, int]] = inc_state["active_media"]
         active_media_bytes_total: int = inc_state["active_media_bytes_total"]
         last_known_ctx: int = inc_state["last_known_ctx"]
+
+        if not retain_cache:
+            return parsed, has_user_explicit, has_subagent_marker
 
         self._transcript_cache[conv_id] = (stamp, parsed, has_user_explicit, has_subagent_marker)
         self._transcript_cache.move_to_end(conv_id)
@@ -2033,7 +2057,9 @@ class TranscriptAndHistoryMixin:
                 return None
             conv_id, tp = resolved
             now = now_ts if now_ts is not None else time.time()
-            raw_steps, has_user_explicit, has_subagent_marker = self._read_transcript_cached(conv_id, tp)
+            raw_steps, has_user_explicit, has_subagent_marker = self._read_transcript_cached(
+                conv_id, tp, retain_cache=False
+            )
             if not raw_steps:
                 return None
 

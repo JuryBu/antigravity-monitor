@@ -25,6 +25,7 @@ from core.monitor.formatting import (
     format_relative_age,
     format_tokens,
     mask_email,
+    sanitize_local_paths,
     truncate_display_width,
 )
 from core.monitor.models import (
@@ -491,7 +492,7 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
                 "risk_message": snap.slot_inventory.risk_message,
                 "risk_headline": snap.slot_inventory.risk_message,
                 "summary_db_ok": snap.slot_inventory.summary_db_ok,
-                "last_auto_clean_summary": snap.slot_inventory.last_auto_clean_summary,
+                "last_auto_clean_summary": sanitize_local_paths(snap.slot_inventory.last_auto_clean_summary),
             }
             if snap.slot_inventory is not None
             else None
@@ -797,7 +798,9 @@ def format_text_summary(snap: MonitorSnapshot) -> str:
                 f"| 缓存 {tc_hit_s} | 保鲜 {fresh_s}"
             )
         else:
-            lines.append(f"定向对话 ({snap.target_conversation_query}): 未找到匹配记录")
+            q_raw = str(snap.target_conversation_query or "").strip()
+            q_disp = f"{q_raw[:6]}…" if (len(q_raw) >= 24 and "-" in q_raw) else q_raw
+            lines.append(f"定向对话 ({q_disp}): 未找到匹配记录")
     if snap.wasted_cold_tokens_total > 0 and (snap.max_consec_miss >= 1 or snap.max_abnormal_recent10 >= 2):
         culprit_s = getattr(snap, "cache_culprit_summary", "")
         if snap.is_historical_rating or snap.history_range != "30m":

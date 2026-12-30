@@ -435,7 +435,11 @@ impl CapsuleBarView {
             };
             content_w += pref_w + self.canvas.measure_text(&seg.text, font).0;
         }
-        let natural_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r).max(dpi.px(220));
+        let (vx, _vy, vr, _vb) = get_virtual_screen_bounds();
+        let max_screen_w = (vr - vx - 8).max(dpi.px(320));
+        let natural_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r)
+            .max(dpi.px(220))
+            .min(max_screen_w);
         (natural_w, h)
     }
 
@@ -491,9 +495,12 @@ impl CapsuleBarView {
             measured.push((pref_w, val_w));
             content_w += pref_w + val_w;
         }
+        let (vx, _vy, vr, _vb) = get_virtual_screen_bounds();
+        let max_screen_w = (vr - vx - 8).max(dpi.px(320));
         let total_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r)
             .max(dpi.px(220))
-            .max(min_width);
+            .max(min_width)
+            .min(max_screen_w);
 
         self.canvas.ensure_size(total_w, h);
         self.canvas.clear(t.window_bg);
@@ -629,8 +636,8 @@ impl CapsuleBarView {
             return None;
         }
         let (vx, vy, vr, vb) = get_virtual_screen_bounds();
-        let nx = (self.drag.win_start_x + dx).clamp(vx + 2, (vr - self.last_width - 2).max(vx + 2));
-        let ny = (self.drag.win_start_y + dy).clamp(vy + 2, (vb - self.last_height - 2).max(vy + 2));
+        let nx = (self.drag.win_start_x + dx).clamp(vx + 4, (vr - self.last_width - 4).max(vx + 4));
+        let ny = (self.drag.win_start_y + dy).clamp(vy + 4, (vb - self.last_height - 4).max(vy + 4));
         if nx != self.drag.last_x || ny != self.drag.last_y {
             self.drag.last_x = nx;
             self.drag.last_y = ny;

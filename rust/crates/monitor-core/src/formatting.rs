@@ -717,6 +717,41 @@ pub fn short_email_label(email: &str) -> String {
     }
 }
 
+/// Mask emails, OS usernames, and absolute home/profile paths across any Windows drive letter.
+pub fn sanitize_local_paths(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut s = mask_email(text);
+    for (env_k, token) in [
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("APPDATA", "%APPDATA%"),
+        ("USERPROFILE", "%USERPROFILE%"),
+        ("TEMP", "%TEMP%"),
+    ] {
+        if let Ok(val) = std::env::var(env_k) {
+            let v = val.trim();
+            if v.len() >= 4 {
+                for pat in [v.to_string(), v.replace('\\', "/")] {
+                    let pat_low = pat.to_ascii_lowercase();
+                    loop {
+                        let s_low = s.to_ascii_lowercase();
+                        let Some(pos) = s_low.find(&pat_low) else { break };
+                        s.replace_range(pos..pos + pat.len(), token);
+                    }
+                }
+            }
+        }
+    }
+    static WIN_USERS_RE: OnceLock<Regex> = OnceLock::new();
+    let re = WIN_USERS_RE.get_or_init(|| {
+        Regex::new(r#"(?i)([A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/])([^\\/\s'"\)\],;]+)"#).unwrap()
+    });
+    re.replace_all(&s, "${1}***").into_owned()
+}
+
 pub fn mask_short_account(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
@@ -1743,5 +1778,18 @@ mod tests {
             format_freshness_survival_line("Neon", &[(180, 0.92), (300, 0.89), (600, 0.82)], 68_969),
             "Neon 实测：3m 92%｜5m 89%｜10m 82% · 近3天加权 n=68,969"
         );
+    }
+
+    #[test]
+    fn privacy_sanitizes_cjk_adjacent_email_and_cross_drive_user_paths() {
+        assert_eq!(
+            mask_email("账号alice123@example.com的配额异常"),
+            "账号al***3@example.com的配额异常"
+        );
+        let raw = r"tar_archive_failed:Permission denied: 'D:\Users\RealName\AgyArchives\sub.tar' for bob99@corp.com";
+        let clean = sanitize_local_paths(raw);
+        assert!(!clean.contains("RealName"), "leaked username: {clean}");
+        assert!(!clean.contains("bob99@"), "leaked email: {clean}");
+        assert!(clean.contains(r"D:\Users\***\AgyArchives\sub.tar"), "clean={clean}");
     }
 }

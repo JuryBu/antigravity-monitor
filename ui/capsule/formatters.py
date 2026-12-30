@@ -196,6 +196,11 @@ def compute_steps_color(
 class FocusView:
     conv: Any = None
     is_pinned: bool = False
+    is_pooled: bool = False
+    hit_conv_count: int = 0
+    speed_conv_count: int = 0
+    pooled_uniform_model: Optional[str] = None
+    max_consec_miss: int = 0
     model: str = ""
     hit_avg10: Optional[float] = None
     hit_avg10_n: int = 0
@@ -245,7 +250,8 @@ def _has_freshness(c: Any) -> bool:
 
 
 def resolve_focus(snap: Any, pinned_cid: Optional[str] = None) -> FocusView:
-    """Resolve the single focus view; a stale pin silently falls back to the primary conversation."""
+    """Resolve focus view: unpinned aggregates cache & speed across all active conversations'
+    recent 10 steps while freshness ALWAYS picks the most urgent active large-context conversation."""
     convs = list(getattr(snap, "active_conversations", None) or [])
     pinned = _find_conv(snap, pinned_cid or "")
     conv = pinned or _find_conv(snap, str(getattr(snap, "primary_conversation_id", "") or ""))
@@ -253,7 +259,11 @@ def resolve_focus(snap: Any, pinned_cid: Optional[str] = None) -> FocusView:
         conv = next((c for c in convs if not getattr(c, "is_subagent", False)), None)
     if conv is None and convs:
         conv = convs[0]
-    f = FocusView(conv=conv, is_pinned=pinned is not None)
+    f = FocusView(
+        conv=conv,
+        is_pinned=pinned is not None,
+        max_consec_miss=int(getattr(snap, "max_consec_miss", 0) or 0),
+    )
     if conv is not None:
         steps = getattr(conv, "recent_steps", None) or []
         last = steps[-1] if steps else None
@@ -279,15 +289,22 @@ def resolve_focus(snap: Any, pinned_cid: Optional[str] = None) -> FocusView:
         f.ttft = getattr(conv, "ttft_sec", None)
         f.ttft_avg = getattr(conv, "ttft_avg_sec", None)
         f.ttft_max = getattr(conv, "ttft_max_sec", None)
+        if pinned is not None:
+            f.hit_conv_count = 1 if f.hit_avg10 is not None else 0
+            f.speed_conv_count = 1 if f.tps_avg10 is not None else 0
     else:
         f.model = str(getattr(snap, "active_model", "") or "")
         f.latest_hit_rate = getattr(snap, "primary_hit_rate", None)
-        f.hit_avg10 = f.latest_hit_rate
+        f.hit_avg10 = getattr(snap, "primary_hit_avg10", None)
+        if f.hit_avg10 is None:
+            f.hit_avg10 = f.latest_hit_rate
+        f.hit_avg10_n = int(getattr(snap, "primary_hit_avg10_n", 0) or 0)
         f.hit_classification = str(getattr(snap, "primary_hit_classification", "") or "")
         f.hit_reason = str(getattr(snap, "primary_hit_reason", "") or "")
         f.hit_is_compact = bool(getattr(snap, "primary_hit_is_compact", False))
         f.hit_is_revert = bool(getattr(snap, "primary_hit_is_revert", False))
         f.tps_avg10 = getattr(snap, "primary_tps", None)
+        f.tps_avg10_n = int(getattr(snap, "primary_tps_avg10_n", 0) or 0)
         f.speed_status = str(getattr(snap, "primary_speed_status", "") or "")
         f.slow_tps_th = float(getattr(snap, "primary_effective_slow_tps_th", 0.0) or 0.0)
         f.slow_ttft_th = float(getattr(snap, "primary_effective_slow_ttft_th", 0.0) or 0.0)
@@ -295,7 +312,113 @@ def resolve_focus(snap: Any, pinned_cid: Optional[str] = None) -> FocusView:
         f.ttft_avg = getattr(snap, "primary_ttft_avg", None)
         f.ttft_max = getattr(snap, "primary_ttft_max", None)
 
-    fresh = conv if (conv is not None and _has_freshness(conv)) else None
+    if pinned is None and convs:
+        tot_cr = 0
+        tot_tok = 0
+        tot_hit_steps = 0
+        hit_convs = 0
+        for c in convs:
+            c_cr = 0
+            c_tok = 0
+            c_n = 0
+            for st in getattr(c, "recent_steps", None) or []:
+                if getattr(st, "classification", "") == "expected_cold":
+                    continue
+                cr = max(0, int(getattr(st, "cache_read_tokens", 0) or 0))
+                inp = max(0, int(getattr(st, "input_tokens", 0) or 0))
+                if cr + inp <= 0:
+                    continue
+                c_cr += cr
+                c_tok += cr + inp
+                c_n += 1
+            if c_n > 0 and c_tok > 0:
+                tot_cr += c_cr
+                tot_tok += c_tok
+                tot_hit_steps += c_n
+                hit_convs += 1
+        if tot_tok > 0 and tot_hit_steps > 0:
+            f.hit_avg10 = max(0.0, min(100.0, (tot_cr * 100.0) / float(tot_tok)))
+            f.hit_avg10_n = tot_hit_steps
+            f.hit_conv_count = hit_convs
+        else:
+            w_sum = 0.0
+            w_tot = 0
+            hc = 0
+            for c in convs:
+                hv = getattr(c, "hit_avg10", None)
+                if hv is not None:
+                    w = max(1, int(getattr(c, "hit_avg10_n", 0) or 0))
+                    w_sum += float(hv) * w
+                    w_tot += w
+                    hc += 1
+            if w_tot > 0:
+                f.hit_avg10 = max(0.0, min(100.0, w_sum / float(w_tot)))
+                f.hit_avg10_n = w_tot
+                f.hit_conv_count = hc
+
+        tps_w_sum = 0.0
+        tps_w_tot = 0
+        slow_w_tot = 0
+        spd_convs = 0
+        uniform_model: Optional[str] = None
+        mixed_models = False
+        tps_vals: List[float] = []
+        ttft_sum = 0.0
+        ttft_cnt = 0
+        ttft_max_v: Optional[float] = None
+        for c in convs:
+            tp = getattr(c, "tps", None)
+            if tp is not None and float(tp) > 0.0:
+                w = max(1, int(getattr(c, "tps_avg10_n", 0) or 0))
+                tps_w_sum += float(tp) * w
+                tps_w_tot += w
+                if str(getattr(c, "speed_status", "") or "") == "slow":
+                    slow_w_tot += w
+                spd_convs += 1
+                tps_vals.append(float(tp))
+                cm = str(getattr(c, "model", "") or "")
+                if cm:
+                    if uniform_model is None:
+                        uniform_model = cm
+                    elif uniform_model != cm:
+                        mixed_models = True
+            added_ttft = False
+            for tv in getattr(c, "recent_ttfts", None) or []:
+                if tv is not None and float(tv) > 0.0:
+                    fv = float(tv)
+                    ttft_sum += fv
+                    ttft_cnt += 1
+                    ttft_max_v = fv if ttft_max_v is None else max(ttft_max_v, fv)
+                    added_ttft = True
+            if not added_ttft:
+                ta = getattr(c, "ttft_avg_sec", None)
+                if ta is None:
+                    ta = getattr(c, "ttft_sec", None)
+                if ta is not None and float(ta) > 0.0:
+                    fv = float(ta)
+                    ttft_sum += fv
+                    ttft_cnt += 1
+                    ttft_max_v = fv if ttft_max_v is None else max(ttft_max_v, fv)
+        if tps_w_tot > 0:
+            f.tps_avg10 = tps_w_sum / float(tps_w_tot)
+            f.tps_avg10_n = tps_w_tot
+            f.speed_conv_count = spd_convs
+            f.pooled_uniform_model = None if mixed_models else uniform_model
+            if spd_convs > 1:
+                f.speed_status = "slow" if (slow_w_tot * 2 >= tps_w_tot) else "ok"
+                f.tps_regime_shift = False
+                tps_vals.sort()
+                med = tps_vals[len(tps_vals) // 2]
+                if med > 0.0:
+                    devs = sorted(abs(x - med) for x in tps_vals)
+                    f.tps_spread_pct = round((devs[len(devs) // 2] / med) * 100.0, 1)
+        if ttft_cnt > 0:
+            f.ttft_avg = ttft_sum / float(ttft_cnt)
+            f.ttft_max = ttft_max_v
+        f.is_pooled = (f.hit_conv_count > 1) or (f.speed_conv_count > 1)
+
+    # Freshness ALWAYS tracks the most urgent active large-context conversation unless explicitly pinned
+    fresh = pinned if (pinned is not None and _has_freshness(pinned)) else None
     if fresh is None:
         lst = list(getattr(snap, "large_freshness_list", None) or [])
         key = str(getattr(snap, "min_freshness_conv", "") or "")
@@ -345,10 +468,18 @@ def focus_cache_tier(f: FocusView) -> str:
 
 
 def focus_cache_display(f: FocusView, cold_badge_map: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
-    """Return (text, theme color key): 10-step average number colored by the latest step tier."""
-    tier = focus_cache_tier(f)
+    """Return (text, theme color key): active-scope pooled 10-step average unless pinned."""
     if f.hit_avg10 is not None:
-        return (f"{float(f.hit_avg10):.1f}%", tier)
+        if (not f.is_pinned) and f.hit_conv_count > 1:
+            if f.max_consec_miss >= 3:
+                col_k = "red"
+            elif float(f.hit_avg10) < 85.0 or f.max_consec_miss == 2:
+                col_k = "orange"
+            else:
+                col_k = "green"
+            return (f"{float(f.hit_avg10):.1f}%", col_k)
+        return (f"{float(f.hit_avg10):.1f}%", focus_cache_tier(f))
+    tier = focus_cache_tier(f)
     if f.conv is None and f.latest_hit_rate is None:
         return ("—", "text_secondary")
     eff_rev = bool(f.hit_is_revert or f.hit_reason == "revert_reset")
@@ -360,7 +491,7 @@ def focus_cache_display(f: FocusView, cold_badge_map: Optional[Dict[str, str]] =
 
 
 def focus_speed_display(f: FocusView) -> Tuple[str, str]:
-    """Return (text, theme color key) for the robust 10-step average speed."""
+    """Return (text, theme color key) for the active-scope pooled 10-step average speed."""
     v = f.tps_avg10
     if v is None:
         return ("— t/s", "text_muted")
@@ -369,20 +500,29 @@ def focus_speed_display(f: FocusView) -> Tuple[str, str]:
 
 
 def focus_speed_card_title(f: FocusView) -> str:
+    if f.is_pinned:
+        return f"平均速度与首字 · {f.model} (已固定)" if f.model else "平均速度与首字 · 已固定"
+    if f.speed_conv_count > 1:
+        if f.pooled_uniform_model:
+            return f"平均速度与首字 · {f.pooled_uniform_model} (活跃{f.speed_conv_count}对话)"
+        return f"平均速度与首字 · 活跃{f.speed_conv_count}对话综合"
     return f"平均速度与首字 · {f.model}" if f.model else "平均速度与首字"
 
 
 def focus_speed_tooltip_lines(f: FocusView) -> List[str]:
     out: List[str] = []
     if f.tps_avg10 is not None:
-        avg = f"平均速度(近10步): {float(f.tps_avg10):.0f} t/s"
+        if (not f.is_pinned) and f.speed_conv_count > 1:
+            avg = f"活跃范围平均速度({f.speed_conv_count}对话·近10步): {float(f.tps_avg10):.0f} t/s"
+        else:
+            avg = f"平均速度(近10步): {float(f.tps_avg10):.0f} t/s"
         if f.tps_spread_pct is not None:
             avg += f" ±{float(f.tps_spread_pct):.0f}%"
         if f.tps_avg10_n > 0:
             avg += f"（{f.tps_avg10_n} 样本）"
     else:
         avg = "平均速度(近10步): 暂无有效样本"
-    if f.latest_tps is not None:
+    if (f.is_pinned or f.speed_conv_count <= 1) and f.latest_tps is not None:
         avg += f" · 最新一步 {float(f.latest_tps):.0f} t/s"
     out.append(avg)
     if f.tps_regime_shift:
@@ -391,6 +531,8 @@ def focus_speed_tooltip_lines(f: FocusView) -> List[str]:
         out.append(f"最近步速偏慢（分模型慢速线 <{f.slow_tps_th:.0f} t/s）")
     if f.ttft is not None and f.ttft_avg is not None and f.ttft_max is not None:
         out.append(f"首字 TTFT {f.ttft:.1f}s · 近10步均 {f.ttft_avg:.1f}s / 峰 {f.ttft_max:.1f}s")
+    elif f.ttft_avg is not None and f.ttft_max is not None:
+        out.append(f"首字 TTFT 近10步均 {f.ttft_avg:.1f}s / 峰 {f.ttft_max:.1f}s")
     elif f.ttft is not None:
         out.append(f"首字 TTFT {f.ttft:.1f}s")
     else:
@@ -399,6 +541,8 @@ def focus_speed_tooltip_lines(f: FocusView) -> List[str]:
 
 
 def focus_cache_tooltip_line(f: FocusView) -> str:
+    if (not f.is_pinned) and f.hit_conv_count > 1 and f.hit_avg10 is not None:
+        return f"活跃范围平均命中({f.hit_conv_count}对话 · 近10步共 {f.hit_avg10_n} 步): {float(f.hit_avg10):.1f}%"
     if f.hit_avg10 is not None and f.latest_hit_rate is not None:
         return (
             f"平均命中(近10步可缓存 {f.hit_avg10_n} 步): {float(f.hit_avg10):.1f}% · 最新一步 {float(f.latest_hit_rate):.1f}%"

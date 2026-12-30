@@ -539,8 +539,21 @@ impl AntigravityMonitorEngine {
         // Read SQLite gen metrics & align against FULL `all_steps` BEFORE filtering to scoped account/range!
         // Uses `Arc<[GenMetrics]>` for full-history reads to avoid multi-MB vector clones.
         let retain_db = self.retain_transcript_cache;
+        let scoped_count = keep_mask.iter().filter(|&&k| k).count();
         let gens_arc: Arc<[GenMetrics]> = if need_wide_gens {
-            self.db_reader.read_full_history_arc(&entry.cid, retain_db)
+            let wide_limit = ((scoped_count.saturating_mul(2) + 64).max(256)).min(2048);
+            let tail_wide = self.db_reader.read_tail_history_ex(&entry.cid, wide_limit);
+            let need_full_fallback = scoped_count > 1024
+                || (tail_wide.len() >= wide_limit
+                    && all_steps.len() > wide_limit
+                    && keep_mask.iter().position(|&k| k).is_some_and(|first_k| {
+                        all_steps.len().saturating_sub(first_k) > tail_wide.len()
+                    }));
+            if need_full_fallback {
+                self.db_reader.read_full_history_arc(&entry.cid, retain_db)
+            } else {
+                Arc::from(tail_wide)
+            }
         } else {
             let stats_opt = self.db_reader.read_stats_ex(&entry.cid, retain_db);
             let total_rows = stats_opt.as_ref().map_or(0, |s| s.total_gen_rows);
@@ -1564,6 +1577,7 @@ impl AntigravityMonitorEngine {
         };
         let summaries_ref = &self.summaries_cache;
         let enum_map_ref = &self.model_enum_map;
+        let db_reader_ref = &self.db_reader;
 
         // Single-pool LPT work-stealing scan (largest files first, zero batch join barriers)
         let mut slot_results: Vec<Option<HashMap<String, Vec<CompactHistEv>>>> =
@@ -1623,8 +1637,10 @@ impl AntigravityMonitorEngine {
                                     !row.parent_conversation_id.is_empty() || row.nesting_depth > 0
                                 } else if pair.1 {
                                     false
+                                } else if pair.2 {
+                                    true
                                 } else {
-                                    pair.2
+                                    db_reader_ref.check_subagent_hint(cid)
                                 };
                                 let local_events = Self::extract_compact_hist_events(
                                     &pair.0,
@@ -2210,23 +2226,14 @@ impl AntigravityMonitorEngine {
                         db_reader_ref.check_subagent_hint(&entry.cid)
                     };
                     if need_hot_hist_capture && !entry.truncated_head {
-                        hot_hist_done.insert(entry.cid.clone());
-                        if entry.raw_steps[0].timestamp < pre_upper_hist_ts
-                            && entry
-                                .raw_steps
-                                .iter()
-                                .any(|r| r.timestamp >= pre_hist_cutoff && r.timestamp < pre_upper_hist_ts)
-                        {
-                            let is_sub_hist = if let Some(row) = summaries_ref.get(&entry.cid) {
-                                !row.parent_conversation_id.is_empty() || row.nesting_depth > 0
-                            } else if entry.has_user_explicit {
-                                false
-                            } else {
-                                entry.has_subagent_marker
-                            };
+                        let has_hist_window = entry
+                            .raw_steps
+                            .iter()
+                            .any(|r| r.timestamp >= pre_hist_cutoff && r.timestamp < pre_upper_hist_ts);
+                        if has_hist_window {
                             let ev_map = Self::extract_compact_hist_events(
                                 &entry.raw_steps,
-                                is_sub_hist,
+                                is_sub,
                                 0,
                                 pre_hist_cutoff,
                                 pre_upper_hist_ts,
@@ -2239,6 +2246,9 @@ impl AntigravityMonitorEngine {
                                 enum_map_ref,
                             );
                             hot_hist_events.insert(entry.cid.clone(), ev_map);
+                            hot_hist_done.insert(entry.cid.clone());
+                        } else if entry.raw_steps.iter().all(|r| r.timestamp >= pre_upper_hist_ts || r.timestamp < pre_hist_cutoff) {
+                            hot_hist_done.insert(entry.cid.clone());
                         }
                     }
 

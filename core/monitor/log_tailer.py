@@ -405,7 +405,11 @@ class LanguageServerLogTailer:
 
         is_cold_start = not self._initialized
         discard_first_partial = False
+        _STEADY_MAX_CATCHUP = 4 * 1024 * 1024
         if is_cold_start and size > 2 * 1024 * 1024:
+            self._offset = size - 2 * 1024 * 1024
+            discard_first_partial = True
+        elif (not is_cold_start) and (size - self._offset) > _STEADY_MAX_CATCHUP:
             self._offset = size - 2 * 1024 * 1024
             discard_first_partial = True
 

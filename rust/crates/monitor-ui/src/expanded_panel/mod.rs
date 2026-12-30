@@ -11,12 +11,9 @@ use crate::tooltip_text::{
     build_steps_tooltip, TipLines,
 };
 use crate::wallpaper::WallpaperManager;
-use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-    TrackPopupMenuEx, MF_CHECKED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_NULL,
-};
+use crate::popup_menu::{show_themed_popup_menu, PopupMenuItem};
+use crate::themes::ThemePalette;
+use windows_sys::Win32::Foundation::HWND;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelHit {
@@ -189,91 +186,66 @@ pub fn show_account_menu_detached(
     hwnd: HWND,
     view_account: &str,
     available_accounts: &[String],
+    theme: &ThemePalette,
 ) -> Option<UiAction> {
-    unsafe {
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
-            return None;
+    let mut items = Vec::with_capacity(available_accounts.len() + 3);
+    items.push(PopupMenuItem::Action {
+        id: 1,
+        label: "自动跟随当前在线账号".to_string(),
+        checked: view_account.is_empty(),
+    });
+    items.push(PopupMenuItem::Action {
+        id: 2,
+        label: "全机全部账号汇总".to_string(),
+        checked: view_account == "__all__",
+    });
+    if !available_accounts.is_empty() {
+        items.push(PopupMenuItem::Separator);
+        for (idx, acct) in available_accounts.iter().enumerate() {
+            items.push(PopupMenuItem::Action {
+                id: 10 + idx as u32,
+                label: acct.clone(),
+                checked: view_account.eq_ignore_ascii_case(acct),
+            });
         }
-        let add = |id: u32, text: &str, checked: bool| {
-            let f = MF_STRING | if checked { MF_CHECKED } else { 0 };
-            AppendMenuW(hmenu, f, id as usize, crate::canvas::to_wide(text).as_ptr());
-        };
-        add(1, "自动跟随当前在线账号", view_account.is_empty());
-        add(2, "全机全部账号汇总 (__all__)", view_account == "__all__");
-        if !available_accounts.is_empty() {
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-            for (idx, acct) in available_accounts.iter().enumerate() {
-                add(
-                    10 + idx as u32,
-                    acct,
-                    view_account.eq_ignore_ascii_case(acct),
-                );
-            }
-        }
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            hwnd,
-            std::ptr::null(),
-        ) as u32;
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(hmenu);
-        match cmd {
-            1 => Some(UiAction::SetViewAccount(String::new())),
-            2 => Some(UiAction::SetViewAccount("__all__".to_string())),
-            n if n >= 10 => available_accounts
-                .get((n - 10) as usize)
-                .map(|a| UiAction::SetViewAccount(a.clone())),
-            _ => None,
-        }
+    }
+    let cmd = show_themed_popup_menu(hwnd, None, false, items, theme)?;
+    match cmd {
+        1 => Some(UiAction::SetViewAccount(String::new())),
+        2 => Some(UiAction::SetViewAccount("__all__".to_string())),
+        n if n >= 10 => available_accounts
+            .get((n - 10) as usize)
+            .map(|a| UiAction::SetViewAccount(a.clone())),
+        _ => None,
     }
 }
 
-pub fn show_conv_row_menu_detached(hwnd: HWND, cid: &str, is_pinned: bool) -> Option<UiAction> {
-    unsafe {
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
-            return None;
-        }
-        AppendMenuW(
-            hmenu,
-            MF_STRING,
-            1,
-            crate::canvas::to_wide("打开长线 3 图体检窗").as_ptr(),
-        );
-        AppendMenuW(
-            hmenu,
-            MF_STRING | if is_pinned { MF_CHECKED } else { 0 },
-            2,
-            crate::canvas::to_wide(if is_pinned { "取消顶栏聚焦" } else { "固定聚焦到顶栏" }).as_ptr(),
-        );
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            hwnd,
-            std::ptr::null(),
-        ) as u32;
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(hmenu);
-        match cmd {
-            1 => Some(UiAction::OpenDetail(cid.to_string())),
-            2 => Some(UiAction::PinConversation(if is_pinned {
-                None
-            } else {
-                Some(cid.to_string())
-            })),
-            _ => None,
-        }
+pub fn show_conv_row_menu_detached(
+    hwnd: HWND,
+    cid: &str,
+    is_pinned: bool,
+    theme: &ThemePalette,
+) -> Option<UiAction> {
+    let items = vec![
+        PopupMenuItem::Action {
+            id: 1,
+            label: "打开长线 3 图体检窗".to_string(),
+            checked: false,
+        },
+        PopupMenuItem::Action {
+            id: 2,
+            label: if is_pinned { "取消顶栏聚焦" } else { "固定聚焦到顶栏" }.to_string(),
+            checked: is_pinned,
+        },
+    ];
+    let cmd = show_themed_popup_menu(hwnd, None, false, items, theme)?;
+    match cmd {
+        1 => Some(UiAction::OpenDetail(cid.to_string())),
+        2 => Some(UiAction::PinConversation(if is_pinned {
+            None
+        } else {
+            Some(cid.to_string())
+        })),
+        _ => None,
     }
 }

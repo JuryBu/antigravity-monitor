@@ -1299,7 +1299,7 @@ fn archive_candidates_to_tar(
 ) -> (bool, String, Vec<SlotConversationItem>) {
     if let Some(parent) = tar_path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            return (false, format!("tar_archive_failed:{e}"), Vec::new());
+            return (false, format!("tar_archive_failed:{}", crate::formatting::sanitize_local_paths(&e.to_string())), Vec::new());
         }
     }
     let uniq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2229,7 +2229,7 @@ pub fn clean_old_subagents(
             "last_skip_reason": res.last_skip_reason,
             "brain_remove_failed": brain_fail_count,
             "remaining_db": res.remaining_db_count,
-            "archive_path": archive_tar_str,
+            "archive_path": crate::formatting::sanitize_local_paths(&archive_tar_str),
         });
         append_journal(journal_path, &entry);
     }

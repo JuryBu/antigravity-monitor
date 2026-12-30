@@ -1,4 +1,4 @@
-//! Antigravity Monitor v8.1.0 — Native Rust Win32 Zero-GPU Desktop Application.
+//! Antigravity Monitor v8.1.1 — Native Rust Win32 Zero-GPU Desktop Application.
 //!
 //! Architecture:
 //! - `#![windows_subsystem = "windows"]` (zero console flash) + transparent CLI proxy when invoked
@@ -24,6 +24,7 @@ mod capsule_bar;
 mod detail_window;
 mod expanded_panel;
 mod focus;
+mod popup_menu;
 mod settings_window;
 mod slots_window;
 mod test_hooks;
@@ -161,7 +162,9 @@ extern "system" {
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const TIMER_TICK_ID: usize = 1;
 const TIMER_TICK_MS: u32 = 350;
-/// Relaxed tick while nothing is hovered / animated (saves wakeups at steady state).
+/// Live countdown tick (checks whole-second rollover; zero repaint when unchanged).
+const TIMER_LIVE_CLOCK_MS: u32 = 500;
+/// Relaxed tick while nothing is hovered / animated / ticking (saves wakeups at steady state).
 const TIMER_IDLE_TICK_MS: u32 = 1000;
 /// No interaction for this long switches the UI tick to the relaxed interval.
 const INTERACTION_IDLE_MS: u64 = 4000;
@@ -293,6 +296,7 @@ struct AppRuntime {
     mouse_tracking_capsule: bool,
     mouse_tracking_panel: bool,
     restart_requested: bool,
+    last_clock_sec: i64,
 }
 
 thread_local! {
@@ -424,7 +428,8 @@ impl AppRuntime {
         }
         let prev_w = self.panel.last_width;
         let prev_h = self.panel.last_height;
-        let dpi = DpiScale::for_hwnd(self.panel_hwnd);
+        // Always use capsule_hwnd DPI so expanded bar and panel share one exact DPI scale
+        let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
         let min_w = prev_w.max(self.capsule.last_width).max(dpi.px(650));
         let (pw, ph) = self.panel.render(dpi, &mut self.state, min_w);
         if pw != prev_w || ph != prev_h {
@@ -524,8 +529,14 @@ impl AppRuntime {
         let max_screen_w = (vx1 - vx0 - 8).max(dpi.px(320));
         let target_w = nat_cw.max(dpi.px(650)).min(max_screen_w);
         let (pw, ph) = self.panel.render(dpi, &mut self.state, target_w);
-        // Paint the capsule bar only once at the final shared width.
-        let (cw, ch) = self.capsule.render_at_width(dpi, &self.state, pw.max(target_w));
+        // Paint the capsule bar only once at the final shared width, strictly capped to max_screen_w.
+        let shared_w = pw.max(target_w).min(max_screen_w);
+        let (cw, ch) = self.capsule.render_at_width(dpi, &self.state, shared_w);
+        let (pw, ph) = if cw != pw {
+            self.panel.render(dpi, &mut self.state, cw)
+        } else {
+            (pw, ph)
+        };
         let mut crc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
@@ -589,6 +600,7 @@ impl AppRuntime {
             GetWindowRect(self.capsule_hwnd, &mut crc);
         }
         let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
+        // Keep left edge strictly flush with the capsule bar (same 4px margin -> zero 2px step!)
         let px = crc.left.clamp(vx0 + 4, (vx1 - pw - 4).max(vx0 + 4));
         let mut py = crc.bottom - 1;
         if py + ph > vy1 - 8 && crc.top - ph + 1 >= vy0 + 4 {
@@ -608,7 +620,7 @@ impl AppRuntime {
         }
     }
 
-    fn position_modal_near_capsule(&self, hwnd: HWND, w: i32, h: i32) {
+    fn position_modal_near_capsule(&self, hwnd: HWND, w: i32, h: i32) -> DpiScale {
         let mut crc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
@@ -622,6 +634,7 @@ impl AppRuntime {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
         }
+        DpiScale::for_hwnd(hwnd)
     }
 
     fn set_expanded(&mut self, exp: bool) {
@@ -636,6 +649,9 @@ impl AppRuntime {
             unsafe {
                 ShowWindow(self.panel_hwnd, SW_SHOWNOACTIVATE);
             }
+            // Re-present AFTER ShowWindow so first frame is never clipped to empty VISRGN
+            present_immediate(self.capsule_hwnd, &self.capsule.canvas);
+            present_immediate(self.panel_hwnd, &self.panel.canvas);
         } else {
             unsafe {
                 ShowWindow(self.panel_hwnd, SW_HIDE);
@@ -659,12 +675,15 @@ impl AppRuntime {
                 ShowWindow(self.capsule_hwnd, SW_SHOWNOACTIVATE);
                 ShowWindow(self.panel_hwnd, SW_SHOWNOACTIVATE);
             }
+            present_immediate(self.capsule_hwnd, &self.capsule.canvas);
+            present_immediate(self.panel_hwnd, &self.panel.canvas);
         } else {
             self.render_and_size_capsule();
             set_window_topmost_state(self.capsule_hwnd, self.state.config.topmost, false);
             unsafe {
                 ShowWindow(self.capsule_hwnd, SW_SHOWNOACTIVATE);
             }
+            present_immediate(self.capsule_hwnd, &self.capsule.canvas);
         }
     }
 
@@ -830,9 +849,13 @@ impl AppRuntime {
             UiAction::OpenDetail(cid) => {
                 self.tooltip.hide();
                 self.detail.open_for(&cid);
-                let dpi = DpiScale::for_hwnd(self.detail_hwnd);
+                let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
                 let (w, h) = self.detail.render(dpi, &self.state);
-                self.position_modal_near_capsule(self.detail_hwnd, w, h);
+                let new_dpi = self.position_modal_near_capsule(self.detail_hwnd, w, h);
+                if new_dpi.dpi != dpi.dpi {
+                    let (w2, h2) = self.detail.render(new_dpi, &self.state);
+                    let _ = self.position_modal_near_capsule(self.detail_hwnd, w2, h2);
+                }
                 present_immediate(self.detail_hwnd, &self.detail.canvas);
                 let _ = self.cmd_tx.send(EngineCmd::LoadDetail {
                     conv_id: cid,
@@ -847,11 +870,15 @@ impl AppRuntime {
             }
             UiAction::OpenSlots => {
                 self.tooltip.hide();
-                let dpi = DpiScale::for_hwnd(self.slots_hwnd);
+                let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
                 self.slots.ensure_controls(self.slots_hwnd, dpi);
                 self.slots.visible = true;
                 let (w, h) = self.slots.render(dpi, &self.state);
-                self.position_modal_near_capsule(self.slots_hwnd, w, h);
+                let new_dpi = self.position_modal_near_capsule(self.slots_hwnd, w, h);
+                if new_dpi.dpi != dpi.dpi {
+                    let (w2, h2) = self.slots.render(new_dpi, &self.state);
+                    let _ = self.position_modal_near_capsule(self.slots_hwnd, w2, h2);
+                }
                 present_immediate(self.slots_hwnd, &self.slots.canvas);
                 self.slots.invalidate_child_edits();
                 let _ = self.cmd_tx.send(EngineCmd::LoadFullSlots);
@@ -861,23 +888,31 @@ impl AppRuntime {
             }
             UiAction::OpenSettings => {
                 self.tooltip.hide();
-                let dpi = DpiScale::for_hwnd(self.settings_hwnd);
+                let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
                 self.settings.ensure_controls(self.settings_hwnd, dpi);
                 self.settings.load_from_config(&self.state.config);
                 self.settings.visible = true;
                 let (w, h) = self.settings.render(dpi, &self.state);
-                self.position_modal_near_capsule(self.settings_hwnd, w, h);
+                let new_dpi = self.position_modal_near_capsule(self.settings_hwnd, w, h);
+                if new_dpi.dpi != dpi.dpi {
+                    let (w2, h2) = self.settings.render(new_dpi, &self.state);
+                    let _ = self.position_modal_near_capsule(self.settings_hwnd, w2, h2);
+                }
                 present_immediate(self.settings_hwnd, &self.settings.canvas);
                 self.settings.invalidate_child_edits();
             }
             UiAction::OpenAppearance => {
                 self.tooltip.hide();
-                let dpi = DpiScale::for_hwnd(self.appearance_hwnd);
+                let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
                 self.appearance.ensure_controls(self.appearance_hwnd, dpi);
                 self.appearance.load_from_config(&self.state.config);
                 self.appearance.visible = true;
                 let (w, h) = self.appearance.render(dpi, &self.state);
-                self.position_modal_near_capsule(self.appearance_hwnd, w, h);
+                let new_dpi = self.position_modal_near_capsule(self.appearance_hwnd, w, h);
+                if new_dpi.dpi != dpi.dpi {
+                    let (w2, h2) = self.appearance.render(new_dpi, &self.state);
+                    let _ = self.position_modal_near_capsule(self.appearance_hwnd, w2, h2);
+                }
                 present_immediate(self.appearance_hwnd, &self.appearance.canvas);
                 self.appearance.invalidate_child_edits();
             }
@@ -1066,7 +1101,7 @@ impl AppRuntime {
                 EngineEvt::Detail(rep) => {
                     let cid = rep.conversation_id.clone();
                     self.state.insert_detail_report(cid, rep);
-                    if self.detail.visible {
+                    if self.detail.visible && !self.state.dragging_any {
                         let dpi = DpiScale::for_hwnd(self.detail_hwnd);
                         let _ = self.detail.render(dpi, &self.state);
                         present_immediate(self.detail_hwnd, &self.detail.canvas);
@@ -1074,7 +1109,7 @@ impl AppRuntime {
                 }
                 EngineEvt::SlotsLoaded(full) => {
                     self.state.full_slot_inventory = Some(full);
-                    if self.slots.visible {
+                    if self.slots.visible && !self.state.dragging_any {
                         let dpi = DpiScale::for_hwnd(self.slots_hwnd);
                         let _ = self.slots.render(dpi, &self.state);
                         present_immediate(self.slots_hwnd, &self.slots.canvas);
@@ -1083,7 +1118,10 @@ impl AppRuntime {
                 EngineEvt::CleanupDone(res) => {
                     self.slots.cleaning_busy = false;
                     self.slots.status_banner = if !res.error.is_empty() {
-                        format!("清理中止: {}", res.error)
+                        format!(
+                            "清理中止: {}",
+                            monitor_core::formatting::sanitize_local_paths(&res.error)
+                        )
                     } else {
                         format!(
                             "已安全清理 {}/{} 条老旧子代理，释放 {}，剩余 {} 条",
@@ -1095,7 +1133,11 @@ impl AppRuntime {
                     };
                     self.state.last_cleanup = Some(res);
                     let _ = self.cmd_tx.send(EngineCmd::LoadFullSlots);
-                    self.sync_all_visible_windows();
+                    if self.state.dragging_any {
+                        self.state.pending_snapshot_redraw = true;
+                    } else {
+                        self.sync_all_visible_windows();
+                    }
                 }
                 EngineEvt::UpdateResult(res) => {
                     if res.has_update && self.state.config.notifications_enabled {
@@ -1105,11 +1147,16 @@ impl AppRuntime {
                         );
                     }
                     self.state.latest_update = Some(res);
-                    self.sync_all_visible_windows();
+                    if self.state.dragging_any {
+                        self.state.pending_snapshot_redraw = true;
+                    } else {
+                        self.sync_all_visible_windows();
+                    }
                 }
             }
         }
         if got_snap {
+            self.last_clock_sec = now_epoch_f64().floor() as i64;
             if self.state.dragging_any {
                 // Keep dragging 100% smooth: defer the repaint until the mouse is released.
                 self.state.pending_snapshot_redraw = true;
@@ -1121,7 +1168,7 @@ impl AppRuntime {
                     self.render_and_size_capsule();
                 }
             }
-            if self.slots.visible {
+            if self.slots.visible && !self.state.dragging_any {
                 let dpi = DpiScale::for_hwnd(self.slots_hwnd);
                 let _ = self.slots.render(dpi, &self.state);
                 present_immediate(self.slots_hwnd, &self.slots.canvas);
@@ -1129,13 +1176,40 @@ impl AppRuntime {
         }
     }
 
+    fn has_live_ticking_ui(&self) -> bool {
+        if !self.state.visible {
+            return false;
+        }
+        let Some(snap) = self.state.snapshot.as_ref() else {
+            return false;
+        };
+        if snap.is_historical_rating || snap.is_custom_account_view || snap.grade == "IDLE" {
+            return false;
+        }
+        if self.state.expanded {
+            return true;
+        }
+        self.state.config.bar_show_freshness
+            && crate::focus::resolve_focus(snap, self.state.pinned_conv_id.as_deref())
+                .freshness_remaining_sec
+                .is_some()
+    }
+
     fn on_timer_tick(&mut self) {
         self.flush_pending_snapshot_redraw();
         let idle = self.ui_is_idle();
-        self.set_timer_interval(if idle { TIMER_IDLE_TICK_MS } else { TIMER_TICK_MS });
+        let live_ticking = self.has_live_ticking_ui();
+        let target_ms = if !idle {
+            TIMER_TICK_MS
+        } else if live_ticking {
+            TIMER_LIVE_CLOCK_MS
+        } else {
+            TIMER_IDLE_TICK_MS
+        };
+        self.set_timer_interval(target_ms);
         if self.detail.copy_feedback_ticks > 0 {
             self.detail.copy_feedback_ticks -= 1;
-            if self.detail.visible && self.detail.copy_feedback_ticks == 0 {
+            if self.detail.visible && self.detail.copy_feedback_ticks == 0 && !self.state.dragging_any {
                 let dpi = DpiScale::for_hwnd(self.detail_hwnd);
                 let _ = self.detail.render(dpi, &self.state);
                 present_immediate(self.detail_hwnd, &self.detail.canvas);
@@ -1145,7 +1219,49 @@ impl AppRuntime {
             if Instant::now() >= exp {
                 self.state.toast_banner = None;
                 if self.state.visible && self.state.expanded {
-                    self.dock_and_render_panel();
+                    if self.state.dragging_any {
+                        self.state.pending_snapshot_redraw = true;
+                    } else {
+                        self.dock_and_render_panel();
+                    }
+                }
+            }
+        }
+        // Smooth 1-second countdown & clock rollover (pure in-memory repaint, zero disk/SQLite I/O)
+        if live_ticking && !self.state.dragging_any {
+            let cur_sec = now_epoch_f64().floor() as i64;
+            if cur_sec != self.last_clock_sec {
+                self.last_clock_sec = cur_sec;
+                if self.state.expanded {
+                    self.repaint_panel_only();
+                    let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
+                    let w = self.panel.last_width.max(self.capsule.last_width);
+                    let _ = self.capsule.render_at_width(dpi, &self.state, w);
+                    present_immediate(self.capsule_hwnd, &self.capsule.canvas);
+                } else {
+                    self.render_and_size_capsule();
+                }
+                // Keep open freshness tooltip 100% in sync with the capsule bar & freshness card!
+                if self.hover_shown {
+                    let is_fresh_tip = (self.hover_source == 1
+                        && self.capsule.hover_kind == CapsuleHitKind::Freshness)
+                        || (self.hover_source == 2
+                            && matches!(self.panel.hover, PanelHit::FreshnessCard));
+                    if is_fresh_tip {
+                        let lines = match self.hover_source {
+                            1 => self.capsule.build_tooltip_for(self.capsule.hover_kind, &self.state),
+                            2 => self.panel.build_tooltip_for(&self.panel.hover, &self.state),
+                            _ => None,
+                        };
+                        if let Some(l) = lines {
+                            self.tooltip.show(
+                                self.hover_cursor.0,
+                                self.hover_cursor.1,
+                                l,
+                                &self.state.theme,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1256,10 +1372,15 @@ fn dispatch_ui_action(action: UiAction) {
                     .as_ref()
                     .map(|s| s.available_accounts.clone())
                     .unwrap_or_default();
-                (app.panel_hwnd, app.state.view_account.clone(), accts)
+                (
+                    app.panel_hwnd,
+                    app.state.view_account.clone(),
+                    accts,
+                    app.state.theme.clone(),
+                )
             });
-            if let Some((hwnd, view_acct, accts)) = info {
-                if let Some(next_act) = show_account_menu_detached(hwnd, &view_acct, &accts) {
+            if let Some((hwnd, view_acct, accts, theme)) = info {
+                if let Some(next_act) = show_account_menu_detached(hwnd, &view_acct, &accts, &theme) {
                     dispatch_ui_action(next_act);
                 }
             }
@@ -1268,10 +1389,10 @@ fn dispatch_ui_action(action: UiAction) {
             let info = with_app(|app| {
                 app.tooltip.hide();
                 let is_pin = app.state.pinned_conv_id.as_deref() == Some(cid.as_str());
-                (app.panel_hwnd, is_pin)
+                (app.panel_hwnd, is_pin, app.state.theme.clone())
             });
-            if let Some((hwnd, is_pin)) = info {
-                if let Some(next_act) = show_conv_row_menu_detached(hwnd, &cid, is_pin) {
+            if let Some((hwnd, is_pin, theme)) = info {
+                if let Some(next_act) = show_conv_row_menu_detached(hwnd, &cid, is_pin, &theme) {
                     dispatch_ui_action(next_act);
                 }
             }
@@ -2239,8 +2360,9 @@ unsafe extern "system" fn appearance_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let action = with_app(|app| {
+            let (had_capture, action) = with_app(|app| {
                 app.note_ui_interaction();
+                let had_cap = app.appearance.has_active_capture() || app.state.dragging_any;
                 app.state.dragging_any = false;
                 let (act, redraw) = app.appearance.on_mouse_up(cx, cy);
                 if !app.appearance.visible {
@@ -2252,10 +2374,12 @@ unsafe extern "system" fn appearance_wnd_proc(
                     present_immediate(hwnd, &app.appearance.canvas);
                 }
                 app.flush_pending_snapshot_redraw();
-                act
+                (had_cap, act)
             })
-            .flatten();
-            ReleaseCapture();
+            .unwrap_or((false, None));
+            if had_capture {
+                ReleaseCapture();
+            }
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -2263,8 +2387,8 @@ unsafe extern "system" fn appearance_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                if app.appearance.dragging || app.state.dragging_any {
-                    app.appearance.dragging = false;
+                if app.appearance.has_active_capture() || app.state.dragging_any {
+                    app.appearance.cancel_interaction();
                     app.state.dragging_any = false;
                     app.flush_pending_snapshot_redraw();
                 }
@@ -2701,7 +2825,7 @@ fn main() -> ExitCode {
         live_state.visible = true;
         let mut live_app_view = AppearanceWindowView::default();
         live_app_view.hwnd = appearance_hwnd;
-        let mut runtime = AppRuntime {
+        let runtime = AppRuntime {
             app_root: app_root.clone(),
             config_store,
             state: live_state,
@@ -2733,11 +2857,14 @@ fn main() -> ExitCode {
             mouse_tracking_capsule: false,
             mouse_tracking_panel: false,
             restart_requested: false,
+            last_clock_sec: 0,
         };
-        runtime.show_main();
-        runtime.request_poll(true);
         APP.with(|cell| {
             *cell.borrow_mut() = Some(runtime);
+        });
+        with_app(|app| {
+            app.show_main();
+            app.request_poll(true);
         });
 
         let cap_raw = capsule_hwnd as usize;
@@ -2892,7 +3019,7 @@ fn main() -> ExitCode {
 
     let mut appearance = AppearanceWindowView::default();
     appearance.hwnd = appearance_hwnd;
-    let mut runtime = AppRuntime {
+    let runtime = AppRuntime {
         app_root,
         config_store,
         state,
@@ -2924,16 +3051,19 @@ fn main() -> ExitCode {
         mouse_tracking_capsule: false,
         mouse_tracking_panel: false,
         restart_requested: false,
+        last_clock_sec: 0,
     };
 
-    if runtime.state.visible {
-        runtime.show_main();
-    }
-    runtime.request_poll(true);
     let _ = now_epoch_f64();
-
+    let should_show = runtime.state.visible;
     APP.with(|cell| {
         *cell.borrow_mut() = Some(runtime);
+    });
+    with_app(|app| {
+        if should_show {
+            app.show_main();
+        }
+        app.request_poll(true);
     });
 
     unsafe {

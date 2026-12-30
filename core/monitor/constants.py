@@ -10,7 +10,10 @@ from typing import Any, Dict, Tuple
 _DATACLASS_SLOTS: Dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 
-EMAIL_RE = re.compile(r"(?<!\*)\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])(?<!\*)([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9.-])",
+    re.ASCII,
+)
 
 
 RETRY_RE = re.compile(r"(?:^|[\s\[/\\])(?:run|retry|machine_generate)\.go:\d+\].*attempt\s+\d+\s+failed", re.IGNORECASE)

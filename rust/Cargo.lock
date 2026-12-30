@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-cli"
-version = "8.1.0"
+version = "8.1.1"
 dependencies = [
  "monitor-core",
  "serde_json",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-core"
-version = "8.1.0"
+version = "8.1.1"
 dependencies = [
  "chrono",
  "memchr",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-ui"
-version = "8.1.0"
+version = "8.1.1"
 dependencies = [
  "chrono",
  "image",

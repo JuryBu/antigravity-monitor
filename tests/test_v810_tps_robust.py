@@ -137,5 +137,136 @@ class FreshnessDisplayTests(unittest.TestCase):
         )
 
 
+class CarbonV811RegressionTests(unittest.TestCase):
+    def test_cjk_adjacent_email_and_preset_and_cross_drive_path_privacy(self) -> None:
+        from core.config_store import export_appearance_preset
+        from core.monitor.formatting import mask_email, sanitize_local_paths
+
+        self.assertEqual(
+            mask_email("账号alice123@example.com的配额异常"),
+            "账号al***3@example.com的配额异常",
+        )
+        preset = export_appearance_preset({"custom_subtitle": "主号 owner99@corp.com 的监控"})
+        self.assertNotIn("owner99@corp.com", preset["custom_subtitle"])
+        self.assertIn("ow***9@corp.com", preset["custom_subtitle"])
+
+        raw_err = r"tar_archive_failed:[Errno 13] Permission denied: 'D:\Users\RealName\AgyArchives\a.tar'"
+        clean = sanitize_local_paths(raw_err)
+        self.assertNotIn("RealName", clean)
+        self.assertIn(r"D:\Users\***\AgyArchives\a.tar", clean)
+
+    def test_detail_window_short_model_tag_zero_truncation_for_helium_and_orch(self) -> None:
+        from ui.detail_window import _short_model_tag
+
+        self.assertEqual(_short_model_tag("Helium XHigh"), "Helium XHigh")
+        self.assertEqual(_short_model_tag("Helium High"), "Helium High")
+        self.assertEqual(_short_model_tag("Orch Neon"), "Orch Neon")
+        self.assertEqual(_short_model_tag("Orch Carbon"), "Orch Carbon")
+        self.assertEqual(_short_model_tag("Orch Helium"), "Orch Helium")
+        self.assertEqual(_short_model_tag("Argon XHigh"), "Argon XHigh")
+
+    def test_unpinned_focus_pools_all_active_cache_and_speed_while_freshness_picks_most_urgent(self) -> None:
+        from ui.capsule.formatters import resolve_focus
+
+        def _mk_step(cr: int, inp: int) -> SimpleNamespace:
+            return SimpleNamespace(
+                classification="hit",
+                reason="cached",
+                cache_read_tokens=cr,
+                input_tokens=inp,
+                is_compact=False,
+                is_revert=False,
+            )
+
+        c_low = SimpleNamespace(
+            conversation_id="cid-low",
+            short_id="cidlow",
+            is_subagent=False,
+            model="Neon XHigh",
+            hit_avg10=88.0,
+            hit_avg10_n=1,
+            latest_hit_rate=88.0,
+            latest_cache_reason="cached",
+            recent_steps=[_mk_step(88_000, 12_000)],
+            tps=130.0,
+            tps_avg10_n=5,
+            tps_spread_pct=5.0,
+            tps_regime_shift=False,
+            recent_tps_list=[130.0],
+            recent_ttfts=[10.0],
+            speed_status="ok",
+            effective_slow_tps_th=40.0,
+            effective_slow_ttft_th=45.0,
+            ttft_sec=10.0,
+            ttft_avg_sec=10.0,
+            ttft_max_sec=10.0,
+            freshness_zone="safe",
+            freshness_remaining_sec=450,
+            freshness_window_sec=480,
+            freshness_rescue_sec=90,
+            freshness_expire_sec=570,
+            freshness_hit_prob_pct=98,
+            freshness_basis="measured",
+            freshness_invalid_reason="",
+            consec_miss=0,
+        )
+        c_high = SimpleNamespace(
+            conversation_id="cid-high",
+            short_id="cidhig",
+            is_subagent=False,
+            model="Neon XHigh",
+            hit_avg10=98.0,
+            hit_avg10_n=1,
+            latest_hit_rate=98.0,
+            latest_cache_reason="cached",
+            recent_steps=[_mk_step(98_000, 2_000)],
+            tps=210.0,
+            tps_avg10_n=5,
+            tps_spread_pct=3.0,
+            tps_regime_shift=False,
+            recent_tps_list=[210.0],
+            recent_ttfts=[4.0],
+            speed_status="ok",
+            effective_slow_tps_th=40.0,
+            effective_slow_ttft_th=45.0,
+            ttft_sec=4.0,
+            ttft_avg_sec=4.0,
+            ttft_max_sec=4.0,
+            freshness_zone="warn",
+            freshness_remaining_sec=35,
+            freshness_window_sec=480,
+            freshness_rescue_sec=90,
+            freshness_expire_sec=570,
+            freshness_hit_prob_pct=88,
+            freshness_basis="measured",
+            freshness_invalid_reason="",
+            consec_miss=0,
+        )
+        snap = SimpleNamespace(
+            active_conversations=[c_low, c_high],
+            large_freshness_list=[c_high, c_low],
+            primary_conversation_id="cid-low",
+            min_freshness_conv="cidhig",
+            max_consec_miss=0,
+            active_model="Neon XHigh",
+        )
+        # Unpinned: cache = (88k+98k)/200k = 93.0%, speed = (130*5+210*5)/10 = 170.0 t/s,
+        # freshness = most urgent c_high (35s), NOT primary c_low (450s)!
+        f = resolve_focus(snap, None)
+        self.assertTrue(f.is_pooled)
+        self.assertAlmostEqual(f.hit_avg10, 93.0, places=4)
+        self.assertAlmostEqual(f.tps_avg10, 170.0, places=4)
+        self.assertEqual(f.fresh_conv.conversation_id, "cid-high")
+        self.assertEqual(f.freshness_remaining_sec, 35)
+
+        # Pinned to c_low: locks strictly onto c_low
+        fp = resolve_focus(snap, "cid-low")
+        self.assertTrue(fp.is_pinned)
+        self.assertAlmostEqual(fp.hit_avg10, 88.0, places=4)
+        self.assertAlmostEqual(fp.tps_avg10, 130.0, places=4)
+        self.assertEqual(fp.fresh_conv.conversation_id, "cid-low")
+        self.assertEqual(fp.freshness_remaining_sec, 450)
+
+
 if __name__ == "__main__":
     unittest.main()

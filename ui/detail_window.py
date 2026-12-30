@@ -278,25 +278,19 @@ def _short_model_tag(model_name: str) -> str:
     m = (model_name or "").strip()
     if not m:
         return "?"
+    # Keep full canonical short names without truncating Helium XHigh / Orch Neon / Orch Carbon / Orch Helium
     for full, abbr in (
         ("Neon XHigh", "Neon XH"),
         ("Neon High", "Neon H"),
         ("Carbon High", "Carbon H"),
-        ("Helium XHigh", "Helium XH"),
-        ("Helium High", "Helium H"),
-        ("Helium Med", "Helium M"),
-        ("Helium Low", "Helium L"),
         ("Argon High", "Argon H"),
         ("Hydrogen XH", "Hydro XH"),
         ("Hydrogen H", "Hydro H"),
         ("Orchestrator", "Orch"),
-        ("Orch Neon", "Orch Neon"),
-        ("Orch Carbon", "Orch Carb"),
-        ("Orch Helium", "Orch Hel"),
     ):
         if m == full:
             return abbr
-    return m[:10]
+    return m if len(m) <= 14 else (m[:13] + "…")
 
 
 def ttft_metric_color(sec: Optional[float], theme: Dict[str, str]) -> str:

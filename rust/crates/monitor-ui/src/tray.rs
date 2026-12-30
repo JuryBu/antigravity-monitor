@@ -4,12 +4,13 @@
 
 use crate::app_state::{SharedUiState, UiAction, WM_APP_TRAY};
 use crate::canvas::to_wide;
-use crate::themes::{get_base_theme, THEME_ORDER};
+use crate::popup_menu::{show_themed_popup_menu, PopupMenuItem};
+use crate::themes::{get_base_theme, ThemePalette, THEME_ORDER};
 use image::{imageops::FilterType, ImageReader};
 use monitor_core::startup::is_startup_enabled;
 use std::collections::HashMap;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
@@ -19,10 +20,7 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU,
-    ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, WM_NULL,
+    CreateIconIndirect, DestroyIcon, RegisterWindowMessageW, HICON, ICONINFO,
 };
 
 const TRAY_UID: u32 = 1;
@@ -339,6 +337,7 @@ pub struct MenuSnapshot {
     pub update_remote_version: Option<String>,
     pub include_alpha_submenu: bool,
     pub read_only: bool,
+    pub theme_palette: ThemePalette,
 }
 
 impl MenuSnapshot {
@@ -370,100 +369,91 @@ impl MenuSnapshot {
             update_remote_version,
             include_alpha_submenu,
             read_only: state.read_only,
+            theme_palette: state.theme.clone(),
         }
     }
 }
 
 impl TrayController {
-    /// Build and show the full native Win32 popup menu OUTSIDE any `APP` RefCell borrow.
+    /// Build and show the theme-styled custom popup menu OUTSIDE any `APP` RefCell borrow.
     pub fn show_popup_menu_detached(hwnd: HWND, snap: &MenuSnapshot) -> Option<UiAction> {
-        unsafe {
-            let hmenu: HMENU = CreatePopupMenu();
-            if hmenu.is_null() {
-                return None;
-            }
-            let append_item = |m: HMENU, id: u32, text: &str, checked: bool| {
-                let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
-                AppendMenuW(m, flags, id as usize, to_wide(text).as_ptr());
-            };
+        let act = |id: u32, label: &str, checked: bool| PopupMenuItem::Action {
+            id,
+            label: label.to_string(),
+            checked,
+        };
+        let mut items: Vec<PopupMenuItem> = Vec::with_capacity(24);
+        items.push(act(CMD_TOGGLE_VISIBLE, "显示 / 隐藏悬浮窗", false));
+        items.push(act(CMD_TOGGLE_EXPAND, "展开 / 收起体检详情", snap.expanded));
+        items.push(act(CMD_OPEN_APPEARANCE, "外观与壁纸工作室…", false));
+        items.push(act(CMD_OPEN_SETTINGS, "参数设置", false));
 
-            append_item(hmenu, CMD_TOGGLE_VISIBLE, "显示 / 隐藏悬浮窗", false);
-            append_item(hmenu, CMD_TOGGLE_EXPAND, "展开 / 收起体检详情", snap.expanded);
-            append_item(hmenu, CMD_OPEN_APPEARANCE, "外观与壁纸工作室…", false);
-            append_item(hmenu, CMD_OPEN_SETTINGS, "参数设置", false);
-
-            // Theme submenu (8 themes)
-            let theme_sub = CreatePopupMenu();
-            for (idx, &tkey) in THEME_ORDER.iter().enumerate() {
+        let theme_items: Vec<PopupMenuItem> = THEME_ORDER
+            .iter()
+            .enumerate()
+            .map(|(idx, &tkey)| {
                 let tp = get_base_theme(tkey);
-                append_item(theme_sub, CMD_THEME_BASE + idx as u32, &tp.display_name, snap.theme == tkey);
-            }
-            AppendMenuW(hmenu, MF_POPUP, theme_sub as usize, to_wide("界面主题").as_ptr());
+                act(CMD_THEME_BASE + idx as u32, &tp.display_name, snap.theme == tkey)
+            })
+            .collect();
+        items.push(PopupMenuItem::Submenu {
+            label: "界面主题".to_string(),
+            items: theme_items,
+        });
 
-            if snap.include_alpha_submenu {
-                let alpha_sub = CreatePopupMenu();
-                for (idx, &(val, lbl)) in [
-                    (1.00_f64, "100% 纯不透明"),
-                    (0.95, "95% 轻微通透"),
-                    (0.90, "90% 柔和半透"),
-                    (0.85, "85% 轻盈磨砂"),
-                    (0.78, "78% 高通透"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let cur_hit = (snap.window_alpha - val).abs() < 0.025;
-                    append_item(alpha_sub, CMD_ALPHA_BASE + idx as u32, lbl, cur_hit);
-                }
-                AppendMenuW(hmenu, MF_POPUP, alpha_sub as usize, to_wide("窗口透明度").as_ptr());
-            }
-
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-            append_item(hmenu, CMD_TOGGLE_TOPMOST, "窗口置顶", snap.topmost);
-            append_item(hmenu, CMD_TOGGLE_STARTUP, "开机自启动", is_startup_enabled(None));
-            append_item(hmenu, CMD_TOGGLE_START_MIN, "启动时缩进托盘", snap.start_minimized);
-            append_item(hmenu, CMD_TOGGLE_MUTE, "静默通知", !snap.notifications_enabled);
-            append_item(hmenu, CMD_TOGGLE_AUTO_CLEAN, "自动清理老旧子代理", snap.slot_auto_clean_enabled);
-            append_item(hmenu, CMD_TOGGLE_UPDATE_CHECK, "后台检查更新提示", snap.update_check_enabled);
-
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-            append_item(hmenu, CMD_OPEN_SLOTS, "查看本地会话与清理详情", false);
-            let clean_lbl = if let Some((age_m, cnt)) = snap.cleanable_sub_count {
-                format!("立即清理 {age_m}m 外子代理（{cnt} 条）")
-            } else {
-                format!("立即清理 {}m 外子代理", snap.slot_protect_age_min)
-            };
-            append_item(hmenu, CMD_CLEAN_SUBAGENTS, &clean_lbl, false);
-            let upd_lbl = match &snap.update_remote_version {
-                Some(rv) => format!("发现新版本 v{rv}（打开更新页）"),
-                None => "立即检查更新".to_string(),
-            };
-            append_item(hmenu, CMD_CHECK_UPDATE, &upd_lbl, false);
-
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-            append_item(hmenu, CMD_REFRESH_NOW, "立即刷新采样", false);
-            append_item(hmenu, CMD_COPY_SUMMARY, "复制文字体检摘要", false);
-            append_item(hmenu, CMD_OPEN_LOGS, "打开日志目录", false);
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-            append_item(hmenu, CMD_RESTART, "重启监控", false);
-            append_item(hmenu, CMD_QUIT, "退出", false);
-
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                hwnd,
-                std::ptr::null(),
-            ) as u32;
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(hmenu);
-
-            map_menu_cmd(cmd, snap)
+        if snap.include_alpha_submenu {
+            let alpha_items: Vec<PopupMenuItem> = [
+                (1.00_f64, "100% 纯不透明"),
+                (0.95, "95% 轻微通透"),
+                (0.90, "90% 柔和半透"),
+                (0.85, "85% 轻盈磨砂"),
+                (0.78, "78% 高通透"),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(idx, &(val, lbl))| {
+                let cur_hit = (snap.window_alpha - val).abs() < 0.025;
+                act(CMD_ALPHA_BASE + idx as u32, lbl, cur_hit)
+            })
+            .collect();
+            items.push(PopupMenuItem::Submenu {
+                label: "窗口透明度".to_string(),
+                items: alpha_items,
+            });
         }
+
+        items.push(PopupMenuItem::Separator);
+        items.push(act(CMD_TOGGLE_TOPMOST, "窗口置顶", snap.topmost));
+        items.push(act(CMD_TOGGLE_STARTUP, "开机自启动", is_startup_enabled(None)));
+        items.push(act(CMD_TOGGLE_START_MIN, "启动时缩进托盘", snap.start_minimized));
+        items.push(act(CMD_TOGGLE_MUTE, "静默通知", !snap.notifications_enabled));
+        items.push(act(CMD_TOGGLE_AUTO_CLEAN, "自动清理老旧子代理", snap.slot_auto_clean_enabled));
+        items.push(act(CMD_TOGGLE_UPDATE_CHECK, "后台检查更新提示", snap.update_check_enabled));
+
+        items.push(PopupMenuItem::Separator);
+        items.push(act(CMD_OPEN_SLOTS, "查看本地会话与清理详情", false));
+        let clean_lbl = if let Some((age_m, cnt)) = snap.cleanable_sub_count {
+            format!("立即清理 {age_m}m 外子代理（{cnt} 条）")
+        } else {
+            format!("立即清理 {}m 外子代理", snap.slot_protect_age_min)
+        };
+        items.push(act(CMD_CLEAN_SUBAGENTS, &clean_lbl, false));
+        let upd_lbl = match &snap.update_remote_version {
+            Some(rv) => format!("发现新版本 v{rv}（打开更新页）"),
+            None => "立即检查更新".to_string(),
+        };
+        items.push(act(CMD_CHECK_UPDATE, &upd_lbl, false));
+
+        items.push(PopupMenuItem::Separator);
+        items.push(act(CMD_REFRESH_NOW, "立即刷新采样", false));
+        items.push(act(CMD_COPY_SUMMARY, "复制文字体检摘要", false));
+        items.push(act(CMD_OPEN_LOGS, "打开日志目录", false));
+        items.push(PopupMenuItem::Separator);
+        items.push(act(CMD_RESTART, "重启监控", false));
+        items.push(act(CMD_QUIT, "退出", false));
+
+        let cmd = show_themed_popup_menu(hwnd, None, true, items, &snap.theme_palette)?;
+        map_menu_cmd(cmd, snap)
     }
 }
 
