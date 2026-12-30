@@ -1478,7 +1478,6 @@ unsafe extern "system" fn capsule_wnd_proc(
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
@@ -1489,6 +1488,9 @@ unsafe extern "system" fn capsule_wnd_proc(
                 act
             })
             .flatten();
+            // ReleaseCapture AFTER finish_mouse_up consumes drag.mouse_down/dragging;
+            // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED which clears mouse_down!
+            ReleaseCapture();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -1675,18 +1677,20 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let action = with_app(|app| {
+            let (was_resizing, action) = with_app(|app| {
                 app.note_ui_interaction();
                 if app.panel.resize_dragging {
-                    ReleaseCapture();
                     app.panel.resize_dragging = false;
                     app.state.dragging_any = false;
                     app.flush_pending_snapshot_redraw();
-                    return Some(UiAction::SetConvListRows(app.state.config.conv_list_rows));
+                    return (true, Some(UiAction::SetConvListRows(app.state.config.conv_list_rows)));
                 }
-                app.panel.on_click(hwnd, cx, cy, &app.state)
+                (false, app.panel.on_click(hwnd, cx, cy, &app.state))
             })
-            .flatten();
+            .unwrap_or((false, None));
+            if was_resizing {
+                ReleaseCapture();
+            }
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -1796,11 +1800,10 @@ unsafe extern "system" fn detail_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let action = with_app(|app| {
+            let (was_dragging, action) = with_app(|app| {
                 app.note_ui_interaction();
                 let was_dragging = app.detail.dragging;
                 if was_dragging {
-                    ReleaseCapture();
                     app.state.dragging_any = false;
                 }
                 let (act, redraw) = app.detail.on_mouse_up(cx, cy, &app.state);
@@ -1815,9 +1818,12 @@ unsafe extern "system" fn detail_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                act
+                (was_dragging, act)
             })
-            .flatten();
+            .unwrap_or((false, None));
+            if was_dragging {
+                ReleaseCapture();
+            }
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -1935,11 +1941,10 @@ unsafe extern "system" fn slots_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let action = with_app(|app| {
+            let (was_dragging, action) = with_app(|app| {
                 app.note_ui_interaction();
                 let was_dragging = app.slots.dragging;
                 if was_dragging {
-                    ReleaseCapture();
                     app.state.dragging_any = false;
                 }
                 let (act, redraw) = app.slots.on_mouse_up(cx, cy, &app.state);
@@ -1955,9 +1960,12 @@ unsafe extern "system" fn slots_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                act
+                (was_dragging, act)
             })
-            .flatten();
+            .unwrap_or((false, None));
+            if was_dragging {
+                ReleaseCapture();
+            }
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -2083,11 +2091,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let action = with_app(|app| {
+            let (was_dragging, action) = with_app(|app| {
                 app.note_ui_interaction();
                 let was_dragging = app.settings.dragging || app.settings.slider_dragging;
                 if was_dragging {
-                    ReleaseCapture();
                     app.state.dragging_any = false;
                 }
                 let (act, redraw) = app.settings.on_mouse_up(cx, cy);
@@ -2102,9 +2109,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                act
+                (was_dragging, act)
             })
-            .flatten();
+            .unwrap_or((false, None));
+            if was_dragging {
+                ReleaseCapture();
+            }
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -2231,7 +2241,6 @@ unsafe extern "system" fn appearance_wnd_proc(
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
                 app.note_ui_interaction();
-                ReleaseCapture();
                 app.state.dragging_any = false;
                 let (act, redraw) = app.appearance.on_mouse_up(cx, cy);
                 if !app.appearance.visible {
@@ -2246,6 +2255,7 @@ unsafe extern "system" fn appearance_wnd_proc(
                 act
             })
             .flatten();
+            ReleaseCapture();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
@@ -2731,9 +2741,10 @@ fn main() -> ExitCode {
         });
 
         let cap_raw = capsule_hwnd as usize;
+        let pan_raw = panel_hwnd as usize;
         let first_snap_ready = Arc::new(AtomicBool::new(false));
         let first_snap_ready_ui = first_snap_ready.clone();
-        let (smoke_tx, smoke_rx) = mpsc::channel::<(f64, f64, bool, bool)>();
+        let (smoke_tx, smoke_rx) = mpsc::channel::<(f64, f64, bool, bool, bool)>();
         let driver = thread::spawn(move || {
             // Wait up to 20s for the initial cold snapshot to finish before measuring steady-state CPU
             let wait_start = Instant::now();
@@ -2747,6 +2758,22 @@ fn main() -> ExitCode {
                 PostMessageW(cap_raw as HWND, WM_APP_WAKEUP, 0, 0);
             }
             thread::sleep(Duration::from_millis(400));
+            // Real WM_LBUTTONDOWN -> WM_LBUTTONUP click roundtrip on the capsule bar (guards against
+            // ReleaseCapture/WM_CAPTURECHANGED ordering regressions that swallow clicks).
+            let click_lp = ((12isize) << 16) | 40isize;
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(cap_raw as HWND, WM_LBUTTONDOWN, 1, click_lp);
+                windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(cap_raw as HWND, WM_LBUTTONUP, 0, click_lp);
+            }
+            thread::sleep(Duration::from_millis(120));
+            let opened = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(pan_raw as HWND) != 0 };
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(cap_raw as HWND, WM_LBUTTONDOWN, 1, click_lp);
+                windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(cap_raw as HWND, WM_LBUTTONUP, 0, click_lp);
+            }
+            thread::sleep(Duration::from_millis(120));
+            let closed = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(pan_raw as HWND) == 0 };
+            let click_expand_ok = opened && closed;
             let n_cpus = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(1.0)
@@ -2763,7 +2790,7 @@ fn main() -> ExitCode {
                 0.0
             };
             let total_cpu_pct = ((single_core_pct / n_cpus) * 100.0).round() / 100.0;
-            let _ = smoke_tx.send((total_cpu_pct, single_core_pct, got_first, true));
+            let _ = smoke_tx.send((total_cpu_pct, single_core_pct, got_first, true, click_expand_ok));
             unsafe {
                 PostMessageW(cap_raw as HWND, WM_CLOSE, 0, 0);
             }
@@ -2789,11 +2816,11 @@ fn main() -> ExitCode {
             *b = None;
             ok
         });
-        let (live_total_cpu_pct, live_single_core_pct, got_first_snap, loop_completed) =
-            smoke_rx.recv().unwrap_or((99.0, 99.0, false, false));
+        let (live_total_cpu_pct, live_single_core_pct, got_first_snap, loop_completed, click_expand_ok) =
+            smoke_rx.recv().unwrap_or((99.0, 99.0, false, false, false));
         // Patch live_loop_smoke into metrics.json
         let mp = out_dir.join("metrics.json");
-        let live_ok = loop_completed && got_first_snap && live_snap_ok && live_total_cpu_pct < 0.5;
+        let live_ok = loop_completed && got_first_snap && live_snap_ok && click_expand_ok && live_total_cpu_pct < 0.5;
         if let Ok(raw) = std::fs::read_to_string(&mp) {
             if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(obj) = v.as_object_mut() {
@@ -2802,6 +2829,7 @@ fn main() -> ExitCode {
                         json!({
                             "loop_completed_zero_panic": loop_completed,
                             "live_snapshot_received": live_snap_ok && got_first_snap,
+                            "click_expand_roundtrip_ok": click_expand_ok,
                             "live_idle_cpu_total_pct_3s": live_total_cpu_pct,
                             "live_idle_cpu_single_core_pct_3s": live_single_core_pct,
                             "ok": live_ok,
