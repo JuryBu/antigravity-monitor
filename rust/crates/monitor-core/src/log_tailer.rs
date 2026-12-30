@@ -679,18 +679,24 @@ impl LanguageServerLogTailer {
             } => {
                 let year = self.fallback_year(fallback_ts)?;
                 let time = NaiveTime::from_hms_micro_opt(h, mi, s, usec)?;
-                let date = NaiveDate::from_ymd_opt(year, mm, dd)?;
+                // Handle leap-day 02/29 when reading previous leap year logs in a non-leap year (e.g. 2025-01-01 reading 2024-02-29)
+                let (mut date, mut used_prev_year) = match NaiveDate::from_ymd_opt(year, mm, dd) {
+                    Some(d) => (d, false),
+                    None => (NaiveDate::from_ymd_opt(year - 1, mm, dd)?, true),
+                };
                 let ndt = date.and_time(time);
                 let dt = Local.from_local_datetime(&ndt).earliest()?;
                 let mut ts_val =
                     (dt.timestamp() as f64) + (dt.timestamp_subsec_micros() as f64) / 1e6;
-                if ts_val > fallback_ts + 86_400.0 {
-                    let prev_date = NaiveDate::from_ymd_opt(year - 1, mm, dd)?;
-                    let prev_ndt = prev_date.and_time(time);
+                if !used_prev_year && ts_val > fallback_ts + 86_400.0 {
+                    date = NaiveDate::from_ymd_opt(year - 1, mm, dd)?;
+                    used_prev_year = true;
+                    let prev_ndt = date.and_time(time);
                     let prev_dt = Local.from_local_datetime(&prev_ndt).earliest()?;
                     ts_val = (prev_dt.timestamp() as f64)
                         + (prev_dt.timestamp_subsec_micros() as f64) / 1e6;
                 }
+                let _ = used_prev_year;
                 Some(ts_val)
             }
         }
@@ -854,14 +860,31 @@ impl LanguageServerLogTailer {
 
         let is_cold_start = !self.initialized;
         let mut discard_first_partial = false;
+        let mut jumped_stream = false;
         const STEADY_MAX_CATCHUP_BYTES: u64 = 4 * 1024 * 1024;
         if is_cold_start && size > COLD_START_TAIL_BYTES {
             self.offset = size - COLD_START_TAIL_BYTES;
             discard_first_partial = true;
+            jumped_stream = true;
         } else if !is_cold_start && size.saturating_sub(self.offset) > STEADY_MAX_CATCHUP_BYTES {
             // Bound single-poll steady-state catch-up (e.g. post-sleep / log storm) so GUI RAM stays <25 MB
             self.offset = size - COLD_START_TAIL_BYTES;
             discard_first_partial = true;
+            jumped_stream = true;
+        }
+
+        if jumped_stream {
+            // Break stale multiline continuation context across skipped bytes
+            self.last_header_gid.clear();
+            self.last_header_src.clear();
+            self.last_header_content_echo = false;
+            self.last_header_ignored_non_inf = false;
+            self.last_header_is_err_context = false;
+            self.block_emitted_cats.clear();
+            self.block_is_quota_429 = false;
+            self.skip_continuation_lines = 0;
+            self.skip_brace_depth = 0;
+            self.skip_allow_ban_403 = false;
         }
 
         let mut chunk = Vec::new();
@@ -896,10 +919,22 @@ impl LanguageServerLogTailer {
                     }
                 }
             }
+            // If jumping mid-file, inspect byte at `offset - 1`: if it's already `\n`,
+            // `offset` starts cleanly on a line boundary so we must NOT discard the first line!
+            if discard_first_partial && self.offset > 0 {
+                if fh.seek(SeekFrom::Start(self.offset - 1)).is_ok() {
+                    let mut prev_b = [0u8; 1];
+                    if fh.read_exact(&mut prev_b).is_ok() && prev_b[0] == b'\n' {
+                        discard_first_partial = false;
+                    }
+                }
+            }
             if fh.seek(SeekFrom::Start(self.offset)).is_err() {
                 return;
             }
-            if fh.read_to_end(&mut chunk).is_err() {
+            // Hard cap bytes read per poll to protect RAM under concurrent log growth
+            let read_cap = STEADY_MAX_CATCHUP_BYTES + 64 * 1024;
+            if fh.take(read_cap).read_to_end(&mut chunk).is_err() {
                 return;
             }
         }
@@ -1488,12 +1523,18 @@ impl LanguageServerLogTailer {
         let win_end = range_end_ts.unwrap_or(now_ts);
         let default_start = win_end - (window_min.max(1) as f64) * 60.0;
         let cutoff = range_start_ts.unwrap_or(default_start).max(account_since_ts);
+        // When caller passes an explicit closed interval `range_end_ts`, honor it strictly without adding +2s slack
+        let hi_bound = if range_end_ts.is_some() {
+            win_end
+        } else {
+            win_end + 2.0
+        };
 
         let mut all_evs: Vec<(f64, String, String)> = self
             .proxy_eof_events
             .iter()
             .filter(|(ts, _, _)| {
-                *ts >= cutoff && *ts <= win_end + 2.0 && acct_filter.map_or(true, |f| f(*ts))
+                *ts >= cutoff && *ts <= hi_bound && acct_filter.map_or(true, |f| f(*ts))
             })
             .cloned()
             .collect();
@@ -1503,7 +1544,7 @@ impl LanguageServerLogTailer {
             .proxy_tls_events
             .iter()
             .filter(|(ts, _, _)| {
-                *ts >= cutoff && *ts <= win_end + 2.0 && acct_filter.map_or(true, |f| f(*ts))
+                *ts >= cutoff && *ts <= hi_bound && acct_filter.map_or(true, |f| f(*ts))
             })
             .cloned()
             .collect();
@@ -1600,7 +1641,8 @@ impl LanguageServerLogTailer {
         };
 
         // Condition 1: Full cross-endpoint proxy burst occurred inside this stalled stream's lifetime window
-        let direct_lo = (req_start - 180.0).max(acct_floor);
+        // (tightened from req_start-180s to req_start-30s so an already-finished outage minutes before cannot exempt new timeouts)
+        let direct_lo = (req_start - 30.0).max(acct_floor);
         let (cnt_direct, _, _, _, _) = self.get_proxy_outage_detail(
             hi_cap,
             30,
@@ -1984,5 +2026,51 @@ mod tests {
         assert_eq!(cats, vec!["timeout", "503", "403"]);
         assert_eq!(pairs[0].1, TimeoutKind::InferenceServer);
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v812_leap_day_and_exact_closed_proxy_interval() {
+        let p = temp_log_path("leap_day_proxy");
+        {
+            let mut f = File::create(&p).unwrap();
+            // Feb 29 line polled on March 1 of a non-leap year (2025 -> falls back to leap year 2024)
+            writeln!(
+                f,
+                "E0229 23:55:00.000000 101 generator.go:90] streamGenerateContent HTTP status 503 No capacity"
+            )
+            .unwrap();
+        }
+        let mar1_2025 = Local.with_ymd_and_hms(2025, 3, 1, 0, 5, 0).single().unwrap().timestamp() as f64;
+        let mut tailer = LanguageServerLogTailer::new(p.clone());
+        tailer.poll(mar1_2025);
+        // Should parse 2024-02-29 cleanly without panicking or dropping timestamp
+        let feb29_2024 = Local.with_ymd_and_hms(2024, 2, 29, 23, 55, 0).single().unwrap().timestamp() as f64;
+        let evs = tailer.query_window_with_meta(feb29_2024 - 60.0, feb29_2024 + 60.0);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].0.category, "503");
+
+        // Proxy outage strictly AFTER timeout_ts must NOT retroactively excuse the earlier timeout
+        let p2 = temp_log_path("proxy_closed");
+        {
+            let mut f = File::create(&p2).unwrap();
+            writeln!(
+                f,
+                "E1230 10:00:00.000000 201 errorreport.go:282] streamGenerateContent stream idle timeout (5m0s)"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "W1230 10:01:00.000000 202 client.go:50] unexpected EOF connecting to proxy"
+            )
+            .unwrap();
+        }
+        let now_ts = Local.with_ymd_and_hms(2026, 12, 30, 10, 5, 0).single().unwrap().timestamp() as f64;
+        let mut t2 = LanguageServerLogTailer::new(p2.clone());
+        t2.poll(now_ts);
+        let pairs2 = t2.query_window_with_meta(now_ts - 600.0, now_ts);
+        assert_eq!(pairs2.len(), 1);
+        assert!(!pairs2[0].0.is_proxy_outage_timeout, "future proxy EOF must not excuse earlier timeout");
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(&p2);
     }
 }

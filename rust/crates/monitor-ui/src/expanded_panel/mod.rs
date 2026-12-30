@@ -55,6 +55,7 @@ pub struct ExpandedPanelView {
     pub last_width: i32,
     pub last_height: i32,
     pub conv_list_rect: HitRect,
+    pub wheel_accum: i32,
     pub resize_dragging: bool,
     pub resize_start_y: i32,
     pub resize_start_rows: i32,
@@ -70,6 +71,7 @@ impl Default for ExpandedPanelView {
             last_width: 0,
             last_height: 0,
             conv_list_rect: HitRect::new(0, 0, 0, 0),
+            wheel_accum: 0,
             resize_dragging: false,
             resize_start_y: 0,
             resize_start_rows: 5,
@@ -81,8 +83,10 @@ impl ExpandedPanelView {
     /// Immediately reclaim 4-5 MB expanded DIBSection + wallpaper buffers on collapse/hide.
     pub fn release_resources(&mut self, wp_mgr: &mut WallpaperManager) {
         self.canvas.release();
+        self.fonts.clear();
         self.hit_zones.clear();
         self.hover = PanelHit::None;
+        self.wheel_accum = 0;
         wp_mgr.release_pixel_buffers();
     }
 
@@ -151,18 +155,38 @@ impl ExpandedPanelView {
         None
     }
 
-    pub fn on_wheel(&self, delta: i32, state: &mut SharedUiState) -> bool {
+    pub fn on_wheel(&mut self, x: i32, y: i32, delta: i32, state: &mut SharedUiState) -> bool {
+        if delta == 0 || !self.conv_list_rect.contains(x, y) {
+            return false;
+        }
         let Some(ref snap) = state.snapshot else {
             return false;
         };
-        let filtered_len = filtered_conversations(snap, &state.config.conv_filter).len();
-        let rows = state.config.conv_list_rows.clamp(3, 12) as usize;
+        if (self.wheel_accum > 0 && delta < 0) || (self.wheel_accum < 0 && delta > 0) {
+            self.wheel_accum = 0;
+        }
+        self.wheel_accum = self.wheel_accum.saturating_add(delta);
+        let steps = self.wheel_accum / 120;
+        if steps == 0 {
+            return false;
+        }
+        self.wheel_accum %= 120;
+
+        let active_cfg = state.active_config();
+        let filtered_len = filtered_conversations(snap, &active_cfg.conv_filter).len();
+        let rows = active_cfg.conv_list_rows.clamp(3, 12) as usize;
         let max_off = filtered_len.saturating_sub(rows);
         let old = state.conv_scroll_offset;
-        if delta < 0 {
-            state.conv_scroll_offset = (state.conv_scroll_offset + 1).min(max_off);
-        } else if delta > 0 {
-            state.conv_scroll_offset = state.conv_scroll_offset.saturating_sub(1);
+        if steps < 0 {
+            state.conv_scroll_offset = state
+                .conv_scroll_offset
+                .saturating_add(steps.unsigned_abs() as usize)
+                .min(max_off);
+        } else {
+            state.conv_scroll_offset = state
+                .conv_scroll_offset
+                .saturating_sub(steps as usize)
+                .min(max_off);
         }
         state.conv_scroll_offset != old
     }
@@ -237,6 +261,12 @@ pub fn show_conv_row_menu_detached(
             label: if is_pinned { "取消顶栏聚焦" } else { "固定聚焦到顶栏" }.to_string(),
             checked: is_pinned,
         },
+        PopupMenuItem::Separator,
+        PopupMenuItem::Action {
+            id: 3,
+            label: "复制该对话诊断摘要".to_string(),
+            checked: false,
+        },
     ];
     let cmd = show_themed_popup_menu(hwnd, None, false, items, theme)?;
     match cmd {
@@ -246,6 +276,7 @@ pub fn show_conv_row_menu_detached(
         } else {
             Some(cid.to_string())
         })),
+        3 => Some(UiAction::CopyConvSummary(cid.to_string())),
         _ => None,
     }
 }

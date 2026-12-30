@@ -1,4 +1,4 @@
-//! Antigravity Monitor v8.1.1 — Native Rust Win32 Zero-GPU Desktop Application.
+//! Antigravity Monitor v8.1.2 — Native Rust Win32 Zero-GPU Desktop Application.
 //!
 //! Architecture:
 //! - `#![windows_subsystem = "windows"]` (zero console flash) + transparent CLI proxy when invoked
@@ -28,6 +28,7 @@ mod popup_menu;
 mod settings_window;
 mod slots_window;
 mod test_hooks;
+mod themed_edit;
 mod themes;
 mod tooltip;
 mod tooltip_text;
@@ -52,7 +53,8 @@ use crate::slots_window::SlotsWindowView;
 use crate::themes::{get_next_theme_name, ThemePalette};
 use crate::tooltip::TooltipWindow;
 use crate::topmost::{
-    apply_win11_rounded_corners, apply_window_alpha, get_virtual_screen_bounds,
+    apply_hwnd_dark_mode, apply_preferred_app_dark_mode, apply_win11_rounded_corners,
+    apply_window_alpha, get_monitor_work_area_for_point, get_virtual_screen_bounds,
     set_window_topmost_state, TopmostWatchdog,
 };
 use crate::tray::{MenuSnapshot, TrayController};
@@ -89,7 +91,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetDC, InvalidateRect, ReleaseDC,
-    SetBkColor, SetTextColor, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT,
+    ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -233,6 +235,7 @@ thread_local! {
 }
 
 pub(crate) fn sync_edit_style_for_theme(theme: &ThemePalette) {
+    apply_preferred_app_dark_mode(!theme.is_light);
     let bg = theme.card_alt_bg.to_colorref();
     let fg = theme.text_primary.to_colorref();
     EDIT_STYLE.with(|cell| {
@@ -387,20 +390,23 @@ fn create_popup(class_name: &str, title: &str, ex_style: u32, extra_style: u32) 
 }
 
 impl AppRuntime {
-    /// Hide-side cleanup of the detail window plus its cached report.
+    /// Hide-side cleanup of the detail window plus all queued cached reports.
     fn release_detail_window(&mut self) {
         self.detail.release_resources();
-        if let Some(cid) = self.detail.take_pending_release() {
+        while let Some(cid) = self.detail.take_pending_release() {
             self.state.release_detail_report(&cid);
         }
     }
 
     /// Switch the UI timer interval only when it actually changes.
     fn set_timer_interval(&self, ms: u32) {
+        if self.capsule_hwnd.is_null() {
+            return;
+        }
         if TIMER_INTERVAL_MS.load(Ordering::Relaxed) != ms {
-            TIMER_INTERVAL_MS.store(ms, Ordering::Relaxed);
-            unsafe {
-                SetTimer(self.capsule_hwnd, TIMER_TICK_ID, ms, None);
+            let ok = unsafe { SetTimer(self.capsule_hwnd, TIMER_TICK_ID, ms, None) };
+            if ok != 0 {
+                TIMER_INTERVAL_MS.store(ms, Ordering::Relaxed);
             }
         }
     }
@@ -439,7 +445,7 @@ impl AppRuntime {
         }
     }
 
-    /// Repaint once with the latest snapshot that arrived during a drag.
+    /// Repaint once with the latest snapshot/subwindow data that arrived during a drag.
     fn flush_pending_snapshot_redraw(&mut self) {
         if !self.state.pending_snapshot_redraw || self.state.dragging_any {
             return;
@@ -451,6 +457,16 @@ impl AppRuntime {
             } else {
                 self.render_and_size_capsule();
             }
+        }
+        if self.detail.visible {
+            let dpi = DpiScale::for_hwnd(self.detail_hwnd);
+            let _ = self.detail.render(dpi, &self.state);
+            present_immediate(self.detail_hwnd, &self.detail.canvas);
+        }
+        if self.slots.visible {
+            let dpi = DpiScale::for_hwnd(self.slots_hwnd);
+            let _ = self.slots.render(dpi, &self.state);
+            present_immediate(self.slots_hwnd, &self.slots.canvas);
         }
     }
 
@@ -486,7 +502,15 @@ impl AppRuntime {
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut rc);
         }
-        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
+        let (vx0, vy0, vx1, vy1) = if rc.left < -10000 {
+            let (ax, ay) = (
+                self.state.config.window_x.unwrap_or(0),
+                self.state.config.window_y.unwrap_or(0),
+            );
+            get_monitor_work_area_for_point(ax, ay)
+        } else {
+            get_monitor_work_area_for_point((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
+        };
         let x = if rc.left < -10000 {
             self.state
                 .config
@@ -522,10 +546,22 @@ impl AppRuntime {
             return;
         }
         let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
+        let mut crc: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetWindowRect(self.capsule_hwnd, &mut crc);
+        }
+        let (vx0, vy0, vx1, vy1) = if crc.left < -10000 {
+            let (ax, ay) = (
+                self.state.config.window_x.unwrap_or(0),
+                self.state.config.window_y.unwrap_or(0),
+            );
+            get_monitor_work_area_for_point(ax, ay)
+        } else {
+            get_monitor_work_area_for_point((crc.left + crc.right) / 2, (crc.top + crc.bottom) / 2)
+        };
         // Compute exact shared target width = max(capsule_natural_w, panel_base_w) so top bar and
         // expanded dashboard align flush edge-to-edge with 1px shared border (1:1 Python Tk parity).
         let (nat_cw, _ch) = self.capsule.measure_width(dpi, &self.state);
-        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
         let max_screen_w = (vx1 - vx0 - 8).max(dpi.px(320));
         let target_w = nat_cw.max(dpi.px(650)).min(max_screen_w);
         let (pw, ph) = self.panel.render(dpi, &mut self.state, target_w);
@@ -537,10 +573,6 @@ impl AppRuntime {
         } else {
             (pw, ph)
         };
-        let mut crc: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetWindowRect(self.capsule_hwnd, &mut crc);
-        }
         let cur_x = if crc.left < -10000 {
             self.state
                 .config
@@ -555,7 +587,7 @@ impl AppRuntime {
             crc.top
         };
         let bx = cur_x.clamp(vx0 + 4, (vx1 - cw - 4).max(vx0 + 4));
-        let max_bar_y = ((vy1 - 44) - (ch + ph - 1)).max(vy0 + 4);
+        let max_bar_y = ((vy1 - 8) - (ch + ph - 1)).max(vy0 + 4);
         let by = cur_y.clamp(vy0 + 4, max_bar_y);
         let px = bx;
         let py = (by + ch - 1).clamp(vy0 + 4, (vy1 - ph - 4).max(vy0 + 4));
@@ -599,11 +631,12 @@ impl AppRuntime {
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
         }
-        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
+        let (vx0, vy0, vx1, vy1) =
+            get_monitor_work_area_for_point((crc.left + crc.right) / 2, (crc.top + crc.bottom) / 2);
         // Keep left edge strictly flush with the capsule bar (same 4px margin -> zero 2px step!)
         let px = crc.left.clamp(vx0 + 4, (vx1 - pw - 4).max(vx0 + 4));
         let mut py = crc.bottom - 1;
-        if py + ph > vy1 - 8 && crc.top - ph + 1 >= vy0 + 4 {
+        if py + ph > vy1 - 4 && crc.top - ph + 1 >= vy0 + 4 {
             py = crc.top - ph + 1;
         }
         py = py.clamp(vy0 + 4, (vy1 - ph - 4).max(vy0 + 4));
@@ -625,7 +658,11 @@ impl AppRuntime {
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
         }
-        let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
+        let (vx0, vy0, vx1, vy1) = if crc.left < -10000 {
+            get_virtual_screen_bounds()
+        } else {
+            get_monitor_work_area_for_point((crc.left + crc.right) / 2, (crc.top + crc.bottom) / 2)
+        };
         let mx = ((crc.left + crc.right) / 2 - w / 2).clamp(vx0 + 12, (vx1 - w - 12).max(vx0 + 12));
         let my = (crc.bottom + 14).clamp(vy0 + 12, (vy1 - h - 12).max(vy0 + 12));
         unsafe {
@@ -639,11 +676,19 @@ impl AppRuntime {
 
     fn set_expanded(&mut self, exp: bool) {
         if self.state.expanded == exp {
+            if exp && !self.state.visible {
+                self.show_main();
+            }
             return;
         }
         self.tooltip.hide();
         self.state.expanded = exp;
         if exp {
+            if !self.state.visible {
+                // Atomically show both capsule & expanded panel instead of flashing an orphan panel while hidden
+                self.show_main();
+                return;
+            }
             self.dock_and_render_panel();
             set_window_topmost_state(self.panel_hwnd, self.state.config.topmost, false);
             unsafe {
@@ -689,6 +734,9 @@ impl AppRuntime {
 
     fn hide_to_tray(&mut self) {
         self.tooltip.hide();
+        self.hover_start = None;
+        self.hover_shown = false;
+        self.hover_source = 0;
         self.state.visible = false;
         unsafe {
             ShowWindow(self.panel_hwnd, SW_HIDE);
@@ -701,6 +749,17 @@ impl AppRuntime {
     fn sync_all_visible_windows(&mut self) {
         self.state.recompute_theme();
         sync_edit_style_for_theme(&self.state.theme);
+        let dark = !self.state.theme.is_light;
+        for h in [
+            self.capsule_hwnd,
+            self.panel_hwnd,
+            self.detail_hwnd,
+            self.slots_hwnd,
+            self.settings_hwnd,
+            self.appearance_hwnd,
+        ] {
+            apply_hwnd_dark_mode(h, dark);
+        }
         self.tooltip.set_topmost(self.state.config.topmost);
         if self.state.visible {
             if self.state.expanded {
@@ -849,6 +908,11 @@ impl AppRuntime {
             UiAction::OpenDetail(cid) => {
                 self.tooltip.hide();
                 self.detail.open_for(&cid);
+                while let Some(old_cid) = self.detail.take_pending_release() {
+                    if old_cid != cid {
+                        self.state.release_detail_report(&old_cid);
+                    }
+                }
                 let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
                 let (w, h) = self.detail.render(dpi, &self.state);
                 let new_dpi = self.position_modal_near_capsule(self.detail_hwnd, w, h);
@@ -934,6 +998,31 @@ impl AppRuntime {
                         Instant::now() + Duration::from_secs(3),
                     ));
                     self.sync_all_visible_windows();
+                }
+            }
+            UiAction::CopyConvSummary(cid) => {
+                if let Some(snap) = &self.state.snapshot {
+                    if let Some(conv) = snap
+                        .active_conversations
+                        .iter()
+                        .chain(snap.carryover_conversations.iter())
+                        .find(|c| c.conversation_id == cid)
+                    {
+                        let tip = crate::tooltip_text::build_conversation_tooltip(conv, &self.state.theme);
+                        let lines: Vec<&str> = tip
+                            .iter()
+                            .map(|(txt, _, _)| txt.as_str())
+                            .filter(|s| !s.starts_with("单击打开长线"))
+                            .collect();
+                        let body = monitor_core::formatting::sanitize_local_paths(&lines.join("\n"));
+                        copy_text_to_clipboard(self.capsule_hwnd, &body);
+                        self.state.toast_banner = Some((
+                            format!("已复制对话 {} 诊断摘要到剪贴板", conv.short_id),
+                            false,
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                        self.sync_all_visible_windows();
+                    }
                 }
             }
             UiAction::CopyLogCategory(cat) => {
@@ -1101,18 +1190,26 @@ impl AppRuntime {
                 EngineEvt::Detail(rep) => {
                     let cid = rep.conversation_id.clone();
                     self.state.insert_detail_report(cid, rep);
-                    if self.detail.visible && !self.state.dragging_any {
-                        let dpi = DpiScale::for_hwnd(self.detail_hwnd);
-                        let _ = self.detail.render(dpi, &self.state);
-                        present_immediate(self.detail_hwnd, &self.detail.canvas);
+                    if self.detail.visible {
+                        if self.state.dragging_any {
+                            self.state.pending_snapshot_redraw = true;
+                        } else {
+                            let dpi = DpiScale::for_hwnd(self.detail_hwnd);
+                            let _ = self.detail.render(dpi, &self.state);
+                            present_immediate(self.detail_hwnd, &self.detail.canvas);
+                        }
                     }
                 }
                 EngineEvt::SlotsLoaded(full) => {
                     self.state.full_slot_inventory = Some(full);
-                    if self.slots.visible && !self.state.dragging_any {
-                        let dpi = DpiScale::for_hwnd(self.slots_hwnd);
-                        let _ = self.slots.render(dpi, &self.state);
-                        present_immediate(self.slots_hwnd, &self.slots.canvas);
+                    if self.slots.visible {
+                        if self.state.dragging_any {
+                            self.state.pending_snapshot_redraw = true;
+                        } else {
+                            let dpi = DpiScale::for_hwnd(self.slots_hwnd);
+                            let _ = self.slots.render(dpi, &self.state);
+                            present_immediate(self.slots_hwnd, &self.slots.canvas);
+                        }
                     }
                 }
                 EngineEvt::CleanupDone(res) => {
@@ -1214,6 +1311,19 @@ impl AppRuntime {
                 let _ = self.detail.render(dpi, &self.state);
                 present_immediate(self.detail_hwnd, &self.detail.canvas);
             }
+        }
+        if self.slots.visible
+            && self.slots.confirm_clean_until.is_some()
+            && !self.slots.is_clean_armed()
+            && !self.state.dragging_any
+        {
+            self.slots.confirm_clean_until = None;
+            if self.slots.status_banner.starts_with("⚠ 请") {
+                self.slots.status_banner.clear();
+            }
+            let dpi = DpiScale::for_hwnd(self.slots_hwnd);
+            let _ = self.slots.render(dpi, &self.state);
+            present_immediate(self.slots_hwnd, &self.slots.canvas);
         }
         if let Some((_, _, exp)) = self.state.toast_banner {
             if Instant::now() >= exp {
@@ -1398,8 +1508,9 @@ fn dispatch_ui_action(action: UiAction) {
             }
         }
         UiAction::BrowseSettingsArchive => {
-            let owner = with_app(|app| app.settings_hwnd).unwrap_or(std::ptr::null_mut());
-            if let Some(dir) = browse_folder_dialog(owner, "选择子代理清理归档目录") {
+            let (owner, dark) = with_app(|app| (app.settings_hwnd, !app.state.theme.is_light))
+                .unwrap_or((std::ptr::null_mut(), true));
+            if let Some(dir) = browse_folder_dialog(owner, "选择子代理清理归档目录", dark) {
                 with_app(|app| {
                     app.settings.apply_browsed_archive_dir(&dir);
                     let dpi = DpiScale::for_hwnd(app.settings_hwnd);
@@ -1409,11 +1520,13 @@ fn dispatch_ui_action(action: UiAction) {
             }
         }
         UiAction::PickAppearanceWallpaper => {
-            let owner = with_app(|app| app.appearance_hwnd).unwrap_or(std::ptr::null_mut());
+            let (owner, dark) = with_app(|app| (app.appearance_hwnd, app.appearance.current_is_dark()))
+                .unwrap_or((std::ptr::null_mut(), true));
             if let Some(p) = open_file_dialog(
                 owner,
                 "选择壁纸图片",
                 &[("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)", "*.png;*.jpg;*.jpeg;*.webp;*.bmp")],
+                dark,
             ) {
                 let next_act = with_app(|app| {
                     let act = app.appearance.apply_picked_wallpaper(&p);
@@ -1429,13 +1542,15 @@ fn dispatch_ui_action(action: UiAction) {
             }
         }
         UiAction::ExportAppearancePreset => {
-            let owner = with_app(|app| app.appearance_hwnd).unwrap_or(std::ptr::null_mut());
+            let (owner, dark) = with_app(|app| (app.appearance_hwnd, app.appearance.current_is_dark()))
+                .unwrap_or((std::ptr::null_mut(), true));
             if let Some(p) = save_file_dialog(
                 owner,
                 "导出外观预设 JSON（自动剔除本地壁纸路径）",
                 "appearance-preset.json",
                 &[("JSON 文件 (*.json)", "*.json")],
                 "json",
+                dark,
             ) {
                 with_app(|app| {
                     app.appearance.export_preset_to(&p);
@@ -1446,11 +1561,13 @@ fn dispatch_ui_action(action: UiAction) {
             }
         }
         UiAction::ImportAppearancePreset => {
-            let owner = with_app(|app| app.appearance_hwnd).unwrap_or(std::ptr::null_mut());
+            let (owner, dark) = with_app(|app| (app.appearance_hwnd, app.appearance.current_is_dark()))
+                .unwrap_or((std::ptr::null_mut(), true));
             if let Some(p) = open_file_dialog(
                 owner,
                 "导入外观预设 JSON",
                 &[("JSON 文件 (*.json)", "*.json")],
+                dark,
             ) {
                 let next_act = with_app(|app| {
                     let act = app.appearance.import_preset_from(&p);
@@ -1842,10 +1959,22 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) as i32;
+            let mut pt = POINT {
+                x: loword_i16(lparam),
+                y: hiword_i16(lparam),
+            };
+            ScreenToClient(hwnd, &mut pt);
             with_app(|app| {
                 app.note_ui_interaction();
-                if app.panel.on_wheel(delta, &mut app.state) {
+                if app.panel.on_wheel(pt.x, pt.y, delta, &mut app.state) {
+                    app.tooltip.hide();
+                    app.hover_shown = false;
                     app.repaint_panel_only();
+                    let new_hit = app.panel.hit_test(pt.x, pt.y);
+                    if new_hit != app.panel.hover {
+                        app.panel.hover = new_hit;
+                        app.repaint_panel_only();
+                    }
                 }
             });
             0
@@ -1892,7 +2021,28 @@ unsafe extern "system" fn detail_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
                 if app.detail.on_mouse_move(cx, cy, sx, sy) {
+                    let dpi = DpiScale::for_hwnd(hwnd);
+                    let _ = app.detail.render(dpi, &app.state);
+                    present_immediate(hwnd, &app.detail.canvas);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.detail.hover_idx.is_some()
+                    || app.detail.hover_hit != crate::detail_window::DetailHit::None
+                {
+                    app.detail.hover_idx = None;
+                    app.detail.hover_hit = crate::detail_window::DetailHit::None;
                     let dpi = DpiScale::for_hwnd(hwnd);
                     let _ = app.detail.render(dpi, &app.state);
                     present_immediate(hwnd, &app.detail.canvas);
@@ -1905,15 +2055,17 @@ unsafe extern "system" fn detail_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
-                if app.detail.on_mouse_down(cx, cy, sx, sy) {
-                    if app.detail.dragging {
-                        SetCapture(hwnd);
+                let redraw = app.detail.on_mouse_down(cx, cy, sx, sy);
+                if app.detail.has_active_capture() {
+                    SetCapture(hwnd);
+                    if app.detail.dragging || app.detail.drag_armed {
                         app.state.dragging_any = true;
-                    } else {
-                        let dpi = DpiScale::for_hwnd(hwnd);
-                        let _ = app.detail.render(dpi, &app.state);
-                        present_immediate(hwnd, &app.detail.canvas);
                     }
+                }
+                if redraw && !app.detail.dragging {
+                    let dpi = DpiScale::for_hwnd(hwnd);
+                    let _ = app.detail.render(dpi, &app.state);
+                    present_immediate(hwnd, &app.detail.canvas);
                 }
             });
             0
@@ -1921,9 +2073,10 @@ unsafe extern "system" fn detail_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let (was_dragging, action) = with_app(|app| {
+            let (had_capture, action) = with_app(|app| {
                 app.note_ui_interaction();
-                let was_dragging = app.detail.dragging;
+                let had_cap = app.detail.has_active_capture();
+                let was_dragging = app.detail.dragging || app.detail.drag_armed;
                 if was_dragging {
                     app.state.dragging_any = false;
                 }
@@ -1939,10 +2092,10 @@ unsafe extern "system" fn detail_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                (was_dragging, act)
+                (had_cap, act)
             })
             .unwrap_or((false, None));
-            if was_dragging {
+            if had_capture {
                 ReleaseCapture();
             }
             if let Some(act) = action {
@@ -1952,8 +2105,8 @@ unsafe extern "system" fn detail_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                if app.detail.dragging {
-                    app.detail.dragging = false;
+                if app.detail.has_active_capture() || app.state.dragging_any {
+                    app.detail.cancel_interaction();
                     app.state.dragging_any = false;
                     app.flush_pending_snapshot_redraw();
                 }
@@ -1996,7 +2149,9 @@ unsafe extern "system" fn slots_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_CTLCOLOREDIT => handle_ctlcolor_edit(wparam),
+        WM_CTLCOLOREDIT => with_app(|app| app.slots.handle_ctlcolor_edit(wparam as HDC))
+            .filter(|&r| r != 0)
+            .unwrap_or_else(|| handle_ctlcolor_edit(wparam)),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -2039,7 +2194,25 @@ unsafe extern "system" fn slots_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
                 if app.slots.on_mouse_move(cx, cy, sx, sy) {
+                    let dpi = DpiScale::for_hwnd(hwnd);
+                    let _ = app.slots.render(dpi, &app.state);
+                    present_immediate(hwnd, &app.slots.canvas);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.slots.hover_hit != crate::slots_window::SlotsHit::None {
+                    app.slots.hover_hit = crate::slots_window::SlotsHit::None;
                     let dpi = DpiScale::for_hwnd(hwnd);
                     let _ = app.slots.render(dpi, &app.state);
                     present_immediate(hwnd, &app.slots.canvas);
@@ -2052,9 +2225,12 @@ unsafe extern "system" fn slots_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
-                if app.slots.on_mouse_down(cx, cy, sx, sy) {
+                let started_drag = app.slots.on_mouse_down(cx, cy, sx, sy);
+                if app.slots.has_active_capture() {
                     SetCapture(hwnd);
-                    app.state.dragging_any = true;
+                    if started_drag {
+                        app.state.dragging_any = true;
+                    }
                 }
             });
             0
@@ -2062,8 +2238,9 @@ unsafe extern "system" fn slots_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let (was_dragging, action) = with_app(|app| {
+            let (had_capture, action) = with_app(|app| {
                 app.note_ui_interaction();
+                let had_cap = app.slots.has_active_capture();
                 let was_dragging = app.slots.dragging;
                 if was_dragging {
                     app.state.dragging_any = false;
@@ -2081,10 +2258,10 @@ unsafe extern "system" fn slots_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                (was_dragging, act)
+                (had_cap, act)
             })
             .unwrap_or((false, None));
-            if was_dragging {
+            if had_capture {
                 ReleaseCapture();
             }
             if let Some(act) = action {
@@ -2094,8 +2271,8 @@ unsafe extern "system" fn slots_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                if app.slots.dragging {
-                    app.slots.dragging = false;
+                if app.slots.has_active_capture() || app.state.dragging_any {
+                    app.slots.cancel_interaction();
                     app.state.dragging_any = false;
                     app.flush_pending_snapshot_redraw();
                 }
@@ -2141,7 +2318,9 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_CTLCOLOREDIT => handle_ctlcolor_edit(wparam),
+        WM_CTLCOLOREDIT => with_app(|app| app.settings.handle_ctlcolor_edit(wparam as HDC))
+            .filter(|&r| r != 0)
+            .unwrap_or_else(|| handle_ctlcolor_edit(wparam)),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -2172,6 +2351,13 @@ unsafe extern "system" fn settings_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             let action = with_app(|app| {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
                 let (act, redraw) = app.settings.on_mouse_move(cx, cy, sx, sy);
                 if redraw {
                     let dpi = DpiScale::for_hwnd(hwnd);
@@ -2186,15 +2372,28 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             0
         }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.settings.hover_hit != crate::settings_window::SettingsHit::None {
+                    app.settings.hover_hit = crate::settings_window::SettingsHit::None;
+                    let dpi = DpiScale::for_hwnd(hwnd);
+                    let _ = app.settings.render(dpi, &app.state);
+                    present_immediate(hwnd, &app.settings.canvas);
+                }
+            });
+            0
+        }
         WM_LBUTTONDOWN => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             let action = with_app(|app| {
                 let (act, redraw) = app.settings.on_mouse_down(cx, cy, sx, sy);
-                if app.settings.dragging || app.settings.slider_dragging {
+                if app.settings.has_active_capture() {
                     SetCapture(hwnd);
-                    app.state.dragging_any = true;
+                    if app.settings.dragging || app.settings.slider_dragging {
+                        app.state.dragging_any = true;
+                    }
                 }
                 if redraw {
                     let dpi = DpiScale::for_hwnd(hwnd);
@@ -2212,13 +2411,15 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
-            let (was_dragging, action) = with_app(|app| {
+            let (had_capture, action) = with_app(|app| {
                 app.note_ui_interaction();
+                let had_cap = app.settings.has_active_capture();
                 let was_dragging = app.settings.dragging || app.settings.slider_dragging;
                 if was_dragging {
                     app.state.dragging_any = false;
                 }
-                let (act, redraw) = app.settings.on_mouse_up(cx, cy);
+                let root = app.app_root.clone();
+                let (act, redraw) = app.settings.on_mouse_up(cx, cy, &root);
                 if !app.settings.visible {
                     ShowWindow(hwnd, SW_HIDE);
                     app.settings.release_resources();
@@ -2230,10 +2431,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 if was_dragging {
                     app.flush_pending_snapshot_redraw();
                 }
-                (was_dragging, act)
+                (had_cap, act)
             })
             .unwrap_or((false, None));
-            if was_dragging {
+            if had_capture {
                 ReleaseCapture();
             }
             if let Some(act) = action {
@@ -2243,9 +2444,8 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(|app| {
-                if app.settings.dragging || app.settings.slider_dragging {
-                    app.settings.dragging = false;
-                    app.settings.slider_dragging = false;
+                if app.settings.has_active_capture() || app.state.dragging_any {
+                    app.settings.cancel_interaction();
                     app.state.dragging_any = false;
                     app.flush_pending_snapshot_redraw();
                 }
@@ -2280,7 +2480,9 @@ unsafe extern "system" fn appearance_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_CTLCOLOREDIT => handle_ctlcolor_edit(wparam),
+        WM_CTLCOLOREDIT => with_app(|app| app.appearance.handle_ctlcolor_edit(wparam as HDC))
+            .filter(|&r| r != 0)
+            .unwrap_or_else(|| handle_ctlcolor_edit(wparam)),
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -2320,6 +2522,13 @@ unsafe extern "system" fn appearance_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             let action = with_app(|app| {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
                 let (act, redraw) = app.appearance.on_mouse_move(cx, cy, sx, sy);
                 if redraw {
                     let dpi = DpiScale::for_hwnd(hwnd);
@@ -2334,15 +2543,28 @@ unsafe extern "system" fn appearance_wnd_proc(
             }
             0
         }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.appearance.hover_hit != crate::appearance_window::AppearanceHit::None {
+                    app.appearance.hover_hit = crate::appearance_window::AppearanceHit::None;
+                    let dpi = DpiScale::for_hwnd(hwnd);
+                    let _ = app.appearance.render(dpi, &app.state);
+                    present_immediate(hwnd, &app.appearance.canvas);
+                }
+            });
+            0
+        }
         WM_LBUTTONDOWN => {
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             let action = with_app(|app| {
                 let (act, redraw) = app.appearance.on_mouse_down(cx, cy, sx, sy);
-                if app.appearance.dragging || act.is_some() {
+                if app.appearance.has_active_capture() {
                     SetCapture(hwnd);
-                    app.state.dragging_any = true;
+                    if app.appearance.dragging || act.is_some() {
+                        app.state.dragging_any = true;
+                    }
                 }
                 if redraw {
                     let dpi = DpiScale::for_hwnd(hwnd);
@@ -2625,13 +2847,44 @@ fn spawn_engine_worker(
         let post = |msg: u32| unsafe {
             PostMessageW(capsule_hwnd_raw as HWND, msg, 0, 0);
         };
-        while let Ok(cmd) = cmd_rx.recv() {
+        let mut deferred: std::collections::VecDeque<EngineCmd> = std::collections::VecDeque::new();
+        loop {
+            let cmd = match deferred.pop_front() {
+                Some(c) => c,
+                None => match cmd_rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+            };
             match cmd {
                 EngineCmd::PollNow {
-                    force_account,
-                    view_account,
-                    history_range,
+                    mut force_account,
+                    mut view_account,
+                    mut history_range,
                 } => {
+                    // Single-flight poll coalescing: drain stale queued PollNow bursts & fast-exit on Shutdown
+                    let mut shutting_down = false;
+                    while let Ok(next_cmd) = cmd_rx.try_recv() {
+                        match next_cmd {
+                            EngineCmd::PollNow {
+                                force_account: fa,
+                                view_account: va,
+                                history_range: hr,
+                            } => {
+                                force_account |= fa;
+                                view_account = va;
+                                history_range = hr;
+                            }
+                            EngineCmd::Shutdown => {
+                                shutting_down = true;
+                                break;
+                            }
+                            other => deferred.push_back(other),
+                        }
+                    }
+                    if shutting_down {
+                        break;
+                    }
                     let snap = engine.poll(None, force_account, "", &view_account, &history_range);
                     let _ = evt_tx.send(EngineEvt::Snapshot(snap));
                     post(WM_APP_SNAPSHOT);

@@ -41,6 +41,7 @@ class ConversationSlotsWindow:
         apply_rounding_fn: Optional[Callable[[int], None]] = None,
         screen_bounds_fn: Optional[Callable[[tk.Tk], Tuple[int, int, int, int]]] = None,
         async_refresh: bool = False,
+        topmost: bool = True,
     ) -> None:
         self._parent = parent
         self.theme = theme
@@ -75,12 +76,13 @@ class ConversationSlotsWindow:
         self._scroll_drag_origin_y: int = 0
         self._scroll_drag_origin_top: float = 0.0
 
+        self._own_topmost: bool = bool(topmost)
         self.win = tk.Toplevel(parent)
         self.win.withdraw()
         self.win.title("本地会话分布与子代理清理")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
-        self.win.attributes("-topmost", True)
+        self.win.attributes("-topmost", self._own_topmost)
         self.win.bind("<Escape>", self._on_escape_key)
         self.win.bind("<FocusOut>", self._on_focus_out)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -108,6 +110,16 @@ class ConversationSlotsWindow:
 
         self._build_ui()
         self.apply_theme(theme)
+
+    def set_topmost(self, enabled: bool) -> None:
+        self._own_topmost = bool(enabled)
+        if self._closed:
+            return
+        try:
+            if self.win.winfo_exists():
+                self.win.attributes("-topmost", self._own_topmost)
+        except tk.TclError:
+            pass
 
     def _get_window_size(self) -> Tuple[int, int]:
         try:

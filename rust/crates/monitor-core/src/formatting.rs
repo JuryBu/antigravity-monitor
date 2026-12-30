@@ -640,6 +640,53 @@ pub fn format_freshness_invalid_reason(consec_miss: usize, latest_reason: &str) 
     }
 }
 
+pub const MEDIA_CAT_IMAGE: u8 = 0;
+pub const MEDIA_CAT_VIDEO: u8 = 1;
+pub const MEDIA_CAT_AUDIO: u8 = 2;
+pub const MEDIA_CAT_DOC: u8 = 3;
+
+/// Classify a media attachment into Image / Video / Audio / Doc(Other) using MIME type first,
+/// falling back to local file extension.
+pub fn classify_media_category(mime_type: &str, uri: &str) -> u8 {
+    let m = mime_type.trim().to_ascii_lowercase();
+    if m.starts_with("image/") {
+        return MEDIA_CAT_IMAGE;
+    }
+    if m.starts_with("video/") {
+        return MEDIA_CAT_VIDEO;
+    }
+    if m.starts_with("audio/") {
+        return MEDIA_CAT_AUDIO;
+    }
+    if m == "application/pdf"
+        || m.contains("document")
+        || m.contains("spreadsheet")
+        || m.contains("presentation")
+        || m.contains("msword")
+    {
+        return MEDIA_CAT_DOC;
+    }
+    let clean_uri = uri.split(&['?', '#'][..]).next().unwrap_or(uri).trim();
+    if let Some(dot) = clean_uri.rfind('.') {
+        let ext = clean_uri[dot + 1..].to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "avif" | "svg"
+            | "ico" | "tif" | "tiff" => return MEDIA_CAT_IMAGE,
+            "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" | "flv" | "wmv" | "ts" => {
+                return MEDIA_CAT_VIDEO
+            }
+            "mp3" | "wav" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "wma" | "amr" => {
+                return MEDIA_CAT_AUDIO
+            }
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "odp" | "ods" => {
+                return MEDIA_CAT_DOC
+            }
+            _ => {}
+        }
+    }
+    MEDIA_CAT_DOC
+}
+
 pub fn format_media_size(num_bytes: u64) -> String {
     if num_bytes >= 1024 * 1024 {
         format!("{:.1}M", (num_bytes as f64) / (1024.0 * 1024.0))
@@ -648,6 +695,40 @@ pub fn format_media_size(num_bytes: u64) -> String {
     } else {
         format!("{num_bytes}B")
     }
+}
+
+/// Format compact multimodal tag distinguishing image/video/audio/doc, e.g.:
+/// `图8·视4·音3(15.5M)`, `音20(34.1M)`, `图2(2.7M)`, or `附件2(2.0M)` when uncategorized.
+pub fn format_media_tag(
+    count: i32,
+    images: u16,
+    videos: u16,
+    audios: u16,
+    docs: u16,
+    bytes: u64,
+) -> String {
+    if count <= 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if images > 0 {
+        parts.push(format!("图{images}"));
+    }
+    if videos > 0 {
+        parts.push(format!("视{videos}"));
+    }
+    if audios > 0 {
+        parts.push(format!("音{audios}"));
+    }
+    if docs > 0 {
+        parts.push(format!("文档{docs}"));
+    }
+    let label = if parts.is_empty() {
+        format!("附件{count}")
+    } else {
+        parts.join("·")
+    };
+    format!("{label}({})", format_media_size(bytes))
 }
 
 pub fn format_bytes_human(num_bytes: u64) -> String {

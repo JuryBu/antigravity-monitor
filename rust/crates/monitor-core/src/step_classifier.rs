@@ -7,7 +7,8 @@ use crate::formatting::{
     normalize_model_compare_key, resolve_model_freshness_window_sec, resolve_model_label,
 };
 use crate::freshness_stats::{
-    eval_idle_rewarm_streak, observation_gap_sec, FreshnessStatsStore, FREQ_SURVIVAL,
+    fresh_family_index, observation_gap_sec, FreshnessStatsStore, EPS_FLOOR, FREQ_MAX_IDLE,
+    FREQ_SURVIVAL, IDLE_ATTRIB, STREAK_HIGH_SURVIVAL,
 };
 use crate::models::{
     ConversationSummary, GenMetrics, MonitorSnapshot, RawStepSlot, StepRecord,
@@ -69,9 +70,13 @@ pub fn classify_steps_with_freshness(
     let mut has_prior_compact = false;
     let mut first_non_ooo_ts: Option<f64> = None;
     let mut consumed_rule_watermark: f64 = 0.0;
+    let mut consumed_switch_watermark: f64 = 0.0;
     let mut non_ooo_hit_ts: Vec<f64> = Vec::new();
     // Dynamic idle_rewarm streak tracking: (classified_idx, gap_sec, was_idle_rewarm, prev_total_before_step)
     let mut miss_streak: Vec<(usize, f64, bool, i64)> = Vec::new();
+    let mut streak_prod: f64 = 1.0;
+    let mut streak_all_high: bool = true;
+    let mut streak_fam: Option<usize> = None;
     // Indices in `classified` labelled `idle_rewarm` with survival >= FREQ_SURVIVAL (0.80), with their prev_total
     let mut high_surv_idles: Vec<(usize, i64)> = Vec::new();
 
@@ -104,6 +109,10 @@ pub fn classify_steps_with_freshness(
         let after_checkpoint = item.after_checkpoint;
         let media_cnt = item.active_media_count;
         let media_bytes = item.active_media_bytes;
+        let media_img = item.active_media_images;
+        let media_vid = item.active_media_videos;
+        let media_aud = item.active_media_audios;
+        let media_doc = item.active_media_docs;
         let is_error_retry = item.is_error_retry;
 
         let total = inp.saturating_add(cr);
@@ -122,12 +131,15 @@ pub fn classify_steps_with_freshness(
         let is_delayed_ooo = prev_ts.is_some_and(|p| ts > 0.0 && p > 0.0 && ts < p - 5.0);
 
         let mut crossed_switch = false;
+        let mut matched_switch_ts: f64 = 0.0;
         if let Some(p) = prev_ts {
             if ts > p && !switches.is_empty() {
                 for &sw_ts in &switches {
-                    if p < sw_ts && sw_ts <= ts + 2.0 {
+                    if sw_ts > consumed_switch_watermark && p < sw_ts && sw_ts <= ts + 2.0 {
                         crossed_switch = true;
-                        break;
+                        if sw_ts > matched_switch_ts {
+                            matched_switch_ts = sw_ts;
+                        }
                     }
                 }
             }
@@ -200,41 +212,65 @@ pub fn classify_steps_with_freshness(
         let mut dynamic_flip_streak = false;
         let mut dynamic_flip_freq = false;
         let mut dynamic_high_surv_cur = false;
+        let dynamic_fam = freshness_store.map(|_| fresh_family_index(idle_model));
         let dynamic_curve = freshness_store.map(|st| st.curve_for_model(idle_model));
-        let mut cur_streak_gaps: Vec<f64> = Vec::new();
+        let mut cur_s_val: f64 = 0.0;
         if let Some(curve) = dynamic_curve {
             if let Some(g) = cur_gap_sec {
                 if !is_delayed_ooo && is_expected_cold_candidate {
                     let cur_idx = classified.len();
                     let min_r10_idx = cur_idx.saturating_sub(9);
+                    high_surv_idles.retain(|&(idx_i, _)| idx_i >= min_r10_idx);
                     let prior_high_r10 = high_surv_idles
                         .iter()
                         .filter(|&&(idx_i, _)| {
-                            idx_i >= min_r10_idx
-                                && classified
-                                    .get(idx_i)
-                                    .is_some_and(|r| r.reason == "idle_rewarm")
+                            classified
+                                .get(idx_i)
+                                .is_some_and(|r| r.reason == "idle_rewarm")
                         })
                         .count();
-                    cur_streak_gaps.reserve(miss_streak.len() + 1);
-                    for &(_, sg, _, _) in &miss_streak {
-                        cur_streak_gaps.push(sg);
+                    // Recompute cached streak product only if curve family changed mid-streak; otherwise O(1)
+                    if streak_fam != dynamic_fam {
+                        streak_prod = 1.0;
+                        streak_all_high = true;
+                        for &(_, sg, _, _) in &miss_streak {
+                            let ps = curve.hit_prob_at(sg);
+                            streak_prod *= (1.0 - ps).clamp(1e-9, 1.0);
+                            if ps < STREAK_HIGH_SURVIVAL {
+                                streak_all_high = false;
+                            }
+                        }
+                        streak_fam = dynamic_fam;
                     }
-                    cur_streak_gaps.push(g);
-                    let verdict = eval_idle_rewarm_streak(curve, &cur_streak_gaps, prior_high_r10);
-                    is_idle_rewarm = verdict.idle_ok;
-                    if verdict.idle_ok {
-                        dynamic_high_surv_cur = curve.hit_prob_at(g) >= FREQ_SURVIVAL;
-                    } else if verdict.gate == "B1" || verdict.gate == "B2" {
+                    let s_cur = curve.hit_prob_at(g);
+                    cur_s_val = s_cur;
+                    let eps = curve.eps.clamp(EPS_FLOOR, 0.5);
+                    let cand_prod = streak_prod * (1.0 - s_cur).clamp(1e-9, 1.0);
+                    let cand_all_high = streak_all_high && s_cur >= STREAK_HIGH_SURVIVAL;
+                    let cand_len = miss_streak.len() + 1;
+                    let p_abn = eps / (eps + (1.0 - eps) * cand_prod);
+                    let p_nat_cur = (1.0 - s_cur) / ((1.0 - s_cur) + eps * s_cur).max(1e-12);
+
+                    let gate: &'static str = if g < curve.g_idle as f64 || p_nat_cur < IDLE_ATTRIB {
+                        "A"
+                    } else if p_abn >= 0.5 {
+                        "B1"
+                    } else if cand_len >= 2 && cand_all_high {
+                        "B2"
+                    } else if prior_high_r10 + usize::from(s_cur >= FREQ_SURVIVAL) >= FREQ_MAX_IDLE {
+                        "C"
+                    } else {
+                        ""
+                    };
+                    is_idle_rewarm = gate.is_empty();
+                    if is_idle_rewarm {
+                        dynamic_high_surv_cur = s_cur >= FREQ_SURVIVAL;
+                    } else if gate == "B1" || gate == "B2" {
                         dynamic_flip_streak = true;
-                    } else if verdict.gate == "C" {
+                    } else if gate == "C" {
                         dynamic_flip_freq = true;
-                    } else if verdict.gate == "A" && !miss_streak.is_empty() {
-                        // A short-gap abnormal miss immediately after an idle_rewarm can still trip joint B1/B2
-                        let all_high = cur_streak_gaps
-                            .iter()
-                            .all(|&sg| curve.hit_prob_at(sg) >= crate::freshness_stats::STREAK_HIGH_SURVIVAL);
-                        if verdict.p_abn >= 0.5 || (cur_streak_gaps.len() >= 2 && all_high) {
+                    } else if gate == "A" && !miss_streak.is_empty() {
+                        if p_abn >= 0.5 || (cand_len >= 2 && cand_all_high) {
                             dynamic_flip_streak = true;
                         }
                     }
@@ -336,6 +372,10 @@ pub fn classify_steps_with_freshness(
             is_account_switch: crossed_switch,
             active_media_count: media_cnt,
             active_media_bytes: media_bytes,
+            active_media_images: media_img,
+            active_media_videos: media_vid,
+            active_media_audios: media_aud,
+            active_media_docs: media_doc,
             wasted_cold_tokens: step_wasted,
         });
 
@@ -358,6 +398,10 @@ pub fn classify_steps_with_freshness(
                 let g = cur_gap_sec.unwrap_or(0.0);
                 let pt_b = prev_total.unwrap_or(0);
                 miss_streak.push((cur_classified_idx, g, true, pt_b));
+                streak_prod *= (1.0 - cur_s_val).clamp(1e-9, 1.0);
+                if cur_s_val < STREAK_HIGH_SURVIVAL {
+                    streak_all_high = false;
+                }
                 if dynamic_high_surv_cur {
                     high_surv_idles.push((cur_classified_idx, pt_b));
                 }
@@ -388,14 +432,24 @@ pub fn classify_steps_with_freshness(
                     high_surv_idles.retain(|&(idx_h, _)| idx_h < min_r10_idx);
                 }
                 miss_streak.push((cur_classified_idx, g, false, pt_b));
+                streak_prod *= (1.0 - cur_s_val).clamp(1e-9, 1.0);
+                if cur_s_val < STREAK_HIGH_SURVIVAL {
+                    streak_all_high = false;
+                }
             } else {
                 // Any `hit` or non-idle reset boundary breaks the consecutive miss streak
                 miss_streak.clear();
+                streak_prod = 1.0;
+                streak_all_high = true;
+                streak_fam = None;
             }
         }
 
         // Do not let an out-of-order delayed historical step clobber the forward cursor or rule watermark
         if !is_delayed_ooo {
+            if reason == "account_switch" && matched_switch_ts > consumed_switch_watermark {
+                consumed_switch_watermark = matched_switch_ts;
+            }
             if let Some(ltr) = latest_t_rule {
                 if ltr > consumed_rule_watermark
                     && (cls == "expected_cold"
@@ -611,15 +665,20 @@ pub fn freshness_sort_key(c: &ConversationSummary) -> (u8, i64, i64, i64) {
     if !c.freshness_invalid_reason.is_empty() {
         return (0, -(c.consec_miss as i64), -c.context_tokens, neg_ts_ms);
     }
+    if c.freshness_zone == "expired" {
+        return (3, 0, -c.context_tokens, neg_ts_ms);
+    }
     let Some(rem) = c.freshness_remaining_sec else {
         return (3, 0, -c.context_tokens, neg_ts_ms);
     };
-    let rescue_w = if c.freshness_rescue_sec > 0 {
+    let rescue_w = if c.freshness_expire_sec > 0 {
+        c.freshness_rescue_sec.max(0)
+    } else if c.freshness_rescue_sec > 0 {
         c.freshness_rescue_sec
     } else {
         FRESHNESS_RESCUE_WINDOW_SEC
     };
-    if rem < -rescue_w {
+    if rem <= -rescue_w {
         return (3, 0, -c.context_tokens, neg_ts_ms);
     }
     let (size_bonus, size_bonus_safe) = if c.context_tokens >= 300_000 {

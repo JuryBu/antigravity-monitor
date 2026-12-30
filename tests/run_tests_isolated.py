@@ -40,6 +40,42 @@ class _STARTUPINFOW(ctypes.Structure):
     ]
 
 
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
 class _PROCESS_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("hProcess", wintypes.HANDLE),
@@ -102,6 +138,16 @@ def run_on_hidden_desktop(
     k32.TerminateProcess.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD
 
     desk_name = f"ag_mon_iso_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     GENERIC_ALL = 0x10000000
@@ -132,6 +178,19 @@ def run_on_hidden_desktop(
         pi = _PROCESS_INFORMATION()
 
         CREATE_NO_WINDOW = 0x08000000
+        CREATE_SUSPENDED = 0x00000004
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+        hjob = k32.CreateJobObjectW(None, None)
+        if hjob:
+            jinfo = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            jinfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            k32.SetInformationJobObject(
+                hjob,
+                JobObjectExtendedLimitInformation,
+                ctypes.byref(jinfo),
+                ctypes.sizeof(jinfo),
+            )
         try:
             ok = k32.CreateProcessW(
                 None,
@@ -139,7 +198,7 @@ def run_on_hidden_desktop(
                 None,
                 None,
                 False,
-                CREATE_NO_WINDOW,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 None,
                 str(cwd),
                 ctypes.byref(si),
@@ -148,8 +207,13 @@ def run_on_hidden_desktop(
             if not ok:
                 raise RuntimeError(f"CreateProcessW failed with Win32 error {ctypes.get_last_error()}")
             try:
+                if hjob:
+                    k32.AssignProcessToJobObject(hjob, pi.hProcess)
+                k32.ResumeThread(pi.hThread)
                 wait_rc = k32.WaitForSingleObject(pi.hProcess, max(1000, int(timeout_sec * 1000)))
                 if wait_rc == 0x00000102:  # WAIT_TIMEOUT
+                    if hjob:
+                        k32.TerminateJobObject(hjob, 124)
                     k32.TerminateProcess(pi.hProcess, 124)
                     k32.WaitForSingleObject(pi.hProcess, 5000)
                     print(f"[run_tests_isolated] Timed out after {timeout_sec}s", file=sys.stderr)
@@ -162,9 +226,13 @@ def run_on_hidden_desktop(
                     sys.stdout.write(out_path.read_text(encoding="utf-8", errors="replace"))
                 return int(ec.value)
             finally:
+                if hjob:
+                    k32.TerminateJobObject(hjob, 0)
                 k32.CloseHandle(pi.hProcess)
                 k32.CloseHandle(pi.hThread)
         finally:
+            if hjob:
+                k32.CloseHandle(hjob)
             u32.CloseDesktop(hdesk)
 
 

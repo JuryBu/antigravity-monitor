@@ -6,9 +6,10 @@
 use crate::themes::{Rgb, ThemePalette};
 use image::{imageops::FilterType, ImageDecoder, ImageReader};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Component, Path};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const WALLPAPER_PRESETS: &[(&str, &str, &str)] = &[
     ("summer_sky", "夏空微云", "#5BA8E6"),
@@ -20,9 +21,10 @@ pub const WALLPAPER_PRESETS: &[(&str, &str, &str)] = &[
 const MAX_WALLPAPER_FILE_BYTES: u64 = 30 * 1024 * 1024;
 const MAX_IMAGE_EDGE_PX: u32 = 12_000;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
-const MAX_SOURCE_DIM: u32 = 1080;
+const MAX_SOURCE_DIM: u32 = 960;
 const MAX_RENDER_DIM: u32 = 1600;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const STAMP_CACHE_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct RgbBuffer {
@@ -74,27 +76,99 @@ fn is_win_reserved_name(base: &str) -> bool {
     )
 }
 
-pub fn is_safe_wallpaper_path(raw_path: &str) -> Result<(), &'static str> {
+/// Zero-I/O lexical check rejecting UNC, device prefixes, NTFS ADS streams, and reserved names.
+pub fn is_safe_local_path_lexical(raw_path: &str) -> Result<(), &'static str> {
     let text = raw_path.trim();
     if text.is_empty() {
-        return Err("未选择壁纸文件");
+        return Err("未选择文件路径");
     }
     if text.contains('\0') {
         return Err("路径含非法字符");
     }
-    if text.starts_with("\\\\") || text.starts_with("//") || text.starts_with("\\.") {
+    if text.starts_with("\\\\") || text.starts_with("//") || text.starts_with("\\.") || text.starts_with("\\?") {
         return Err("不支持网络共享或设备路径");
     }
     let p = Path::new(text);
     for comp in p.components() {
         if let Component::Normal(os) = comp {
             let s = os.to_string_lossy();
+            // Block NTFS Alternate Data Streams (e.g. `CON:stream.png` or `file.png:zone`)
+            if s.contains(':') {
+                return Err("不支持含冒号的设备流或 ADS 路径");
+            }
             let base = s.split('.').next().unwrap_or("");
             if is_win_reserved_name(base) {
                 return Err("不支持系统保留设备名");
             }
         }
     }
+    Ok(())
+}
+
+/// Safe local path check for non-wallpaper files (e.g. JSON preset import/export or archive dir).
+pub fn is_safe_local_io_path(raw_path: &str, must_exist: bool) -> Result<(), &'static str> {
+    is_safe_local_path_lexical(raw_path)?;
+    let p = Path::new(raw_path.trim());
+    match fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("不支持符号链接路径");
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err("不支持符号链接或重解析点");
+                }
+            }
+            let canon = fs::canonicalize(p).map_err(|_| "无法解析本地真实路径")?;
+            let canon_s = canon.to_string_lossy();
+            let stripped = canon_s.strip_prefix(r"\\?\").unwrap_or(&canon_s);
+            if stripped.starts_with("UNC\\") || stripped.starts_with("\\\\") || stripped.starts_with("//") {
+                return Err("不支持网络共享路径（UNC）");
+            }
+            Ok(())
+        }
+        Err(_) => {
+            if must_exist {
+                return Err("找不到目标文件或目录");
+            }
+            // Validate existing nearest parent directory is local and not a reparse point
+            let mut cur = p.parent();
+            while let Some(dir) = cur {
+                if let Ok(meta) = fs::symlink_metadata(dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err("父目录不支持符号链接");
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return Err("父目录不支持重解析点");
+                        }
+                    }
+                    let canon = fs::canonicalize(dir).map_err(|_| "无法解析父目录真实路径")?;
+                    let canon_s = canon.to_string_lossy();
+                    let stripped = canon_s.strip_prefix(r"\\?\").unwrap_or(&canon_s);
+                    if stripped.starts_with("UNC\\") || stripped.starts_with("\\\\") || stripped.starts_with("//") {
+                        return Err("不支持网络共享路径（UNC）");
+                    }
+                    break;
+                }
+                cur = dir.parent();
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_wallpaper_path_and_stamp(raw_path: &str) -> Result<(u64, u128), &'static str> {
+    let text = raw_path.trim();
+    if text.is_empty() {
+        return Err("未选择壁纸文件");
+    }
+    is_safe_local_path_lexical(text)?;
+    let p = Path::new(text);
     let ext = p
         .extension()
         .and_then(|e| e.to_str())
@@ -129,7 +203,17 @@ pub fn is_safe_wallpaper_path(raw_path: &str) -> Result<(), &'static str> {
     if stripped.starts_with("UNC\\") || stripped.starts_with("\\\\") || stripped.starts_with("//") {
         return Err("不支持网络共享路径（UNC）");
     }
-    Ok(())
+    let mt = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok((meta.len(), mt))
+}
+
+pub fn is_safe_wallpaper_path(raw_path: &str) -> Result<(), &'static str> {
+    validate_wallpaper_path_and_stamp(raw_path).map(|_| ())
 }
 
 /// Fast 3-pass separable integer box blur (approximates Gaussian blur with zero f32 heap blowup).
@@ -364,6 +448,12 @@ pub fn generate_procedural_preset(preset: &str, width: u32, height: u32, light_t
 fn cover_crop_rgb(src: &RgbBuffer, target_w: u32, target_h: u32, anchor: &str) -> RgbBuffer {
     let tw = target_w.clamp(16, MAX_RENDER_DIM);
     let th = target_h.clamp(16, MAX_RENDER_DIM);
+    let needed = (src.width as usize)
+        .saturating_mul(src.height as usize)
+        .saturating_mul(3);
+    if src.width == 0 || src.height == 0 || src.data.len() < needed {
+        return RgbBuffer::new(tw, th, Rgb::new(0, 0, 0));
+    }
     if src.width == tw && src.height == th {
         return src.clone();
     }
@@ -373,8 +463,8 @@ fn cover_crop_rgb(src: &RgbBuffer, target_w: u32, target_h: u32, anchor: &str) -
     let left = (nw - tw) / 2;
     let extra_h = nh - th;
     let top = match anchor {
-        "top" => ((extra_h as f64) * 0.18).round() as u32,
-        "bottom" => ((extra_h as f64) * 0.82).round() as u32,
+        "top" => 0,
+        "bottom" => extra_h,
         _ => extra_h / 2,
     }
     .min(extra_h);
@@ -489,6 +579,9 @@ pub struct WallpaperManager {
     render_key: Option<String>,
     render_img: Option<RgbBuffer>,
     accent_cache: HashMap<String, String>,
+    stamp_cache: HashMap<String, (Instant, Result<(u64, u128), &'static str>)>,
+    /// Keep bounded <=960px decoded source image alive across interactive slider/theme tweaks (e.g. Appearance studio).
+    pub retain_source: bool,
     pub last_error: String,
 }
 
@@ -500,6 +593,8 @@ impl Default for WallpaperManager {
             render_key: None,
             render_img: None,
             accent_cache: HashMap::new(),
+            stamp_cache: HashMap::new(),
+            retain_source: false,
             last_error: String::new(),
         }
     }
@@ -514,22 +609,29 @@ impl WallpaperManager {
         self.render_img = None;
     }
 
-    #[allow(dead_code)]
     pub fn clear_all(&mut self) {
         self.release_pixel_buffers();
         self.accent_cache.clear();
+        self.stamp_cache.clear();
         self.last_error.clear();
     }
 
-    fn file_stamp(path: &str) -> Option<(u64, u128)> {
-        let meta = fs::metadata(path.trim()).ok()?;
-        let mt = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        Some((meta.len(), mt))
+    /// Cached safe validation + `(len, mtime_ns)` stamp. Never invokes `fs::metadata` before lexical/reparse safety!
+    fn safe_file_stamp_cached(&mut self, path: &str) -> Result<(u64, u128), &'static str> {
+        let trimmed = path.trim();
+        is_safe_local_path_lexical(trimmed)?;
+        let now = Instant::now();
+        if let Some((ts, res)) = self.stamp_cache.get(trimmed) {
+            if now.duration_since(*ts) < STAMP_CACHE_TTL {
+                return *res;
+            }
+        }
+        let res = validate_wallpaper_path_and_stamp(trimmed);
+        if self.stamp_cache.len() > 16 {
+            self.stamp_cache.clear();
+        }
+        self.stamp_cache.insert(trimmed.to_string(), (now, res));
+        res
     }
 
     fn load_source(
@@ -557,50 +659,40 @@ impl WallpaperManager {
                     }
                 }
                 let img = generate_procedural_preset(p_key, w, h, light_theme);
-                self.source_key = Some(key);
-                self.source_img = Some(img.clone());
+                if self.retain_source {
+                    self.source_key = Some(key);
+                    self.source_img = Some(img.clone());
+                } else {
+                    self.source_key = None;
+                    self.source_img = None;
+                }
                 Some(img)
             }
             "file" => {
-                if let Err(err) = is_safe_wallpaper_path(file_path) {
-                    self.last_error = err.to_string();
-                    return None;
-                }
+                let (sz, mt) = match self.safe_file_stamp_cached(file_path) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        self.last_error = err.to_string();
+                        return None;
+                    }
+                };
                 let trimmed = file_path.trim();
-                let (sz, mt) = Self::file_stamp(trimmed)?;
                 let key = format!("file:{trimmed}:{sz}:{mt}");
                 if self.source_key.as_deref() == Some(&key) {
                     if let Some(ref img) = self.source_img {
                         return Some(img.clone());
                     }
                 }
-                let reader = match ImageReader::open(trimmed)
-                    .and_then(|r| r.with_guessed_format())
-                {
-                    Ok(r) => r,
+                // Single File::open handle -> decoder -> dimensions check BEFORE decoding (zero TOCTOU).
+                let file = match File::open(trimmed) {
+                    Ok(f) => f,
                     Err(_) => {
-                        self.last_error = "图片解析失败，已回退默认背景".to_string();
+                        self.last_error = "无法打开壁纸文件，已回退默认背景".to_string();
                         return None;
                     }
                 };
-                let (iw, ih) = match reader.into_dimensions() {
-                    Ok(dims) => dims,
-                    Err(_) => {
-                        self.last_error = "图片解析失败，已回退默认背景".to_string();
-                        return None;
-                    }
-                };
-                if iw == 0
-                    || ih == 0
-                    || iw > MAX_IMAGE_EDGE_PX
-                    || ih > MAX_IMAGE_EDGE_PX
-                    || (iw as u64) * (ih as u64) > MAX_IMAGE_PIXELS
-                {
-                    self.last_error = "图片分辨率过高（超过 4000 万像素上限），已回退默认背景".to_string();
-                    return None;
-                }
-                let mut decoder = match ImageReader::open(trimmed)
-                    .and_then(|r| r.with_guessed_format())
+                let mut decoder = match ImageReader::new(BufReader::new(file))
+                    .with_guessed_format()
                     .ok()
                     .and_then(|r| r.into_decoder().ok())
                 {
@@ -610,6 +702,16 @@ impl WallpaperManager {
                         return None;
                     }
                 };
+                let (iw, ih) = decoder.dimensions();
+                if iw == 0
+                    || ih == 0
+                    || iw > MAX_IMAGE_EDGE_PX
+                    || ih > MAX_IMAGE_EDGE_PX
+                    || (iw as u64) * (ih as u64) > MAX_IMAGE_PIXELS
+                {
+                    self.last_error = "图片分辨率过高（超过 4000 万像素上限），已回退默认背景".to_string();
+                    return None;
+                }
                 let orientation = decoder.orientation().ok();
                 let mut dyn_img = match image::DynamicImage::from_decoder(decoder) {
                     Ok(im) => im,
@@ -618,21 +720,28 @@ impl WallpaperManager {
                         return None;
                     }
                 };
-                if let Some(ori) = orientation {
-                    dyn_img.apply_orientation(ori);
-                }
-                // Immediately bound decoded source image to <= 1080px so 4K/8K wallpapers stay < 3.5MB RAM
+                // Downsample BEFORE orientation transpose / RGB conversion to cut peak RAM on 4K/8K images
                 if dyn_img.width() > MAX_SOURCE_DIM || dyn_img.height() > MAX_SOURCE_DIM {
                     dyn_img = dyn_img.resize(MAX_SOURCE_DIM, MAX_SOURCE_DIM, FilterType::Triangle);
                 }
+                if let Some(ori) = orientation {
+                    dyn_img.apply_orientation(ori);
+                }
                 let rgb = dyn_img.to_rgb8();
+                drop(dyn_img);
                 let buf = RgbBuffer {
                     width: rgb.width(),
                     height: rgb.height(),
                     data: rgb.into_raw(),
                 };
-                self.source_key = Some(key);
-                self.source_img = Some(buf.clone());
+                if self.retain_source {
+                    self.source_key = Some(key);
+                    self.source_img = Some(buf.clone());
+                } else {
+                    // Temporarily cache for the immediately following render_composed() in the same frame
+                    self.source_key = Some(key);
+                    self.source_img = Some(buf.clone());
+                }
                 Some(buf)
             }
             _ => None,
@@ -651,13 +760,14 @@ impl WallpaperManager {
                 "#5BA8E6".to_string()
             }
             "file" => {
-                if is_safe_wallpaper_path(file_path).is_err() {
-                    return String::new();
-                }
-                let trimmed = file_path.trim();
-                let Some((sz, mt)) = Self::file_stamp(trimmed) else {
-                    return String::new();
+                let (sz, mt) = match self.safe_file_stamp_cached(file_path) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        self.last_error = err.to_string();
+                        return String::new();
+                    }
                 };
+                let trimmed = file_path.trim();
                 let ck = format!("acc:{trimmed}:{sz}:{mt}");
                 if let Some(cached) = self.accent_cache.get(&ck) {
                     return cached.clone();
@@ -666,9 +776,8 @@ impl WallpaperManager {
                     return String::new();
                 };
                 let acc = extract_dominant_accent(&img);
-                // Avoid retaining raw source bitmap when only extracting accent color
-                self.source_key = None;
-                self.source_img = None;
+                // Keep source_img alive if retain_source is set (or for immediate follow-up render_composed in same frame);
+                // main panel steady-state drops it right after render_composed finishes!
                 if self.accent_cache.len() > 12 {
                     self.accent_cache.clear();
                 }
@@ -695,16 +804,22 @@ impl WallpaperManager {
         showcase_window_h: u32,
     ) -> Option<&RgbBuffer> {
         if source == "none" {
-            self.render_key = None;
-            self.render_img = None;
+            self.release_pixel_buffers();
+            self.last_error.clear();
             return None;
         }
         let w = width.clamp(64, MAX_RENDER_DIM);
         let h = height.clamp(48, MAX_RENDER_DIM);
         let stamp_s = if source == "file" {
-            Self::file_stamp(file_path)
-                .map(|(s, m)| format!("{s}:{m}"))
-                .unwrap_or_default()
+            match self.safe_file_stamp_cached(file_path) {
+                Ok((s, m)) => format!("{s}:{m}"),
+                Err(err) => {
+                    self.last_error = err.to_string();
+                    self.render_key = None;
+                    self.render_img = None;
+                    return None;
+                }
+            }
         } else {
             String::new()
         };
@@ -717,11 +832,16 @@ impl WallpaperManager {
             return self.render_img.as_ref();
         }
 
+        // Drop previous render buffer BEFORE allocating new working buffers so peak RAM never doubles
+        self.render_key = None;
+        self.render_img = None;
+
         let src = self.load_source(source, preset, file_path, w, h, theme.is_light)?;
         let blur = blur_radius.clamp(0, 16) as u32;
         let dim = dim_pct.clamp(0, 90) as f64;
         let panel_rgb = theme.panel_bg;
         let mut base = cover_crop_rgb(&src, w, h, anchor);
+        drop(src);
 
         match mode {
             "banner" => {
@@ -752,7 +872,7 @@ impl WallpaperManager {
                 let win_h = showcase_window_h.clamp(48, h.saturating_sub(24).max(48));
                 let mut blurred = base.clone();
                 fast_blur_rgb(&mut blurred, blur.max(2));
-                let ramp = 32u32;
+                let ramp = ((w as f64) * 0.055).round().clamp(24.0, 64.0) as u32;
                 let top_a = (dim / 100.0) * 0.32;
                 let bot_a = dim / 100.0;
                 for y in 0..h {
@@ -792,12 +912,45 @@ impl WallpaperManager {
             }
         }
 
-        // Release raw source_img once final composed render_img is cached so we never double-hold
-        // 3MB+ RGB buffers in RAM during steady-state expanded display.
-        self.source_key = None;
-        self.source_img = None;
+        // Release raw source_img in steady-state main panel so we never double-hold buffers;
+        // keep bounded <=960px source_img only when `retain_source` is enabled (e.g. Appearance studio slider dragging).
+        if !self.retain_source {
+            self.source_key = None;
+            self.source_img = None;
+        }
         self.render_key = Some(rkey);
         self.render_img = Some(base);
         self.render_img.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::themes::get_base_theme;
+
+    #[test]
+    fn v812_zero_io_lexical_unc_ads_reject_and_retain_source() {
+        assert!(is_safe_local_path_lexical(r"\\192.168.1.9\share\wall.png").is_err());
+        assert!(is_safe_local_path_lexical(r"//server/share/wall.png").is_err());
+        assert!(is_safe_local_path_lexical(r"C:\tmp\wall.png:ads").is_err());
+        assert!(is_safe_local_path_lexical(r"C:\tmp\NUL.png").is_err());
+        assert!(is_safe_local_path_lexical(r"C:\tmp\valid_wall.png").is_ok());
+
+        let t = get_base_theme("obsidian_dark");
+        let mut mgr_normal = WallpaperManager::default();
+        assert!(mgr_normal
+            .render_composed("preset", "starlight_aurora", "", "banner", 200, 80, 2, 30, "center", &t, 48)
+            .is_some());
+        assert!(mgr_normal.source_img.is_none(), "main panel releases raw source_img");
+
+        let mut mgr_studio = WallpaperManager::default();
+        mgr_studio.retain_source = true;
+        assert!(mgr_studio
+            .render_composed("preset", "starlight_aurora", "", "banner", 200, 80, 2, 30, "center", &t, 48)
+            .is_some());
+        assert!(mgr_studio.source_img.is_some(), "appearance studio retains source_img for smooth sliders");
+        mgr_studio.clear_all();
+        assert!(mgr_studio.source_img.is_none());
     }
 }

@@ -277,7 +277,7 @@ pub fn ensure_readable_accent(accent: Rgb, bg: Rgb, is_light: bool, min_ratio: f
             return cand;
         }
     }
-    accent.blend(target, 0.72)
+    accent.blend(target, 0.92)
 }
 
 pub fn resolve_effective_theme(
@@ -290,9 +290,6 @@ pub fn resolve_effective_theme(
     let acc_hex = normalize_hex_color(accent_color);
     let wp_hex = normalize_hex_color(wallpaper_tint);
     let bstyle = border_style.trim().to_ascii_lowercase();
-    if acc_hex.is_empty() && wp_hex.is_empty() && (bstyle.is_empty() || bstyle == "soft") {
-        return p;
-    }
     let light = p.is_light;
 
     if !wp_hex.is_empty() {
@@ -310,6 +307,7 @@ pub fn resolve_effective_theme(
             p.border_soft = p.border_soft.blend(wp, 0.14);
         } else {
             let dark_tint = wp.blend(Rgb::from_hex("#0E1117"), 0.65);
+            p.window_bg = p.window_bg.blend(dark_tint, 0.12);
             p.panel_bg = p.panel_bg.blend(dark_tint, 0.28);
             p.card_bg = p.card_bg.blend(dark_tint, 0.22);
             p.card_alt_bg = p.card_alt_bg.blend(dark_tint, 0.24);
@@ -317,6 +315,7 @@ pub fn resolve_effective_theme(
             p.btn_hover = p.btn_hover.blend(wp, 0.12);
             p.btn_active = p.btn_bg.blend(wp, 0.16);
             p.bar_track = p.bar_track.blend(dark_tint, 0.24);
+            p.bar_dim = p.bar_track.blend(p.border, 0.30);
             p.border = p.border.blend(wp, 0.24);
             p.border_soft = p.border_soft.blend(wp, 0.16);
         }
@@ -370,4 +369,25 @@ pub fn compute_steps_color(
         Rgb::from_hex("#FBBF24")
     };
     mid.blend(red, frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v812_light_wcag_fallback_contrast_and_dark_tint_window_bg() {
+        // Pure white custom accent on light theme card_bg must fall back to WCAG >= 4.5 readable contrast
+        let light = resolve_effective_theme("nordic_frost", "#FFFFFF", "", "soft");
+        assert!(
+            light.cyan.contrast_ratio(light.card_bg) >= 4.5,
+            "light theme accent contrast too low: {:.2}",
+            light.cyan.contrast_ratio(light.card_bg)
+        );
+        // Dark wallpaper tint must also tint window_bg & bar_dim cleanly
+        let base_dark = get_base_theme("obsidian_dark");
+        let tinted = resolve_effective_theme("obsidian_dark", "", "#F48FB1", "soft");
+        assert_ne!(tinted.window_bg, base_dark.window_bg);
+        assert_ne!(tinted.bar_dim, base_dark.bar_dim);
+    }
 }

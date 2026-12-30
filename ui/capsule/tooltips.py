@@ -14,6 +14,7 @@ from core.log_monitor import (
     compute_adaptive_daily_steps_limits,
     format_delta_tokens,
     format_media_size,
+    format_media_tag,
     format_model_name,
     format_tokens,
     truncate_display_width,
@@ -602,17 +603,21 @@ class CapsuleTooltipsMixin:
                     c_zone = "warn"
             if c.freshness_invalid_reason and not c_zone:
                 c_zone = "invalid"
-            rescue_s = int(getattr(c, "freshness_rescue_sec", 0) or 0)
+            exp_s = int(getattr(c, "freshness_expire_sec", 0) or 0)
+            raw_rescue = getattr(c, "freshness_rescue_sec", None)
+            if exp_s > 0 and raw_rescue is not None:
+                rescue_s = max(0, int(raw_rescue))
+            else:
+                rescue_s = int(raw_rescue or 0) or FRESHNESS_RESCUE_WINDOW_SEC
             rem = c.freshness_remaining_sec
             st_txt, _col_key = format_freshness_card_main(
                 c_zone,
                 rem,
-                (int(rem) + max(0, rescue_s)) if rem is not None else None,
+                (int(rem) + rescue_s) if rem is not None else None,
                 getattr(c, "freshness_hit_prob_pct", None),
                 int(getattr(c, "consec_miss", 0) or 0),
+                invalid_reason=c.freshness_invalid_reason,
             )
-            if c_zone == "invalid" and c.freshness_invalid_reason:
-                st_txt = f"{st_txt} · {c.freshness_invalid_reason}"
             if c_zone == "rescue":
                 has_rescue = True
             elif c_zone == "expired":
@@ -741,7 +746,21 @@ class CapsuleTooltipsMixin:
         media_bytes = int(getattr(conv, "active_media_bytes", 0) or 0)
         if media_cnt > 0:
             exempt_note = "（含多模态上传耗时，已豁免暗限速误判）" if getattr(conv, "media_ttft_exempted", False) else ""
-            lines.append(f"多模态载荷: {media_cnt} 项 ({format_media_size(media_bytes)}){exempt_note}")
+            m_img = int(getattr(conv, "active_media_images", 0) or 0)
+            m_vid = int(getattr(conv, "active_media_videos", 0) or 0)
+            m_aud = int(getattr(conv, "active_media_audios", 0) or 0)
+            m_doc = int(getattr(conv, "active_media_docs", 0) or 0)
+            b_parts = []
+            if m_img > 0:
+                b_parts.append(f"图{m_img}")
+            if m_vid > 0:
+                b_parts.append(f"视{m_vid}")
+            if m_aud > 0:
+                b_parts.append(f"音{m_aud}")
+            if m_doc > 0:
+                b_parts.append(f"文档{m_doc}")
+            bd_s = f" [{'·'.join(b_parts)}]" if b_parts else ""
+            lines.append(f"多模态载荷: {media_cnt} 项 ({format_media_size(media_bytes)}){bd_s}{exempt_note}")
         large_ctx_allow = float(getattr(conv, "large_ctx_ttft_allowance_sec", 0.0) or 0.0)
         if large_ctx_allow >= 10.0:
             lines.append(f"大上下文校准: 逼近压缩窗（判定自动校准 TTFT 基线 +{large_ctx_allow:.0f}s，真值如实展示）")
@@ -776,7 +795,11 @@ class CapsuleTooltipsMixin:
                 tag = base_tag
             st_mc = int(getattr(st, "active_media_count", 0) or 0)
             st_mb = int(getattr(st, "active_media_bytes", 0) or 0)
-            m_str = f" │ 图{st_mc}({format_media_size(st_mb)})" if st_mc > 0 else ""
+            m_str = (
+                f" │ {format_media_tag(st_mc, getattr(st, 'active_media_images', 0), getattr(st, 'active_media_videos', 0), getattr(st, 'active_media_audios', 0), getattr(st, 'active_media_docs', 0), st_mb)}"
+                if st_mc > 0
+                else ""
+            )
             step_rows.append((hm, mod_s, ctx_s, d_s, st.hit_rate, t_str, p_str, tag, m_str))
         show_per_step_model = len({r[1] for r in step_rows}) >= 2
         for rev_idx, (hm, mod_s, ctx_s, d_s, hr, t_str, p_str, tag, m_str) in enumerate(reversed(step_rows), 1):
@@ -858,7 +881,7 @@ class CapsuleTooltipsMixin:
             vx, vy, vr, vb = facade_attr("_get_virtual_screen_bounds", _get_virtual_screen_bounds)(self.root)
             avail_w = max(320, (vr - vx) - 60)
             # High-DPI screens (e.g. 150% scaling) need wider wrap bounds so tabular step rows stay on one line
-            cap_px = 1160 if "|" in display_text else 860
+            cap_px = 1220 if ("│" in display_text or "|" in display_text) else 860
             wrap_px = max(320, min(cap_px, int(avail_w * 0.78), avail_w))
             pool = self._ensure_tooltip_pool()
             if pool is None:
@@ -995,10 +1018,12 @@ class CapsuleTooltipsMixin:
                 "screen_bounds_fn": facade_attr("_get_virtual_screen_bounds", _get_virtual_screen_bounds),
                 "slow_tps_threshold": float(self.config.get("slow_tps_threshold", 40.0)),
                 "async_load": True,
+                "topmost": bool(self._effective_topmost),
             }
             try:
                 self._detail_win = facade_attr("ConversationDetailWindow", ConversationDetailWindow)(**dw_kwargs)
             except TypeError:
+                dw_kwargs.pop("topmost", None)
                 dw_kwargs.pop("on_drag_state_changed", None)
                 dw_kwargs.pop("async_load", None)
                 self._detail_win = facade_attr("ConversationDetailWindow", ConversationDetailWindow)(**dw_kwargs)

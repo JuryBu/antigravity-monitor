@@ -27,6 +27,10 @@ pub struct RawStepSlot {
     pub after_revert: bool,
     pub active_media_count: i32,
     pub active_media_bytes: u64,
+    pub active_media_images: u16,
+    pub active_media_videos: u16,
+    pub active_media_audios: u16,
+    pub active_media_docs: u16,
     pub is_error_retry: bool,
 }
 
@@ -75,6 +79,10 @@ pub struct StepRecord {
     pub is_account_switch: bool,
     pub active_media_count: i32,
     pub active_media_bytes: u64,
+    pub active_media_images: u16,
+    pub active_media_videos: u16,
+    pub active_media_audios: u16,
+    pub active_media_docs: u16,
     pub wasted_cold_tokens: i64,
 }
 
@@ -140,6 +148,10 @@ pub struct ConversationSummary {
     pub large_ctx_ttft_allowance_sec: f64,
     pub active_media_count: i32,
     pub active_media_bytes: u64,
+    pub active_media_images: u16,
+    pub active_media_videos: u16,
+    pub active_media_audios: u16,
+    pub active_media_docs: u16,
     pub is_carryover_preview: bool,
 }
 
@@ -165,6 +177,10 @@ pub struct DetailPoint {
     pub tps: Option<f64>,
     pub active_media_count: i32,
     pub active_media_bytes: u64,
+    pub active_media_images: u16,
+    pub active_media_videos: u16,
+    pub active_media_audios: u16,
+    pub active_media_docs: u16,
 }
 
 #[derive(Debug, Clone, Default)]

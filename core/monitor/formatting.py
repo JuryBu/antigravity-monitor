@@ -506,6 +506,42 @@ def _format_freshness_invalid_reason(consec_miss: int, latest_reason: str = "") 
     return "本步 cr=0 无热缓存"
 
 
+MEDIA_CAT_IMAGE = 0
+MEDIA_CAT_VIDEO = 1
+MEDIA_CAT_AUDIO = 2
+MEDIA_CAT_DOC = 3
+
+_IMAGE_EXTS = frozenset({"png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif", "svg", "ico", "tif", "tiff"})
+_VIDEO_EXTS = frozenset({"mp4", "webm", "mov", "mkv", "avi", "m4v", "flv", "wmv", "ts"})
+_AUDIO_EXTS = frozenset({"mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "wma", "amr"})
+_DOC_EXTS = frozenset({"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "odp", "ods"})
+
+
+def classify_media_category(mime_type: str, uri: str) -> int:
+    """Classify a media attachment into Image/Video/Audio/Doc using MIME first, extension fallback."""
+    m = str(mime_type or "").strip().lower()
+    if m.startswith("image/"):
+        return MEDIA_CAT_IMAGE
+    if m.startswith("video/"):
+        return MEDIA_CAT_VIDEO
+    if m.startswith("audio/"):
+        return MEDIA_CAT_AUDIO
+    if m == "application/pdf" or any(k in m for k in ("document", "spreadsheet", "presentation", "msword")):
+        return MEDIA_CAT_DOC
+    clean_u = str(uri or "").split("?", 1)[0].split("#", 1)[0].strip()
+    if "." in clean_u:
+        ext = clean_u.rsplit(".", 1)[1].lower()
+        if ext in _IMAGE_EXTS:
+            return MEDIA_CAT_IMAGE
+        if ext in _VIDEO_EXTS:
+            return MEDIA_CAT_VIDEO
+        if ext in _AUDIO_EXTS:
+            return MEDIA_CAT_AUDIO
+        if ext in _DOC_EXTS:
+            return MEDIA_CAT_DOC
+    return MEDIA_CAT_DOC
+
+
 def format_media_size(num_bytes: int) -> str:
     b = max(0, int(num_bytes or 0))
     if b >= 1024 * 1024:
@@ -513,6 +549,31 @@ def format_media_size(num_bytes: int) -> str:
     if b >= 1024:
         return f"{b / 1024:.0f}K"
     return f"{b}B"
+
+
+def format_media_tag(
+    count: int,
+    images: int = 0,
+    videos: int = 0,
+    audios: int = 0,
+    docs: int = 0,
+    num_bytes: int = 0,
+) -> str:
+    """Format compact multimodal tag distinguishing image/video/audio/doc (1:1 with Rust)."""
+    c = int(count or 0)
+    if c <= 0:
+        return ""
+    parts: List[str] = []
+    if int(images or 0) > 0:
+        parts.append(f"图{int(images)}")
+    if int(videos or 0) > 0:
+        parts.append(f"视{int(videos)}")
+    if int(audios or 0) > 0:
+        parts.append(f"音{int(audios)}")
+    if int(docs or 0) > 0:
+        parts.append(f"文档{int(docs)}")
+    label = "·".join(parts) if parts else f"附件{c}"
+    return f"{label}({format_media_size(num_bytes)})"
 
 
 def mask_email(text: str) -> str:

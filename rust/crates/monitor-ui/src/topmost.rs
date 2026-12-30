@@ -2,10 +2,11 @@
 //! virtual screen bounds, and exact WS_EX_LAYERED alpha synchronization.
 //! 1:1 port of `ui/win32_topmost.py`.
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
-    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    GetMonitorInfoW, MonitorFromPoint, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::Shell::{
@@ -80,6 +81,83 @@ pub fn get_virtual_screen_bounds() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
 }
 
+/// Return the work-area rectangle `(left, top, right, bottom)` (excluding taskbar) of the
+/// monitor nearest to `(x, y)`, falling back to virtual screen bounds if unavailable.
+pub fn get_monitor_work_area_for_point(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let r = mi.rcWork;
+                if r.right > r.left && r.bottom > r.top {
+                    return (r.left, r.top, r.right, r.bottom);
+                }
+            }
+        }
+    }
+    get_virtual_screen_bounds()
+}
+
+/// Return the effective DPI of the monitor nearest to `(x, y)` (falls back to 96).
+pub fn get_dpi_for_point(x: i32, y: i32) -> u32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut dx: u32 = 96;
+            let mut dy: u32 = 96;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx >= 72 {
+                return dx;
+            }
+        }
+    }
+    96
+}
+
+/// Toggle undocumented Win10 1903+/Win11 `uxtheme.dll` preferred dark mode (#135/#136) so
+/// native file/folder dialogs & scrollbars automatically adopt dark styling in dark themes.
+pub fn apply_preferred_app_dark_mode(dark: bool) {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    // PreferredAppMode: 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight
+    let mode: i32 = if dark { 2 } else { 3 };
+    let dll_w: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+    unsafe {
+        let hmod = LoadLibraryW(dll_w.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        // Ordinal 135: SetPreferredAppMode(int) -> int
+        if let Some(p135) = GetProcAddress(hmod, 135usize as *const u8) {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p135);
+            let _ = f(mode);
+        }
+        // Ordinal 136: FlushMenuThemes()
+        if let Some(p136) = GetProcAddress(hmod, 136usize as *const u8) {
+            let f: unsafe extern "system" fn() = std::mem::transmute(p136);
+            f();
+        }
+    }
+}
+
+/// Apply DWM dark/light immersive titlebar attribute to an HWND (Win10 2004+ / Win11).
+pub fn apply_hwnd_dark_mode(hwnd: HWND, dark: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let val: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &val as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 pub fn is_fullscreen_or_presentation() -> bool {
     let mut state: i32 = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
@@ -140,7 +218,7 @@ pub fn is_own_foreground_popup_or_dialog(own_pid: u32) -> bool {
         let cls = String::from_utf16_lossy(&buf[..n as usize])
             .trim()
             .to_ascii_lowercase();
-        cls == "#32768" || cls == "#32770"
+        cls == "#32768" || cls == "#32770" || cls == "agymonitorthemedmenuv8"
     }
 }
 

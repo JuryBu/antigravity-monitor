@@ -279,13 +279,11 @@ pub fn derive_curve(fam: usize, hist: &FamilyHist) -> FreshnessCurve {
     } else {
         s[1]
     };
-    let eps = (1.0 - s01).max(EPS_FLOOR);
-    let th_idle = 1.0 - eps / (1.0 - IDLE_ATTRIB);
-    let g_cross = if th_idle <= 0.0 {
-        T_CAP_SEC as f64
-    } else {
-        first_crossing_below(&s, th_idle)
-    };
+    let eps = (1.0 - s01).clamp(EPS_FLOOR, 0.5);
+    // Exact inverse of Gate A posterior P_nat = (1 - S) / ((1 - S) + eps * S) >= IDLE_ATTRIB:
+    // S <= (1 - q) / (1 - q + q * eps)
+    let th_idle = (1.0 - IDLE_ATTRIB) / ((1.0 - IDLE_ATTRIB) + IDLE_ATTRIB * eps);
+    let g_cross = first_crossing_below(&s, th_idle);
     let g_idle = (g_cross.max(IDLE_MIN_GAP_SEC).round() as i64).min(T_CAP_SEC);
 
     let mut probs = [0.0_f32; N_BUCKETS];
@@ -490,6 +488,29 @@ impl FreshnessStatsStore {
         for f in 0..N_FAMILIES {
             self.curves[f] = derive_curve(f, &self.fams[f]);
             self.pending[f] = 0;
+        }
+    }
+
+    /// Lazily decay quiet model families up to `now_ts` (wall-clock 72h half-life) without
+    /// double-discounting, and re-derive their curves so long-silent families fall back to prior.
+    pub fn decay_quiet_families(&mut self, now_ts: f64) {
+        if !now_ts.is_finite() || now_ts <= 0.0 {
+            return;
+        }
+        // Only apply when at least 1 hour of silence elapsed to keep hot-path cost ~0
+        for f in 0..N_FAMILIES {
+            let fh = &mut self.fams[f];
+            if fh.last_ts > 0.0 && now_ts - fh.last_ts >= 3600.0 {
+                let dt = now_ts - fh.last_ts;
+                let factor = 0.5_f64.powf(dt / DECAY_HALF_LIFE_SEC) as f32;
+                for b in 0..N_BUCKETS {
+                    fh.hit[b] *= factor;
+                    fh.miss[b] *= factor;
+                }
+                fh.last_ts = now_ts;
+                self.curves[f] = derive_curve(f, &self.fams[f]);
+                self.pending[f] = 0;
+            }
         }
     }
 

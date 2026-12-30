@@ -1061,8 +1061,8 @@ class CapsuleRenderingMixin:
         if pending is not None:
             self._pending_drag_snapshot = None
             try:
-                self._render_snapshot(pending)
-            except Exception:
+                self.render_snapshot(pending)
+            except tk.TclError:
                 pass
 
     def _draw_conversation_bars(self, snap: MonitorSnapshot) -> None:

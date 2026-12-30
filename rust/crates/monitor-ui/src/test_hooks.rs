@@ -189,6 +189,29 @@ fn compute_non_uniform_ratio(rgb: &[u8]) -> f64 {
     diff as f64 / total.max(1) as f64
 }
 
+fn compute_bright_white_ratio(rgb: &[u8]) -> f64 {
+    if rgb.len() < 3 {
+        return 0.0;
+    }
+    let total = rgb.len() / 3;
+    let mut white = 0usize;
+    for px in rgb.chunks_exact(3) {
+        if px[0] >= 242 && px[1] >= 242 && px[2] >= 242 {
+            white += 1;
+        }
+    }
+    white as f64 / total.max(1) as f64
+}
+
+fn check_png_low_white(path: &Path, max_white_ratio: f64) -> (bool, f64) {
+    let Ok(img) = image::open(path) else {
+        return (false, 1.0);
+    };
+    let rgb = img.to_rgb8();
+    let ratio = compute_bright_white_ratio(rgb.as_raw());
+    (ratio <= max_white_ratio, (ratio * 10000.0).round() / 10000.0)
+}
+
 fn has_layered_style(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
@@ -417,9 +440,14 @@ pub fn run_self_test_suite(
         &state.theme,
         Some(3),
     );
-    let _ = save_dib_canvas_png(&menu_canvas, &out_dir.join("11_themed_account_menu.png"));
+    let menu_cs = save_dib_canvas_png(&menu_canvas, &out_dir.join("11_themed_account_menu.png"));
 
-    // 6. Capture all 4 modal windows + assert ZERO WS_EX_LAYERED on modals & tooltip
+    // 6. Force dark theme before capturing modals so native EDIT dark styling & zero-white-border
+    //    guarantees are always verified deterministically!
+    state.config.theme = "obsidian_dark".to_string();
+    state.recompute_theme();
+    sync_edit_fn(&state.theme);
+
     if !detail_cid.is_empty() {
         detail_view.open_for(&detail_cid);
         let (dw, dh) = detail_view.render(dpi, state);
@@ -458,6 +486,23 @@ pub fn run_self_test_suite(
         ShowWindow(slots_hwnd, SW_SHOWNOACTIVATE);
     }
     record_cap(slots_hwnd, &slots_view.canvas, "09_slots_modal.png");
+    drop(record_cap);
+    captures.push(json!({
+        "file": menu_cs.file,
+        "width": menu_cs.width,
+        "height": menu_cs.height,
+        "non_uniform_ratio": menu_cs.non_uniform_ratio,
+        "used_print_window": false,
+        "ok": menu_cs.ok,
+    }));
+
+    let (set_dark_ok, set_white_ratio) = check_png_low_white(&out_dir.join("08_settings_modal.png"), 0.015);
+    let (slots_dark_ok, slots_white_ratio) = check_png_low_white(&out_dir.join("09_slots_modal.png"), 0.015);
+    let dark_modal_edits_ok = set_dark_ok && slots_dark_ok;
+
+    state.config = orig_cfg.clone();
+    state.recompute_theme();
+    sync_edit_fn(&state.theme);
 
     let modals_all_opaque = !has_layered_style(detail_hwnd)
         && !has_layered_style(appearance_hwnd)
@@ -517,6 +562,7 @@ pub fn run_self_test_suite(
     for i in 0..20 {
         state.config.theme = themes_cycle[i % themes_cycle.len()].to_string();
         state.recompute_theme();
+        sync_edit_fn(&state.theme);
         let _ = capsule_view.render(dpi, state, 0);
         let _ = panel_view.render(dpi, state, 0);
         panel_view.release_resources(&mut state.wallpaper_mgr);
@@ -548,11 +594,24 @@ pub fn run_self_test_suite(
         col <= 12.0 && exp <= 18.0
     }) && post_20_private_mb <= 12.5;
 
+    let all_ok = all_caps_ok
+        && layered_ok
+        && topmost_ok
+        && drag_monotonic
+        && handles_ok
+        && mem_bounds_ok
+        && idle_cpu_ok
+        && expanded_width_matched
+        && dark_modal_edits_ok;
+
     let metrics = json!({
-        "ok": all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok && expanded_width_matched,
+        "ok": all_ok,
         "expanded_width_matched": expanded_width_matched,
         "expanded_capsule_width": exp_cw,
         "expanded_panel_width": pw3,
+        "dark_modal_edits_ok": dark_modal_edits_ok,
+        "settings_modal_white_ratio": set_white_ratio,
+        "slots_modal_white_ratio": slots_white_ratio,
         "dpi": dpi.dpi,
         "idle_cpu_pct_3s": idle_cpu_pct,
         "idle_cpu_ok": idle_cpu_ok,
@@ -601,7 +660,7 @@ pub fn run_self_test_suite(
         serde_json::to_string_pretty(&metrics).unwrap_or_default(),
     );
 
-    if all_caps_ok && layered_ok && topmost_ok && drag_monotonic && handles_ok && mem_bounds_ok && idle_cpu_ok && expanded_width_matched {
+    if all_ok {
         0
     } else {
         1

@@ -35,6 +35,10 @@ class _RawStepSlot(Mapping):
         "after_revert",
         "active_media_count",
         "active_media_bytes",
+        "active_media_images",
+        "active_media_videos",
+        "active_media_audios",
+        "active_media_docs",
         "is_error_retry",
     )
     _KEYS = (
@@ -49,6 +53,13 @@ class _RawStepSlot(Mapping):
         "active_media_count",
         "active_media_bytes",
     )
+    _EXTRA_READ_KEYS = frozenset((
+        "active_media_images",
+        "active_media_videos",
+        "active_media_audios",
+        "active_media_docs",
+        "is_error_retry",
+    ))
     _KEY_SET = frozenset(_KEYS)
 
     def __init__(
@@ -64,6 +75,10 @@ class _RawStepSlot(Mapping):
         active_media_count: int = 0,
         active_media_bytes: int = 0,
         is_error_retry: bool = False,
+        active_media_images: int = 0,
+        active_media_videos: int = 0,
+        active_media_audios: int = 0,
+        active_media_docs: int = 0,
     ) -> None:
         self.step_index = step_index
         self.timestamp = timestamp
@@ -75,20 +90,24 @@ class _RawStepSlot(Mapping):
         self.after_revert = after_revert
         self.active_media_count = active_media_count
         self.active_media_bytes = active_media_bytes
+        self.active_media_images = int(active_media_images or 0)
+        self.active_media_videos = int(active_media_videos or 0)
+        self.active_media_audios = int(active_media_audios or 0)
+        self.active_media_docs = int(active_media_docs or 0)
         self.is_error_retry = bool(is_error_retry)
 
     def __getitem__(self, key: str) -> Any:
-        if key in self._KEY_SET:
+        if key in self._KEY_SET or key in self._EXTRA_READ_KEYS:
             return getattr(self, key)
         raise KeyError(key)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if key in self._KEY_SET:
+        if key in self._KEY_SET or key in self._EXTRA_READ_KEYS:
             return getattr(self, key)
         return default
 
     def __contains__(self, key: object) -> bool:
-        return key in self._KEY_SET
+        return key in self._KEY_SET or key in self._EXTRA_READ_KEYS
 
     def __iter__(self):
         return iter(self._KEYS)
@@ -109,6 +128,11 @@ class _RawStepSlot(Mapping):
                 and self.after_revert == other.after_revert
                 and self.active_media_count == other.active_media_count
                 and self.active_media_bytes == other.active_media_bytes
+                and self.active_media_images == other.active_media_images
+                and self.active_media_videos == other.active_media_videos
+                and self.active_media_audios == other.active_media_audios
+                and self.active_media_docs == other.active_media_docs
+                and self.is_error_retry == other.is_error_retry
             )
         if isinstance(other, Mapping):
             if len(other) != len(self._KEYS):
@@ -138,6 +162,10 @@ class StepRecord:
     is_account_switch: bool = False
     active_media_count: int = 0
     active_media_bytes: int = 0
+    active_media_images: int = 0
+    active_media_videos: int = 0
+    active_media_audios: int = 0
+    active_media_docs: int = 0
     wasted_cold_tokens: int = 0
 
 
@@ -185,6 +213,10 @@ class ConversationSummary:
     latest_cache_reason: str = ""
     active_media_count: int = 0
     active_media_bytes: int = 0
+    active_media_images: int = 0
+    active_media_videos: int = 0
+    active_media_audios: int = 0
+    active_media_docs: int = 0
     media_ttft_exempted: bool = False
     is_carryover_preview: bool = False
     large_ctx_ttft_allowance_sec: float = 0.0
@@ -231,6 +263,10 @@ class ConversationDetailPoint:
     is_account_switch: bool = False
     active_media_count: int = 0
     active_media_bytes: int = 0
+    active_media_images: int = 0
+    active_media_videos: int = 0
+    active_media_audios: int = 0
+    active_media_docs: int = 0
 
 
 @dataclass

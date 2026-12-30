@@ -992,6 +992,10 @@ impl AntigravityMonitorEngine {
             large_ctx_ttft_allowance_sec: large_ctx_allow,
             active_media_count: latest.active_media_count,
             active_media_bytes: latest.active_media_bytes,
+            active_media_images: latest.active_media_images,
+            active_media_videos: latest.active_media_videos,
+            active_media_audios: latest.active_media_audios,
+            active_media_docs: latest.active_media_docs,
             is_carryover_preview: false,
         };
         // Avoid retaining huge gen vectors or duplicate string payloads needlessly after summary extraction
@@ -1481,10 +1485,46 @@ impl AntigravityMonitorEngine {
         local_events
     }
 
-    /// Full 15-day historical scan cutoff (cached 10m in memory; never skips 3-14d gaps or
-    /// same-tier peer history needed for v3 `peer_lift`).
+    /// Incremental historical scan cutoff backed by persisted `account_ledger.json` hourly buckets:
+    /// - When the ledger already holds a valid 15-day backfill watermark (or, in `read_only` mode,
+    ///   mature multi-day buckets from a pre-v8.1.2 ledger), only scan the recent un-settled tail
+    ///   with a 26-hour safety overlap (`< 150ms` cold CLI instead of re-reading 1.1+ GiB of 15d logs).
+    /// - On cold/empty/stale ledgers (>14d gap) or first non-readonly migration, fall back to the
+    ///   full 15-day scan so 3-14d gaps and same-tier `peer_lift` history are never lost.
     fn effective_hist_cutoff(&self, _acct_label: &str, now: f64, today_start: f64) -> f64 {
-        today_start.min(now - 86_400.0) - 15.0 * 86_400.0
+        let full_15d = today_start.min(now - 86_400.0) - 15.0 * 86_400.0;
+        let settled_end_h = ((now - 86_400.0) / 3600.0).floor() as i64;
+        const OVERLAP_HOURS: i64 = 26;
+        let wf = self.ledger.hist_backfill_until_h();
+        if wf > 0 && wf <= settled_end_h + 24 && settled_end_h.saturating_sub(wf) <= 14 * 24 {
+            let inc_h = wf.min(settled_end_h).saturating_sub(OVERLAP_HOURS);
+            return ((inc_h as f64) * 3600.0).max(full_15d);
+        }
+        if self.read_only {
+            let all_b = self.ledger.all_hourly_buckets();
+            let mut total_b = 0usize;
+            let mut min_h = i64::MAX;
+            let mut max_h = i64::MIN;
+            for hmap in all_b.values() {
+                for &hk in hmap.keys() {
+                    total_b += 1;
+                    if hk < min_h {
+                        min_h = hk;
+                    }
+                    if hk > max_h {
+                        max_h = hk;
+                    }
+                }
+            }
+            if total_b >= 48
+                && max_h.saturating_sub(min_h) >= 72
+                && settled_end_h.saturating_sub(max_h) <= 72
+            {
+                let inc_h = max_h.min(settled_end_h).saturating_sub(OVERLAP_HOURS);
+                return ((inc_h as f64) * 3600.0).max(full_15d);
+            }
+        }
+        full_15d
     }
 
     fn get_cached_history_hourly_buckets(
@@ -1889,6 +1929,7 @@ impl AntigravityMonitorEngine {
             }
         }
         self.ledger.record_rule_change_if_modified(now);
+        self.freshness_store.decay_quiet_families(now);
         // First-poll 7-day pure-transcript freshness backfill AFTER quota_poller populates `model_enum_map`
         // so placeholder model IDs map to the exact family bucket (non-read_only only, zero SQLite I/O).
         if !self.freshness_backfilled && !self.read_only {
@@ -3853,9 +3894,13 @@ impl AntigravityMonitorEngine {
                 self.ledger
                     .upsert_hourly_bucket(&resolved_account, hk, rec, now);
             }
-            if adaptive.anchor_alert > 0 && !adaptive.rate_limited_hold {
-                self.ledger
-                    .upsert_adaptive_anchor(&resolved_account, adaptive.anchor_alert, now);
+            if adaptive.anchor_alert > 0 {
+                self.ledger.upsert_adaptive_anchor_guarded(
+                    &resolved_account,
+                    adaptive.anchor_alert,
+                    now,
+                    adaptive.rate_limited_hold,
+                );
             }
             if today_steps > 0 {
                 let today_str = Local
@@ -3874,6 +3919,14 @@ impl AntigravityMonitorEngine {
                     is_today_degraded,
                     if is_today_degraded { Some(today_steps) } else { None },
                 );
+            }
+            if self.paths.brain_dir.is_dir() {
+                let settled_end_h = ((now - 86_400.0) / 3600.0).floor() as i64;
+                if !hist_hourly_map.is_empty() {
+                    self.ledger
+                        .merge_settled_history_buckets(&hist_hourly_map, settled_end_h, now);
+                }
+                self.ledger.set_hist_backfill_until_h(settled_end_h);
             }
             self.ledger.flush();
         }
@@ -4447,6 +4500,10 @@ impl AntigravityMonitorEngine {
                 tps,
                 active_media_count: st.active_media_count,
                 active_media_bytes: st.active_media_bytes,
+                active_media_images: st.active_media_images,
+                active_media_videos: st.active_media_videos,
+                active_media_audios: st.active_media_audios,
+                active_media_docs: st.active_media_docs,
             });
         }
 
@@ -4647,6 +4704,89 @@ mod tests {
         assert_eq!(shm_mt_before, shm_mt_after);
 
         drop(_wal_holder);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v812_effective_hist_cutoff_uses_watermark_and_falls_back_when_empty_or_stale() {
+        let td = std::env::temp_dir().join(format!("agy_hist_cut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let make_paths = |lp: PathBuf| AntigravityPaths {
+            app_root: td.clone(),
+            brain_dir: td.join("brain"),
+            conversations_dir: td.join("conversations"),
+            annotations_dir: td.join("annotations"),
+            summaries_db_path: td.join("conversation_summaries.db"),
+            vscdb_path: td.join("state.vscdb"),
+            daemon_dir: td.join("daemon"),
+            ls_log_path: td.join("ls.log"),
+            cockpit_logs_dir: td.join("cockpit_logs"),
+            cockpit_quota_db: td.join("cockpit.sqlite"),
+            global_rules_path: td.join("GEMINI.md"),
+            diag_log_path: td.join("diag.log"),
+            ledger_path: lp,
+            freshness_stats_path: td.join("fresh_stats_v1.json"),
+            slot_journal_path: td.join("slot_cleanup_journal.jsonl"),
+        };
+
+        let now = 1_760_000_000.0_f64;
+        let today_start = local_midnight_ts(now);
+        let full_15d = today_start.min(now - 86_400.0) - 15.0 * 86_400.0;
+        let settled_end_h = ((now - 86_400.0) / 3600.0).floor() as i64;
+
+        // 1. Empty ledger -> full 15-day scan
+        let empty_eng = AntigravityMonitorEngine::with_paths(
+            make_paths(td.join("empty_ledger.json")),
+            MonitorConfig::default(),
+            true,
+        );
+        assert!((empty_eng.effective_hist_cutoff("ge***y", now, today_start) - full_15d).abs() < 1.0);
+
+        // 2. Ledger with explicit hist_backfill_until_h -> narrow to (wf - 26h)
+        let wf_path = td.join("wf_ledger.json");
+        std::fs::write(
+            &wf_path,
+            format!("{{\"version\":1,\"events\":[],\"hist_backfill_until_h\":{}}}", settled_end_h),
+        )
+        .unwrap();
+        let wf_eng = AntigravityMonitorEngine::with_paths(make_paths(wf_path), MonitorConfig::default(), true);
+        let expected_wf = ((settled_end_h - 26) as f64) * 3600.0;
+        assert!((wf_eng.effective_hist_cutoff("ge***y", now, today_start) - expected_wf).abs() < 1.0);
+
+        // 3. Stale watermark (>14d old) -> automatically falls back to full 15-day scan
+        let stale_path = td.join("stale_ledger.json");
+        std::fs::write(
+            &stale_path,
+            format!(
+                "{{\"version\":1,\"events\":[],\"hist_backfill_until_h\":{}}}",
+                settled_end_h - 15 * 24
+            ),
+        )
+        .unwrap();
+        let stale_eng = AntigravityMonitorEngine::with_paths(make_paths(stale_path), MonitorConfig::default(), true);
+        assert!((stale_eng.effective_hist_cutoff("ge***y", now, today_start) - full_15d).abs() < 1.0);
+
+        // 4. Mature legacy pre-v8.1.2 ledger (no watermark, >=48 buckets spanning >=72h) in read_only -> fast path
+        let legacy_path = td.join("legacy_ledger.json");
+        let mut hmap = serde_json::Map::new();
+        for offset in 0..80_i64 {
+            let hk = settled_end_h - offset * 2;
+            hmap.insert(hk.to_string(), serde_json::Value::from(50));
+        }
+        let mut hb = serde_json::Map::new();
+        hb.insert("ge***y".to_string(), serde_json::Value::Object(hmap));
+        let mut root = serde_json::Map::new();
+        root.insert("version".to_string(), serde_json::Value::from(1));
+        root.insert("events".to_string(), serde_json::Value::Array(vec![]));
+        root.insert("hourly_step_buckets".to_string(), serde_json::Value::Object(hb));
+        std::fs::write(&legacy_path, serde_json::to_string(&serde_json::Value::Object(root)).unwrap()).unwrap();
+        let legacy_ro = AntigravityMonitorEngine::with_paths(make_paths(legacy_path.clone()), MonitorConfig::default(), true);
+        assert!((legacy_ro.effective_hist_cutoff("ge***y", now, today_start) - expected_wf).abs() < 1.0);
+        // Non-readonly legacy ledger runs one-time full 15d migration backfill
+        let legacy_rw = AntigravityMonitorEngine::with_paths(make_paths(legacy_path), MonitorConfig::default(), false);
+        assert!((legacy_rw.effective_hist_cutoff("ge***y", now, today_start) - full_15d).abs() < 1.0);
+
         let _ = std::fs::remove_dir_all(&td);
     }
 }

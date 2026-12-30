@@ -125,6 +125,7 @@ from core.monitor.formatting import (
     format_delta_tokens,
     format_freshness_status,
     format_media_size,
+    format_media_tag,
     format_model_name,
     format_relative_age,
     format_tokens,

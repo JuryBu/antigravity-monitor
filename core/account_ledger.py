@@ -126,6 +126,9 @@ def _is_invalid_label(raw: str) -> bool:
     return clean in _INVALID_ACCOUNT_LABELS or clean.startswith("离*")
 
 
+_MASKED_SHORT_RE = re.compile(r"^(?:\*|[A-Za-z0-9._-]{1,2}\*{3}[A-Za-z0-9._-]?)$")
+
+
 def _mask_short(raw: str) -> str:
     clean = raw.strip()
     if _is_invalid_label(clean):
@@ -134,7 +137,7 @@ def _mask_short(raw: str) -> str:
         clean = clean.split("@", 1)[0]
     if _is_invalid_label(clean):
         return ""
-    if "***" in clean:
+    if _MASKED_SHORT_RE.match(clean):
         return clean
     if len(clean) == 1:
         return "*"
@@ -164,7 +167,9 @@ class AccountSwitchLedger:
         self._rule_change_timestamps: List[float] = []
         self._adaptive_anchors: Dict[str, Tuple[int, float]] = {}
         self._anchor_saved: Dict[str, Tuple[int, float]] = {}
+        self._hist_backfill_until_h: int = 0
         self._cockpit_cache: Dict[str, Tuple[Tuple[int, int], List[Tuple[float, str]]]] = {}
+        self._load_failed: bool = False
         self._load_own()
 
     @staticmethod
@@ -225,11 +230,29 @@ class AccountSwitchLedger:
     def _load_own(self) -> None:
         if self.ledger_path is None or not self.ledger_path.is_file():
             return
-        try:
-            data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return
+        data: Any = None
+        for attempt in range(3):
+            try:
+                raw_txt = self.ledger_path.read_text(encoding="utf-8-sig")
+                if not raw_txt.strip():
+                    return
+                data = json.loads(raw_txt)
+                if isinstance(data, dict):
+                    break
+                data = None
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                data = None
+            if attempt < 2:
+                time.sleep(0.02)
         if not isinstance(data, dict):
+            self._load_failed = True
+            if not self.read_only:
+                try:
+                    import shutil as _shutil
+                    backup = self.ledger_path.with_name(f"{self.ledger_path.name}.corrupt.{int(time.time())}")
+                    _shutil.copy2(self.ledger_path, backup)
+                except OSError:
+                    pass
             return
         events: List[Tuple[float, str]] = []
         raw_events = data.get("events")
@@ -486,7 +509,7 @@ class AccountSwitchLedger:
         active_hourly_accts.sort(key=lambda x: x[0])
         for _last_h, lbl in active_hourly_accts[-32:]:
             hmap = hourly_buckets[lbl]
-            trimmed_hourly[lbl] = {hk: hmap[hk] for hk in sorted(hmap.keys())[-336:]}
+            trimmed_hourly[lbl] = {hk: hmap[hk] for hk in sorted(hmap.keys())[-384:]}
         self._hourly_step_buckets = trimmed_hourly
 
         anchors: Dict[str, Tuple[int, float]] = {}
@@ -511,8 +534,11 @@ class AccountSwitchLedger:
             anchors = dict(sorted(anchors.items(), key=lambda kv: kv[1][1])[-32:])
         self._adaptive_anchors = anchors
         self._anchor_saved = dict(anchors)
+        raw_wf = self._parse_strict_int(data.get("hist_backfill_until_h"))
+        if raw_wf is not None and 262968 <= raw_wf <= 1139568:
+            self._hist_backfill_until_h = raw_wf
     def _save_own(self) -> None:
-        if self.read_only or self.ledger_path is None:
+        if self.read_only or self._load_failed or self.ledger_path is None:
             return
         tmp: Optional[Path] = None
         try:
@@ -558,7 +584,7 @@ class AccountSwitchLedger:
                 for _last_h, lbl in active_hourly[-32:]:
                     hmap = self._hourly_step_buckets[lbl]
                     acct_out: Dict[str, Any] = {}
-                    for hk in sorted(hmap.keys())[-336:]:
+                    for hk in sorted(hmap.keys())[-384:]:
                         rec = hmap[hk]
                         steps = max(0, min(500_000, int(rec.get("steps", 0))))
                         degraded = bool(rec.get("degraded", False))
@@ -609,6 +635,8 @@ class AccountSwitchLedger:
                     lbl: {"a": int(a_val), "ts": round(float(ts_val), 3)} for lbl, (a_val, ts_val) in keep_anchors
                 }
                 self._anchor_saved = dict(keep_anchors)
+            if 262968 <= self._hist_backfill_until_h <= 1139568:
+                out_obj["hist_backfill_until_h"] = int(self._hist_backfill_until_h)
             payload = json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n"
             tmp = self.ledger_path.with_name(f"{self.ledger_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
             tmp.write_text(payload, encoding="utf-8")
@@ -911,7 +939,7 @@ class AccountSwitchLedger:
                 return False
 
         cur_h = int(now // 3600)
-        min_valid_h = cur_h - 336
+        min_valid_h = cur_h - 384
         max_valid_h = cur_h + 1
         eff_deg_min = max(1, int(deg_min)) if deg_min is not None else _tier_deg_min(self.get_account_tier(lbl))
 
@@ -968,7 +996,7 @@ class AccountSwitchLedger:
         if isinstance(degraded_srcs, dict):
             for hk_raw, src_raw in degraded_srcs.items():
                 hk = self._parse_strict_int(hk_raw)
-                if hk is None or hk < min_valid_h or hk > max_valid_h:
+                if hk is None or not (262968 <= hk <= 1139568) or hk < min_valid_h or hk > max_valid_h:
                     continue
                 clean_srcs[hk] = _merge_deg_src(clean_srcs.get(hk, 0), src_raw)
 
@@ -998,7 +1026,7 @@ class AccountSwitchLedger:
                             "uc": max(prev_m["uc"], uc_v),
                         }
 
-        all_hks = set(clean_counts.keys()) | set(clean_deg.keys()) | set(clean_kinds.keys()) | set(clean_meta.keys())
+        all_hks = set(clean_counts.keys()) | set(clean_deg.keys()) | set(clean_kinds.keys()) | set(clean_meta.keys()) | set(clean_srcs.keys())
         if not all_hks:
             return False
 
@@ -1091,19 +1119,21 @@ class AccountSwitchLedger:
                     or dk_upgraded
                     or (new_has_meta and not prev_has_meta)
                     or (new_p3 - prev_p3) >= 25
+                    or (new_lt - prev_lt) >= 10
+                    or (new_uc - prev_uc) >= 500
                     or new_src != prev_src
                 ):
                     dirty = True
 
-        if not dirty:
+        if not pending_updates:
             return False
 
         hmap = self._hourly_step_buckets.setdefault(canon_key, {})
         hmap.update(pending_updates)
         for old_hk in [k for k in hmap if k < min_valid_h]:
             hmap.pop(old_hk, None)
-        if len(hmap) > 336:
-            for old_hk in sorted(hmap.keys())[:-336]:
+        if len(hmap) > 384:
+            for old_hk in sorted(hmap.keys())[:-384]:
                 hmap.pop(old_hk, None)
         while len(self._hourly_step_buckets) > 32:
             evict_candidates = [k for k in self._hourly_step_buckets if k != canon_key]
@@ -1114,8 +1144,111 @@ class AccountSwitchLedger:
                 key=lambda k: max(self._hourly_step_buckets[k].keys()) if self._hourly_step_buckets[k] else -1,
             )
             self._hourly_step_buckets.pop(oldest_acct, None)
-        self._save_own()
+        if dirty:
+            self._save_own()
+        return dirty
+
+    def get_hist_backfill_until_h(self) -> int:
+        return int(self._hist_backfill_until_h)
+
+    def set_hist_backfill_until_h(self, utc_hour: int, *, save: bool = True) -> bool:
+        if self.read_only or isinstance(utc_hour, bool):
+            return False
+        hk = self._parse_strict_int(utc_hour)
+        if hk is None or not (262968 <= hk <= 1139568):
+            return False
+        if hk <= self._hist_backfill_until_h:
+            return False
+        self._hist_backfill_until_h = hk
+        if save:
+            self._save_own()
         return True
+
+    def merge_settled_history_buckets(
+        self,
+        hist_map: Dict[str, Dict[int, Dict[str, Any]]],
+        settled_end_h: int,
+        now_ts: float,
+    ) -> bool:
+        """Batch-merge settled historical hourly buckets across all accounts into the ledger in a single save."""
+        if self.read_only or not isinstance(hist_map, dict) or not math.isfinite(now_ts):
+            return False
+        cur_h = int(now_ts // 3600)
+        min_valid_h = cur_h - 384
+        max_valid_h = min(cur_h + 1, int(settled_end_h))
+        any_changed = False
+        for raw_acct, hmap in hist_map.items():
+            lbl = _mask_short(str(raw_acct))
+            if not lbl or _is_invalid_label(lbl) or not isinstance(hmap, dict):
+                continue
+            canon_key = next((k for k in self._hourly_step_buckets if k.lower() == lbl.lower()), lbl)
+            eff_deg_min = _tier_deg_min(self.get_account_tier(lbl))
+            target = self._hourly_step_buckets.setdefault(canon_key, {})
+            for hk_raw, rec in hmap.items():
+                hk = self._parse_strict_int(hk_raw)
+                if hk is None or not (262968 <= hk <= 1139568) or hk < min_valid_h or hk > max_valid_h:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                steps = max(0, min(500_000, int(rec.get("steps", 0) or 0)))
+                dk = _normalize_degraded_kind(rec.get("dk", ""))
+                is_deg = bool(rec.get("degraded", False)) or (dk in _MAJOR_DEGRADED_KINDS)
+                if steps == 0 and not is_deg and not dk:
+                    continue
+                at_v = self._parse_strict_int(rec.get("degraded_24h_at")) if is_deg else None
+                if at_v is not None and not (1 <= at_v <= 500_000):
+                    at_v = None
+                src_v = _normalize_deg_src(rec.get("src", 0)) if is_deg else 0
+                m_v = max(0, min(500_000, int(rec.get("m", 0) or 0)))
+                sub_v = max(0, min(500_000, int(rec.get("sub", 0) or 0)))
+                lt_v = max(0, min(500_000, int(rec.get("lt", 0) or 0)))
+                p3_v = max(0, min(500_000, int(rec.get("p3", 0) or 0)))
+                uc_v = max(0, min(500_000_000, int(rec.get("uc", 0) or 0)))
+                prev = target.get(hk)
+                if prev is None:
+                    target[hk] = {
+                        "steps": steps,
+                        "degraded": is_deg,
+                        "degraded_24h_at": at_v,
+                        "dk": _merge_degraded_kind("", dk, is_deg),
+                        "m": m_v,
+                        "sub": sub_v,
+                        "lt": lt_v,
+                        "p3": p3_v,
+                        "uc": uc_v,
+                        "src": src_v,
+                    }
+                    any_changed = True
+                else:
+                    m_deg = bool(prev.get("degraded", False)) or is_deg
+                    merged = {
+                        "steps": max(int(prev.get("steps", 0) or 0), steps),
+                        "degraded": m_deg,
+                        "degraded_24h_at": self._pick_preferred_deg_at(
+                            prev.get("degraded_24h_at"), at_v, eff_deg_min
+                        ) if m_deg else None,
+                        "dk": _merge_degraded_kind(str(prev.get("dk", "")), dk, m_deg),
+                        "m": max(int(prev.get("m", 0) or 0), m_v),
+                        "sub": max(int(prev.get("sub", 0) or 0), sub_v),
+                        "lt": max(int(prev.get("lt", 0) or 0), lt_v),
+                        "p3": max(int(prev.get("p3", 0) or 0), p3_v),
+                        "uc": max(int(prev.get("uc", 0) or 0), uc_v),
+                        "src": _merge_deg_src(prev.get("src", 0), src_v) if m_deg else 0,
+                    }
+                    if merged != prev:
+                        target[hk] = merged
+                        any_changed = True
+            for old_hk in [k for k in target if k < min_valid_h]:
+                target.pop(old_hk, None)
+            if len(target) > 384:
+                for old_hk in sorted(target.keys())[:-384]:
+                    target.pop(old_hk, None)
+        if 262968 <= int(settled_end_h) <= 1139568 and int(settled_end_h) > self._hist_backfill_until_h:
+            self._hist_backfill_until_h = int(settled_end_h)
+            any_changed = True
+        if any_changed:
+            self._save_own()
+        return any_changed
 
     def get_adaptive_anchor(self, short_label: str) -> Optional[Tuple[int, float]]:
         """Return the persisted v3 ``(anchor_alert, anchor_ts)`` for a masked account, if any."""
@@ -1124,12 +1257,17 @@ class AccountSwitchLedger:
             return None
         return self._adaptive_anchors.get(lbl.lower())
 
-    def set_adaptive_anchor(self, short_label: str, anchor_alert: int, now_ts: float) -> bool:
-        """Update the v3 anchor in memory (also when read_only); persist when it moved >=100 steps or >=1h.
-
-        Callers must NOT call this while ``rate_limited_hold`` is set, so the daily anti-drop floor keeps
-        compounding from the original anchor instead of ratcheting down on every poll.
-        """
+    def set_adaptive_anchor(
+        self,
+        short_label: str,
+        anchor_alert: int,
+        now_ts: float,
+        *,
+        rate_limited_hold: bool = False,
+    ) -> bool:
+        """Update the v3 anchor; refuses updates while ``rate_limited_hold`` or ``read_only`` is active."""
+        if self.read_only or rate_limited_hold:
+            return False
         lbl = _mask_short(short_label)
         if not lbl or _is_invalid_label(lbl) or isinstance(anchor_alert, bool) or isinstance(now_ts, bool):
             return False
@@ -1143,9 +1281,8 @@ class AccountSwitchLedger:
         key = lbl.lower()
         prev = self._adaptive_anchors.get(key)
         saved = self._anchor_saved.get(key)
-        ref = saved if saved is not None else prev
-        # Never bump in-memory anchor timestamp on every 2.5s poll unless moved >=100 steps or >=1h elapsed
-        if ref is not None and abs(ref[0] - a_val) < 100 and (ts_val - ref[1]) < 3600.0:
+        ref = prev if prev is not None else saved
+        if ref is not None and abs(ref[0] - a_val) < 50 and (ts_val - ref[1]) < 3600.0:
             return False
         self._adaptive_anchors[key] = (a_val, ts_val)
         if len(self._adaptive_anchors) > 32:
@@ -1156,8 +1293,6 @@ class AccountSwitchLedger:
             )
             if oldest is not None:
                 self._adaptive_anchors.pop(oldest, None)
-        if self.read_only:
-            return False
         self._save_own()
         return True
 
@@ -1173,9 +1308,12 @@ class AccountSwitchLedger:
         lbl = _mask_short(short_label)
         if not lbl or _is_invalid_label(lbl):
             return
-        # Prune entries older than 10 days (covers 7d history range + 48h lookback anchor)
+        # Prune entries older than 10 days while keeping the latest pre-cutoff anchor so steady accounts never lose origin
         cutoff = now_ts - 10 * 86400
+        pre_cutoff = [ev for ev in self._own_events if ev[0] < cutoff]
         self._own_events = [(ts, lab) for ts, lab in self._own_events if ts >= cutoff]
+        if not self._own_events and pre_cutoff:
+            self._own_events.append(max(pre_cutoff, key=lambda x: x[0]))
         if self._own_events and self._own_events[-1][1].lower() == lbl.lower():
             return
         # If Cockpit already recorded a switch to this exact account within the last 180s
@@ -1266,8 +1404,14 @@ class AccountSwitchLedger:
 
     def get_timeline(self, since_ts: float) -> List[Tuple[float, str]]:
         """Return deduplicated, chronological (timestamp, masked_label) switch transitions."""
-        lookback = since_ts - 48 * 3600
-        raw = [ev for ev in self._own_events if ev[0] >= lookback]
+        lookback = max(0.0, since_ts - 48 * 3600)
+        raw: List[Tuple[float, str]] = []
+        # Carry-forward anchor: keep latest own event strictly before `lookback` so long-steady accounts
+        # switching after >72h never attribute the old account's 24h load to the incoming account.
+        pre_evs = [ev for ev in self._own_events if ev[0] < lookback]
+        if pre_evs:
+            raw.append(max(pre_evs, key=lambda x: x[0]))
+        raw.extend(ev for ev in self._own_events if ev[0] >= lookback)
         raw.extend(self._read_cockpit_switches(lookback))
         raw.sort(key=lambda x: x[0])
 
@@ -1327,8 +1471,8 @@ class AccountSwitchLedger:
             if (_times_cache is not None and len(_times_cache) == len(timeline))
             else [t for t, _ in timeline]
         )
-        # Allow a tiny 2s grace margin for clock jitter between switch log and transcript write
-        idx = bisect.bisect_right(times, step_ts + 2.0) - 1
+        # Exact timestamp lookup (no +2.0s shift, avoiding attributing pre-switch 429/503 to incoming account)
+        idx = bisect.bisect_right(times, step_ts) - 1
         if idx >= 0:
             return timeline[idx][1]
         # Before the very first recorded entry: if only one account appears in the timeline, attribute to it
@@ -1359,7 +1503,7 @@ class AccountSwitchLedger:
         bisect_right = bisect.bisect_right
 
         def _matches(ev_ts: float) -> bool:
-            idx = bisect_right(times, ev_ts + 2.0) - 1
+            idx = bisect_right(times, ev_ts) - 1
             if idx >= 0:
                 return labels_low[idx] == target_low
             return single_before_match

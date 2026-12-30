@@ -167,10 +167,12 @@ pub fn compute_robust_conv_tps(
 
     let mut rev_samples = [TpsStepSample::default(); ROBUST_TPS_LOOKBACK_STEPS];
     let mut collected = 0usize;
+    let mut scanned = 0usize;
     for i in (0..n).rev() {
-        if collected >= ROBUST_TPS_LOOKBACK_STEPS {
+        if collected >= ROBUST_TPS_LOOKBACK_STEPS || scanned >= ROBUST_TPS_LOOKBACK_STEPS {
             break;
         }
+        scanned += 1;
         let g_opt = aligned[i];
         let gm = g_opt.map_or("", |g| clean_model_hint(&g.model_label));
         let sm = step_model_at(i);
@@ -184,8 +186,8 @@ pub fn compute_robust_conv_tps(
             } else if g_fam != target_fam {
                 break;
             }
-        } else if any_explicit_model && !target_fam.is_empty() {
-            // Unlabeled historical step in a labeled stream must NOT inherit the latest model's family
+        } else if any_explicit_model {
+            // Unlabeled step in a labeled stream must NOT inherit another model's family (before or after target_fam)
             continue;
         }
 
@@ -233,7 +235,7 @@ struct EvalWindowRow {
     is_low_tps: bool,
     is_severe_tps: bool,
     is_extreme_ttft: bool,
-    has_clean_tps: bool,
+    is_long_clean_tps: bool,
 }
 
 /// Evaluate up to the latest 5 aligned `(step, gen)` pairs using per-model speed thresholds &
@@ -288,9 +290,8 @@ pub fn evaluate_conv_speed_window(
             cfg_slow_ttft,
             enum_map,
         );
-        let is_low_tps = g.output_tokens >= 500
-            && g.streaming_sec.map_or(true, |s| s >= 1.5)
-            && eff_tps.is_some_and(|t| t < ev.slow_tps_th);
+        let is_long_stream = g.output_tokens >= 500 && g.streaming_sec.map_or(true, |s| s >= 1.5);
+        let is_low_tps = is_long_stream && eff_tps.is_some_and(|t| t < ev.slow_tps_th);
         let is_severe_tps = is_low_tps && eff_tps.is_some_and(|t| t < ev.slow_tps_th * 0.75);
         let media_mb = (mb as f64) / (1024.0 * 1024.0);
         let media_grace = (((mc.max(0) as f64) * 3.0) + media_mb * 10.0).min(120.0);
@@ -307,7 +308,7 @@ pub fn evaluate_conv_speed_window(
             is_low_tps,
             is_severe_tps,
             is_extreme_ttft,
-            has_clean_tps: eff_tps.is_some(),
+            is_long_clean_tps: is_long_stream && eff_tps.is_some(),
         });
     }
 
@@ -349,11 +350,12 @@ pub fn evaluate_conv_speed_window(
         );
     }
 
-    // Anti-whitewash guard: do not let a trailing burst/tool-call step without clean TPS erase sustained low-TPS
+    // Anti-whitewash guard: only a genuine long-stream clean TPS (>=500 tok, >=1.5s) can clear sustained low-TPS;
+    // short burst/tool-call steps (e.g. 80 tok / 1s) must never whitewash 5 consecutive slow long streams.
     let mut eff_measured = measured.clone();
     let mut trailing_unverified_tps = false;
     while let Some(tail) = eff_measured.last() {
-        if tail.status == "ok" && !tail.has_clean_tps {
+        if tail.status == "ok" && !tail.is_long_clean_tps {
             trailing_unverified_tps = true;
             eff_measured.pop();
         } else {
@@ -497,9 +499,8 @@ pub fn annotate_log_events_with_conversations(
                             || etxt_low.contains("timed out")
                         {
                             0
-                        } else if etxt.trim().is_empty() {
-                            1
                         } else {
+                            // Empty or unrelated ERROR_MESSAGE must not upgrade an unverified timeout into InferenceServer
                             2
                         }
                     }
@@ -543,6 +544,7 @@ pub fn annotate_log_events_with_conversations(
         }
 
         let stage1_matched = best_src.is_some() && best_key.is_some_and(|(r, _, _)| r < 2);
+        let mut stage2_matched = false;
         // Stage 2: Fallback USER_INPUT snapshot match (ev.timestamp - dur_sec ±20s) for >=60s timeouts
         if (best_src.is_none() || best_key.is_some_and(|(r, _, _)| r >= 2))
             && ev.category == "timeout"
@@ -572,6 +574,7 @@ pub fn annotate_log_events_with_conversations(
                         best_snap_mc = u_mc;
                         best_snap_mb = u_mb;
                         best_snap_ctx = u_ctx;
+                        stage2_matched = true;
                     }
                 }
             }
@@ -614,7 +617,11 @@ pub fn annotate_log_events_with_conversations(
                 }
             }
 
+            // Require credible binding (Stage 1 keyword match or Stage 2 USER_INPUT start-time match)
+            // before downgrading a verified InferenceServer timeout into heavy_media_timeout.
+            let credible_media_binding = stage1_matched || stage2_matched;
             let is_heavy_media_to = ev.category == "timeout"
+                && credible_media_binding
                 && (best_snap_mb >= 5 * 1024 * 1024
                     || best_snap_mc >= 10
                     || (best_snap_ctx >= 400_000 && best_snap_mb >= 2 * 1024 * 1024));
@@ -627,8 +634,8 @@ pub fn annotate_log_events_with_conversations(
                 } else {
                     format!(" ({dur_short})")
                 };
-                let media_part = format!(" [图{}({})]", best_snap_mc, format_media_size(best_snap_mb));
-                ev.summary = format!("{hm_prefix}多图上传超时{dur_part} · {tag}{media_part}");
+                let media_part = format!(" [附件{}项({})]", best_snap_mc, format_media_size(best_snap_mb));
+                ev.summary = format!("{hm_prefix}多模态上传超时{dur_part} · {tag}{media_part}");
                 ev.is_heavy_media_timeout = true;
                 ev.timeout_kind = TimeoutKind::HeavyMedia as u8;
             } else {
@@ -1429,14 +1436,27 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         };
 
         let is_same_target_model = |ms: &ModelPerfStats| -> bool {
-            if !target_t2_key.is_empty() && !ms.model_key.is_empty() {
-                return ms.model_key == target_t2_key;
-            }
-            if ms.model == target_t2_model {
+            if ms.model == target_t2_model && ms.model != "未知模型" {
                 return true;
             }
+            if !target_t2_key.is_empty() && !ms.model_key.is_empty() {
+                if ms.model_key == target_t2_key {
+                    return true;
+                }
+                let a = ms.model_key.strip_prefix("gemini-").unwrap_or(&ms.model_key);
+                let b = target_t2_key.strip_prefix("gemini-").unwrap_or(&target_t2_key);
+                if !a.is_empty() && a == b {
+                    return true;
+                }
+            }
             if !target_t2_key.is_empty() {
-                return normalize_model_compare_key(&ms.model, inp.enum_map) == target_t2_key;
+                let mk = normalize_model_compare_key(&ms.model, inp.enum_map);
+                if mk == target_t2_key {
+                    return true;
+                }
+                let a = mk.strip_prefix("gemini-").unwrap_or(&mk);
+                let b = target_t2_key.strip_prefix("gemini-").unwrap_or(&target_t2_key);
+                return !a.is_empty() && a == b;
             }
             false
         };
@@ -2086,7 +2106,7 @@ mod tests {
         assert!(evs[0].is_heavy_media_timeout);
         assert_eq!(evs[0].culprit_cid, "abcdef123456");
         assert_eq!(evs[0].model, "Neon XHigh");
-        assert!(evs[0].summary.contains("多图上传超时"));
+        assert!(evs[0].summary.contains("多模态上传超时"));
         assert!(evs[0].summary.contains("测试多图上传排查对话"));
     }
 
@@ -2142,5 +2162,50 @@ mod tests {
             evaluate_conv_speed_window(&steps, &aligned, 512_000, 40.0, 45.0, None);
         assert_eq!(st, "slow");
         assert!(sustained);
+    }
+
+    #[test]
+    fn v812_short_step_cannot_whitewash_slow_tps_and_empty_error_msg_no_upgrade() {
+        // 1. Two sustained slow steps followed by a tiny short-output fast blip (<500 tok / <1.5s)
+        //    must NOT whitewash `sustained_slow`!
+        let steps = vec![
+            StepRecord { model: "gemini-4-neon-xhigh".into(), total_tokens: 100_000, ..Default::default() },
+            StepRecord { model: "gemini-4-neon-xhigh".into(), total_tokens: 101_000, ..Default::default() },
+            StepRecord { model: "gemini-4-neon-xhigh".into(), total_tokens: 102_000, ..Default::default() },
+        ];
+        let g0 = GenMetrics { output_tokens: 700, streaming_sec: Some(25.0), tps: Some(28.0), ttft_sec: Some(5.0), model_label: "gemini-4-neon-xhigh".into(), ..Default::default() };
+        let g1 = GenMetrics { output_tokens: 700, streaming_sec: Some(28.0), tps: Some(25.0), ttft_sec: Some(5.0), model_label: "gemini-4-neon-xhigh".into(), ..Default::default() };
+        let g2_tiny = GenMetrics { output_tokens: 120, streaming_sec: Some(0.6), tps: Some(200.0), ttft_sec: Some(2.0), model_label: "gemini-4-neon-xhigh".into(), ..Default::default() };
+        let aligned = vec![Some(&g0), Some(&g1), Some(&g2_tiny)];
+        let (st, sustained, _, _, _, _) =
+            evaluate_conv_speed_window(&steps, &aligned, 512_000, 40.0, 45.0, None);
+        assert_eq!(st, "slow");
+        assert!(sustained, "short fast step (<500 tok / <1.5s) must not whitewash sustained slow TPS");
+
+        // 2. Stage 1 empty ERROR_MESSAGE preview must NOT upgrade an unverified timeout into
+        //    InferenceServer and must NOT downgrade it into heavy_media_timeout
+        let mut evs = vec![LogEvent {
+            timestamp: 2000.0,
+            category: "timeout".to_string(),
+            summary: "stream timeout".to_string(),
+            duration_sec: Some(90.0),
+            event_key: "to_empty_err".to_string(),
+            timeout_kind: TimeoutKind::UnverifiedSource as u8,
+            ..Default::default()
+        }];
+        let sources = vec![ConvErrorMatchSource {
+            cid: "c_empty_123456".to_string(),
+            title: "空报错测试".to_string(),
+            is_subagent: false,
+            model: "gemini-4-neon-xhigh".to_string(),
+            step_models: vec![(1900.0, "gemini-4-neon-xhigh".to_string())],
+            error_events: vec![(1999.0, String::new(), 12, 8 * 1024 * 1024, 200_000)],
+            user_input_snaps: vec![],
+        }];
+        let tailer = LanguageServerLogTailer::new(PathBuf::from("nonexistent_test_empty.log"));
+        annotate_log_events_with_conversations(&mut evs, &sources, &tailer, 0.0, None, None);
+        assert_eq!(evs[0].timeout_kind, TimeoutKind::UnverifiedSource as u8);
+        assert!(!evs[0].is_stage1_bound);
+        assert!(!evs[0].is_heavy_media_timeout);
     }
 }

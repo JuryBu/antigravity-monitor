@@ -295,6 +295,25 @@ impl UpdateManager {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        if remote_ver.is_empty() {
+            let res = UpdateCheckResult {
+                checked_at: now,
+                local_version: local_ver,
+                remote_version: String::new(),
+                has_update: false,
+                summary: String::new(),
+                released_at: String::new(),
+                repo: self.repo.clone(),
+                branch: self.branch.clone(),
+                install_mode: mode,
+                error: "检查更新失败: 远端 version.json 缺少版本号".to_string(),
+                is_manual,
+            };
+            if let Ok(mut guard) = self.last_result.lock() {
+                *guard = Some(res.clone());
+            }
+            return res;
+        }
         let summary = obj
             .get("summary")
             .and_then(|v| v.as_str())
@@ -311,12 +330,8 @@ impl UpdateManager {
 
         let res = UpdateCheckResult {
             checked_at: now,
-            local_version: local_ver.clone(),
-            remote_version: if remote_ver.is_empty() {
-                local_ver
-            } else {
-                remote_ver
-            },
+            local_version: local_ver,
+            remote_version: remote_ver,
             has_update,
             summary,
             released_at,

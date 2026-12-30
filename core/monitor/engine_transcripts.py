@@ -33,11 +33,15 @@ from core.monitor.constants import (
     _FAST_STEP_IDX_RE,
 )
 from core.monitor.formatting import (
+    MEDIA_CAT_AUDIO,
+    MEDIA_CAT_IMAGE,
+    MEDIA_CAT_VIDEO,
     _clean_model_hint,
     _compute_freshness_zone,
     _format_freshness_invalid_reason,
     _is_light_immune_model,
     _open_localhost_url,
+    classify_media_category,
     compute_large_ctx_ttft_allowance,
     compute_weighted_avg_tps,
     format_model_name,
@@ -584,6 +588,10 @@ class TranscriptAndHistoryMixin:
             latest_cache_reason=latest.reason,
             active_media_count=latest.active_media_count,
             active_media_bytes=latest.active_media_bytes,
+            active_media_images=latest.active_media_images,
+            active_media_videos=latest.active_media_videos,
+            active_media_audios=latest.active_media_audios,
+            active_media_docs=latest.active_media_docs,
             tail_consec_hits_after_abnormal=tail_hits_after_abn,
             last_abnormal_ts=last_abn_ts,
             scoped_wasted_cold_tokens=scoped_wasted_cold,
@@ -933,6 +941,36 @@ class TranscriptAndHistoryMixin:
                 cut = pos
         return head[:cut]
 
+    def _effective_hist_cutoff(self, now: float, today_start: float) -> float:
+        """Incremental historical scan cutoff backed by persisted ledger hourly buckets (1:1 Rust engine.rs)."""
+        full_15d = min(today_start, now - 86400.0) - 15 * 86400.0
+        settled_end_h = int(math.floor((now - 86400.0) / 3600.0))
+        overlap_h = 26
+        wf = (
+            int(self._ledger.get_hist_backfill_until_h())
+            if hasattr(self._ledger, "get_hist_backfill_until_h")
+            else 0
+        )
+        if wf > 0 and wf <= settled_end_h + 24 and (settled_end_h - wf) <= 14 * 24:
+            inc_h = min(wf, settled_end_h) - overlap_h
+            return max(full_15d, float(inc_h) * 3600.0)
+        if self.read_only and hasattr(self._ledger, "get_all_hourly_step_buckets"):
+            all_b = self._ledger.get_all_hourly_step_buckets()
+            total_b = 0
+            min_h = 10**12
+            max_h = -10**12
+            for hmap in all_b.values():
+                for hk in hmap.keys():
+                    total_b += 1
+                    if hk < min_h:
+                        min_h = hk
+                    if hk > max_h:
+                        max_h = hk
+            if total_b >= 48 and (max_h - min_h) >= 72 and (settled_end_h - max_h) <= 72:
+                inc_h = min(max_h, settled_end_h) - overlap_h
+                return max(full_15d, float(inc_h) * 3600.0)
+        return full_15d
+
     def _get_cached_history_daily_profiles(
         self,
         now: float,
@@ -942,7 +980,8 @@ class TranscriptAndHistoryMixin:
         fallback_label: str = "",
     ) -> Dict[str, Dict[str, Dict[str, Any]]]:
         """Low-frequency (10m TTL) read-only scan of historical per-account hourly & daily step profiles."""
-        hist_cutoff = min(today_start, now - 86400.0) - 15 * 86400.0
+        hist_cutoff = self._effective_hist_cutoff(now, today_start)
+        hist_cutoff_h = int(hist_cutoff // 3600)
         settled_end_h = int(math.floor((now - 86400.0) / 3600.0))
         upper_hist_ts = max(today_start, float(settled_end_h) * 3600.0)
         hist_rules = self._observe_and_get_rule_timestamps(now, since_ts=hist_cutoff)
@@ -960,11 +999,14 @@ class TranscriptAndHistoryMixin:
             idle_sec,
             min_cache_tok,
         )
+        prev_cut_h = getattr(self, "_hist_cutoff_h_cached", None)
         if (
             self._hist_daily_profiles_cache_key == cache_key
+            and (prev_cut_h is None or prev_cut_h <= hist_cutoff_h)
             and 0.0 <= (now - self._hist_daily_profiles_cache_ts) < 600.0
         ):
             return self._hist_daily_profiles_cache
+        self._hist_cutoff_h_cached = hist_cutoff_h
 
         profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         hist_hourly: Dict[str, Dict[int, Dict[str, Any]]] = {}
@@ -1481,14 +1523,55 @@ class TranscriptAndHistoryMixin:
             min_ts: float = state["min_step_ts"]
             max_ts: float = state["max_step_ts"]
             last_ctx: int = state["last_known_ctx"]
-            act_media: List[Tuple[int, str, int]] = state["active_media"]
+            act_media: List[Tuple[int, str, int, int]] = state["active_media"]
             act_media_keys: set[Tuple[int, str]] = state["active_media_keys"]
             act_media_bytes: int = state["active_media_bytes_total"]
             last_err_ts: float = state["last_error_ts"]
             last_u_si: Optional[int] = state["last_user_si"]
             last_human_u_ts: float = float(state.get("last_user_input_ts", 0.0) or 0.0)
-            media_stat_floor: float = float(state.get("media_stat_floor", 0.0) or 0.0)
             did_revert = False
+
+            def _canon_media_key(raw_uri: str) -> str:
+                u = str(raw_uri or "").strip()
+                if u.lower().startswith("file:"):
+                    try:
+                        parsed_u = urllib.parse.urlparse(u)
+                        if parsed_u.netloc in ("", "localhost"):
+                            p = urllib.parse.unquote(parsed_u.path or "")
+                            if len(p) >= 3 and p[0] == "/" and p[2] == ":":
+                                p = p[1:]
+                            u = p
+                    except ValueError:
+                        pass
+                u = u.replace("\\", "/")
+                return u.lower() if os.name == "nt" else u
+
+            def _compute_media_totals() -> Tuple[int, int, int, int, int, int]:
+                if not act_media:
+                    return 0, 0, 0, 0, 0, 0
+                seen: Dict[str, Tuple[int, int]] = {}
+                for item_m in act_media:
+                    if len(item_m) >= 4:
+                        _si, ckey, cat, sz = item_m[0], item_m[1], item_m[2], item_m[3]
+                    else:
+                        _si, ckey, sz = item_m[0], item_m[1], item_m[2]
+                        cat = classify_media_category("", ckey)
+                    prev = seen.get(ckey)
+                    if prev is None or sz > prev[1]:
+                        seen[ckey] = (cat, sz)
+                tot_b = 0
+                img = vid = aud = doc = 0
+                for cat, sz in seen.values():
+                    tot_b += sz
+                    if cat == MEDIA_CAT_IMAGE:
+                        img += 1
+                    elif cat == MEDIA_CAT_VIDEO:
+                        vid += 1
+                    elif cat == MEDIA_CAT_AUDIO:
+                        aud += 1
+                    else:
+                        doc += 1
+                return len(seen), tot_b, img, vid, aud, doc
 
             def _append_media_items(m_step_idx: int, media_list: Any) -> None:
                 nonlocal act_media_bytes
@@ -1500,38 +1583,51 @@ class TranscriptAndHistoryMixin:
                     uri = str(m_item.get("uri", "") or "").strip()
                     if not uri:
                         continue
-                    mkey = (m_step_idx, uri)
+                    canon = _canon_media_key(uri)
+                    mkey = (m_step_idx, canon)
                     if mkey in act_media_keys:
                         continue
                     act_media_keys.add(mkey)
+                    mime = str(m_item.get("mime_type") or m_item.get("mimeType") or "")
+                    cat = classify_media_category(mime, uri)
                     sz = self._get_local_media_size_cached(uri)
-                    act_media.append((m_step_idx, uri, sz))
-                    act_media_bytes += sz
+                    act_media.append((m_step_idx, canon, cat, sz))
+                    if len(act_media) > 256:
+                        oldest_idx = min(range(len(act_media)), key=lambda i: (act_media[i][0], act_media[i][1]))
+                        old_m = act_media.pop(oldest_idx)
+                        act_media_keys.discard((old_m[0], old_m[1]))
+                act_media_bytes = _compute_media_totals()[1]
 
             for raw_line in raw_lines:
                 if not raw_line:
                     continue
-                if not has_u and b'"USER_EXPLICIT"' in raw_line:
+                head_prefix = raw_line[:512]
+                if not has_u and b'"USER_EXPLICIT"' in head_prefix:
                     has_u = True
                 if not has_sub and (
-                    b'"SUBAGENT"' in raw_line
-                    or b'"SWARM"' in raw_line
-                    or b"[swarm]" in raw_line
-                    or b'"source":"AGENT"' in raw_line
-                    or b'"source": "AGENT"' in raw_line
-                    or (b'"SYSTEM_MESSAGE"' in raw_line and b"[Message] timestamp=" in raw_line)
+                    b'"SUBAGENT"' in head_prefix
+                    or b'"SWARM"' in head_prefix
+                    or b"[swarm]" in head_prefix
+                    or b'"source":"AGENT"' in head_prefix
+                    or b'"source": "AGENT"' in head_prefix
+                    or (b'"SYSTEM_MESSAGE"' in head_prefix and b"[Message] timestamp=" in raw_line[:1024])
                 ):
                     has_sub = True
 
-                has_pr = b'"PLANNER_RESPONSE"' in raw_line
-                if b'"ERROR_MESSAGE"' in raw_line:
+                has_pr = (
+                    b'"type":"PLANNER_RESPONSE"' in head_prefix
+                    or b'"type": "PLANNER_RESPONSE"' in head_prefix
+                    or (b'"type"' not in head_prefix and b'"PLANNER_RESPONSE"' in raw_line)
+                )
+                if not has_pr and b'"ERROR_MESSAGE"' in head_prefix:
                     try:
                         err_obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                         if isinstance(err_obj, dict) and err_obj.get("type") == "ERROR_MESSAGE":
                             ets = parse_iso_timestamp(str(err_obj.get("created_at", "") or ""))
                             if ets is not None:
                                 ec = str(err_obj.get("content", "") or "")[:160].lower()
-                                error_l.append((ets, ec, len(act_media), act_media_bytes, last_ctx))
+                                m_cnt_e, m_bytes_e, *_ = _compute_media_totals()
+                                error_l.append((ets, ec, m_cnt_e, m_bytes_e, last_ctx))
                                 if ets > last_err_ts:
                                     last_err_ts = ets
                             else:
@@ -1540,7 +1636,7 @@ class TranscriptAndHistoryMixin:
                     except (ValueError, TypeError):
                         pass
 
-                if not has_pr and b'"CHECKPOINT"' in raw_line:
+                if not has_pr and b'"CHECKPOINT"' in head_prefix:
                     try:
                         chk_obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                         if isinstance(chk_obj, dict) and chk_obj.get("type") == "CHECKPOINT":
@@ -1557,7 +1653,7 @@ class TranscriptAndHistoryMixin:
                     except (ValueError, TypeError):
                         pass
 
-                if not has_pr and b'"USER_INPUT"' in raw_line:
+                if not has_pr and b'"USER_INPUT"' in head_prefix:
                     try:
                         u_obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                     except (ValueError, TypeError):
@@ -1592,7 +1688,7 @@ class TranscriptAndHistoryMixin:
                                 max_ts = u_ts
                             act_media = [m for m in act_media if m[0] < u_si]
                             act_media_keys = {(m[0], m[1]) for m in act_media}
-                            act_media_bytes = sum(m[2] for m in act_media)
+                            act_media_bytes = _compute_media_totals()[1]
                             prev_ctx = 0
                             for prev_r in reversed(parsed_l):
                                 p_si = prev_r.step_index if isinstance(prev_r, _RawStepSlot) else prev_r.get("step_index")
@@ -1614,32 +1710,60 @@ class TranscriptAndHistoryMixin:
                             last_err_ts = 0.0
                         if isinstance(u_si, int) and not is_ooo_user_entry:
                             last_u_si = u_si
-                        allow_m_stat = (media_stat_floor <= 0.0) or (u_ts is None) or (u_ts >= media_stat_floor)
-                        if u_obj.get("media") and not is_ooo_user_entry and allow_m_stat:
+                        if u_obj.get("media") and not is_ooo_user_entry:
                             _append_media_items(int(u_si) if isinstance(u_si, int) else (seen_pi or 0), u_obj.get("media"))
                         if u_ts is not None and not is_ooo_user_entry:
-                            u_snaps_l.append((u_ts, len(act_media), act_media_bytes, last_ctx))
+                            m_cnt_u, m_bytes_u, *_ = _compute_media_totals()
+                            u_snaps_l.append((u_ts, m_cnt_u, m_bytes_u, last_ctx))
                             if _is_real_human_user_input(raw_line) and u_ts > last_human_u_ts:
                                 last_human_u_ts = u_ts
                         continue
 
                 if not has_pr:
-                    # Skip explicit non-media/non-user types (e.g. 25MB TOOL_RESULT / VIEW_FILE lines)
-                    # before calling json.loads so giant tool outputs never spike RAM.
-                    if b'"media"' in raw_line and len(raw_line) <= 262144:
-                        head_t = raw_line[:256]
-                        if b'"type"' in head_t and (
-                            b'"TOOL_RESULT"' in head_t
-                            or b'"TOOL_CALL"' in head_t
-                            or b'"VIEW_FILE"' in head_t
-                            or b'"COMMAND_STATUS"' in head_t
-                            or b'"THINKING"' in head_t
-                        ):
+                    # Allow GENERIC / MEDIA / ATTACHMENT / untyped lines carrying top-level "media";
+                    # skip RUN_COMMAND / TOOL_RESULT / VIEW_FILE / COMMAND_STATUS / THINKING etc.
+                    if b'"media"' in raw_line:
+                        head_t = raw_line[:384]
+                        is_allowed_media_type = (
+                            b'"type":"GENERIC"' in head_t
+                            or b'"type": "GENERIC"' in head_t
+                            or b'"type":"MEDIA"' in head_t
+                            or b'"type": "MEDIA"' in head_t
+                            or b'"type":"ATTACHMENT"' in head_t
+                            or b'"type": "ATTACHMENT"' in head_t
+                            or b'"type"' not in head_t
+                        )
+                        if not is_allowed_media_type:
                             continue
-                        try:
-                            m_obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                        except (ValueError, TypeError):
-                            continue
+                        m_obj: Optional[Dict[str, Any]] = None
+                        if len(raw_line) <= 262144:
+                            try:
+                                loaded = json.loads(raw_line.decode("utf-8", errors="replace"))
+                                if isinstance(loaded, dict):
+                                    m_obj = loaded
+                            except (ValueError, TypeError):
+                                m_obj = None
+                        else:
+                            # Oversized GENERIC line (>256 KiB): extract trailing "media":[...] without giant DOM
+                            tail_chunk = raw_line[-16384:]
+                            m_pos = tail_chunk.rfind(b'"media"')
+                            if m_pos >= 0:
+                                br_pos = tail_chunk.find(b"[", m_pos)
+                                end_pos = tail_chunk.rfind(b"]")
+                                if br_pos >= 0 and end_pos > br_pos:
+                                    try:
+                                        med_arr = json.loads(tail_chunk[br_pos : end_pos + 1].decode("utf-8", errors="replace"))
+                                        if isinstance(med_arr, list):
+                                            h_str = head_t.decode("utf-8", errors="replace")
+                                            m_si_m = _FAST_STEP_IDX_RE.search(h_str)
+                                            m_ts_m = _FAST_CREATED_AT_RE.search(h_str)
+                                            m_obj = {
+                                                "step_index": int(m_si_m.group(1)) if m_si_m else None,
+                                                "created_at": m_ts_m.group(1) if m_ts_m else "",
+                                                "media": med_arr,
+                                            }
+                                    except (ValueError, TypeError):
+                                        m_obj = None
                         if isinstance(m_obj, dict) and m_obj.get("media"):
                             m_si = m_obj.get("step_index")
                             m_ts = parse_iso_timestamp(str(m_obj.get("created_at", "") or ""))
@@ -1651,9 +1775,7 @@ class TranscriptAndHistoryMixin:
                                 and max_ts > 0.0
                                 and m_ts < max_ts - 5.0
                             )
-                            if not is_ooo_media and (
-                                media_stat_floor <= 0.0 or m_ts is None or m_ts >= media_stat_floor
-                            ):
+                            if not is_ooo_media:
                                 _append_media_items(int(m_si) if isinstance(m_si, int) else (seen_pi or 0), m_obj.get("media"))
                     continue
 
@@ -1751,7 +1873,7 @@ class TranscriptAndHistoryMixin:
                                 max_ts = ts
                             act_media = [m for m in act_media if m[0] < raw_si]
                             act_media_keys = {(m[0], m[1]) for m in act_media}
-                            act_media_bytes = sum(m[2] for m in act_media)
+                            act_media_bytes = _compute_media_totals()[1]
                     elif seen_pi is None or (raw_si > seen_pi and ts >= max_ts - 60.0):
                         seen_pi = raw_si
                         if ts > max_ts:
@@ -1759,12 +1881,21 @@ class TranscriptAndHistoryMixin:
                 elif ts > max_ts:
                     max_ts = ts
 
+                is_ooo_planner = (
+                    isinstance(raw_si, int)
+                    and seen_pi is not None
+                    and raw_si < seen_pi
+                    and max_ts > 0.0
+                    and ts > 0.0
+                    and ts < max_ts - 5.0
+                )
                 if ts > 0.0:
                     if min_ts <= 0.0 or ts < min_ts:
                         min_ts = ts
                     if ts > max_ts:
                         max_ts = ts
-                last_ctx = tot_tok
+                m_cnt_p, m_bytes_p, m_img_p, m_vid_p, m_aud_p, m_doc_p = _compute_media_totals()
+                act_media_bytes = m_bytes_p
                 parsed_l.append(
                     _RawStepSlot(
                         step_index=raw_si if raw_si is not None else len(parsed_l),
@@ -1773,17 +1904,23 @@ class TranscriptAndHistoryMixin:
                         input_tokens=inp_tok,
                         cache_read_tokens=cr_tok,
                         output_tokens=out_tok,
-                        after_checkpoint=pend_cp,
-                        after_revert=is_rev,
-                        active_media_count=len(act_media),
-                        active_media_bytes=act_media_bytes,
+                        after_checkpoint=False if is_ooo_planner else pend_cp,
+                        after_revert=False if is_ooo_planner else is_rev,
+                        active_media_count=m_cnt_p,
+                        active_media_bytes=m_bytes_p,
+                        active_media_images=m_img_p,
+                        active_media_videos=m_vid_p,
+                        active_media_audios=m_aud_p,
+                        active_media_docs=m_doc_p,
                         is_error_retry=is_err_retry_flag,
                     )
                 )
-                pend_cp = False
-                pend_cp_si = None
-                pend_rev = False
-                last_err_ts = 0.0
+                if not is_ooo_planner:
+                    last_ctx = tot_tok
+                    pend_cp = False
+                    pend_cp_si = None
+                    pend_rev = False
+                    last_err_ts = 0.0
 
             state["has_user_explicit"] = has_u
             state["has_subagent_marker"] = has_sub
@@ -1906,6 +2043,7 @@ class TranscriptAndHistoryMixin:
                         "media_stat_floor": max(0.0, lookback_cutoff - 600.0) if lookback_cutoff > 0.0 else 0.0,
                     }
                     # Stream line-by-line instead of loading 190MB files into RAM at once.
+                    unterminated_eof_parsed = False
                     for raw_line in fh:
                         if raw_line.endswith(b"\n"):
                             consumed_offset += len(raw_line)
@@ -1923,9 +2061,10 @@ class TranscriptAndHistoryMixin:
                                     json.loads(tr_strip.decode("utf-8", errors="replace"))
                                 except (ValueError, TypeError):
                                     continue
+                                unterminated_eof_parsed = True
                                 _parse_lines_into([tr_strip], full_state)
                     new_offset = consumed_offset
-                    new_tail_sig = bytes(tail_ring)
+                    new_tail_sig = b"" if unterminated_eof_parsed else bytes(tail_ring)
                     inc_state = full_state
         except OSError:
             return (cached[1], cached[2], cached[3]) if cached is not None else ([], False, False)
@@ -1997,9 +2136,10 @@ class TranscriptAndHistoryMixin:
         else:
             self._transcript_error_ts.pop(conv_id, None)
         if user_input_snaps or active_media:
+            uniq_keys = {m[1] for m in active_media}
             self._transcript_tail_meta[conv_id] = (
                 user_input_snaps[-16:],
-                len(active_media),
+                len(uniq_keys),
                 active_media_bytes_total,
                 last_known_ctx,
             )
@@ -2214,6 +2354,10 @@ class TranscriptAndHistoryMixin:
                         is_account_switch=st.is_account_switch,
                         active_media_count=st.active_media_count,
                         active_media_bytes=st.active_media_bytes,
+                        active_media_images=st.active_media_images,
+                        active_media_videos=st.active_media_videos,
+                        active_media_audios=st.active_media_audios,
+                        active_media_docs=st.active_media_docs,
                     )
                 )
 

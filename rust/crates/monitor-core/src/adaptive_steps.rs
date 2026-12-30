@@ -110,9 +110,9 @@ pub struct AdaptiveStepsInput {
 fn tier_bounds(account_tier: &str, base_alert: usize) -> (&'static str, usize, usize, usize, usize) {
     let norm = normalize_tier_norm(account_tier);
     match norm {
-        "pro" => (norm, 100, (2 * base_alert).max(3000), 12_000, 50),
+        "pro" => (norm, 100, (2 * base_alert).max(3000).min(12_000), 12_000, 50),
         "free" => (norm, 80, base_alert.min(600), 3_000, 30),
-        _ => (norm, 600, (3 * base_alert).max(5000), 30_000, 400),
+        _ => (norm, 600, (3 * base_alert).max(5000).min(30_000), 30_000, 400),
     }
 }
 
@@ -160,6 +160,10 @@ fn ceil100(v: f64) -> usize {
 
 fn floor50(v: f64) -> usize {
     (((v + 1e-6) / 50.0).floor() * 50.0).max(0.0) as usize
+}
+
+fn round50(v: f64) -> usize {
+    ((v / 50.0).round() * 50.0).max(0.0) as usize
 }
 
 fn local_offset_sec(now_ts: f64) -> i64 {
@@ -512,7 +516,40 @@ fn analyze_account(
     for i in 0..n {
         ps[i + 1] = ps[i] + x[i];
     }
-    let lsum: Vec<f64> = (0..n).map(|i| ps[i + 1] - ps[(i + 1).saturating_sub(24)]).collect();
+    let mut lsum: Vec<f64> = (0..n).map(|i| ps[i + 1] - ps[(i + 1).saturating_sub(24)]).collect();
+    // Seed prior_cap with any genuinely event-free 24h rolling peak so left-edge cold-start
+    // `run_max = 0` never inflates a moderate-load transient 503 into w0 = 1.0 domino deadlock.
+    let mut event_hours = vec![false; n];
+    for e in &events {
+        event_hours[e.idx] = true;
+    }
+    let mut clean_win_max = 0.0_f64;
+    let mut ev_in_win = 0usize;
+    for i in 0..n {
+        if event_hours[i] {
+            ev_in_win += 1;
+        }
+        if i >= 24 && event_hours[i - 24] {
+            ev_in_win = ev_in_win.saturating_sub(1);
+        }
+        if ev_in_win == 0 && x[i] > 0.0 && lsum[i] > clean_win_max {
+            clean_win_max = lsum[i];
+        }
+    }
+    // Also estimate robust rolling-window scale from 75th percentile of active 24h sums when all
+    // 24h windows contain periodic low-load noise events (prevents domino lockout on 10k/day accounts).
+    let mut active_lsums: Vec<f64> = (0..n)
+        .filter(|&i| i >= 23 && x[i] > 0.0 && lsum[i] > 0.0)
+        .map(|i| lsum[i])
+        .collect();
+    let p75_lsum = if active_lsums.len() >= 24 {
+        active_lsums.sort_by(|a, b| a.total_cmp(b));
+        active_lsums[(active_lsums.len() * 3) / 4]
+    } else {
+        0.0
+    };
+    let eff_prior_cap = prior_cap.max(clean_win_max).max(p75_lsum * 0.85);
+    let _ = &mut lsum;
 
     events.sort_by_key(|e| e.idx);
     for e in events.iter_mut() {
@@ -521,10 +558,10 @@ fn analyze_account(
         }
     }
     if !events.is_empty() {
-        let p0 = run_pass(&mut events, &lsum, &x, prior_cap, false);
+        let p0 = run_pass(&mut events, &lsum, &x, eff_prior_cap, false);
         mark_refuted(&mut events, &p0, &ps, &x);
     }
-    let pass = run_pass(&mut events, &lsum, &x, prior_cap, true);
+    let pass = run_pass(&mut events, &lsum, &x, eff_prior_cap, true);
 
     // Envelope over zero-overlap settled windows ending at active hours
     let off = local_offset_sec(now_ts);
@@ -712,10 +749,10 @@ pub fn compute_adaptive_steps_v3(
     // 2. Own censored envelope, exogeneity-weighted events and throttle belief
     let own = analyze_account(&own_hourly, now_ts, eff_base_f);
 
-    // 3. Same-tier peers (strict tier isolation; one stat per label, the largest envelope wins)
+    // 3. Same-tier peers (strict tier isolation; merge split keys per canonical label first)
     let mut peers: Vec<PeerStat> = Vec::new();
     if matches!(norm_tier, "ultra" | "pro" | "free") {
-        let mut best_by_label: HashMap<String, PeerStat> = HashMap::new();
+        let mut merged_peer_buckets: HashMap<String, HashMap<i64, HourlyBucket>> = HashMap::new();
         for (p_acct, p_buckets) in all_buckets {
             let pl = label_key(p_acct);
             if pl.is_empty() || pl == self_low || p_buckets.is_empty() {
@@ -724,33 +761,60 @@ pub fn compute_adaptive_steps_v3(
             if tiers_by_low.get(&pl).copied() != Some(norm_tier) {
                 continue;
             }
-            let pa = analyze_account(p_buckets, now_ts, eff_base_f);
-            if pa.envelope <= 0.0 {
-                continue;
-            }
-            let stat = PeerStat {
-                z: pa.envelope.ln(),
-                n: (pa.saturated_days.max(1)) as f64,
-            };
-            match best_by_label.get(&pl) {
-                Some(prev) if prev.z >= stat.z => {}
-                _ => {
-                    best_by_label.insert(pl, stat);
+            let entry = merged_peer_buckets.entry(pl).or_default();
+            for (&hk, rec) in p_buckets {
+                match entry.get_mut(&hk) {
+                    None => {
+                        entry.insert(hk, rec.clone());
+                    }
+                    Some(prev) => {
+                        prev.steps = prev.steps.max(rec.steps);
+                        if rec.degraded {
+                            prev.degraded = true;
+                        }
+                        if rec.deg_src > prev.deg_src {
+                            prev.deg_src = rec.deg_src;
+                        }
+                    }
                 }
             }
         }
-        peers = best_by_label.into_values().collect();
+        for (_pl, p_buckets) in merged_peer_buckets {
+            let pa = analyze_account(&p_buckets, now_ts, eff_base_f);
+            if pa.envelope <= 0.0 {
+                continue;
+            }
+            peers.push(PeerStat {
+                z: pa.envelope.ln(),
+                n: (pa.saturated_days.max(1)) as f64,
+            });
+        }
         peers.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
     }
     let (mu_k, tau_k) = tier_prior(eff_base_f, &peers);
 
-    // 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope
+    // 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope.
+    // Guard hour-25 cliff drop: while an account's earliest active bucket is < 48h old
+    // (partial first settled day), do not let a 1-hour tail pull c_hat below the cold peer prior.
+    let cur_h = (now_ts / 3600.0).floor() as i64;
+    let earliest_active_h = own_hourly
+        .iter()
+        .filter(|(_, r)| r.steps > 0)
+        .map(|(&hk, _)| hk)
+        .min();
+    let has_full_settled_day = earliest_active_h.map_or(false, |eh| cur_h - eh >= 48);
+
     let mut basis: &'static str = "default";
     let mut peer_weight_pct = 0i32;
     let peer_prior_peak = if peers.is_empty() {
         0
     } else {
         mu_k.exp().round().max(0.0) as usize
+    };
+    let cold_prior_val = if peers.is_empty() {
+        0.0
+    } else {
+        (mu_k - tau_k).exp()
     };
     let mut c_hat = eff_base_f;
     if own.envelope > 0.0 && own.saturated_days > 0 {
@@ -762,13 +826,16 @@ pub fn compute_adaptive_steps_v3(
             peer_weight_pct = ((prec_pr / (prec_own + prec_pr)) * 100.0).round() as i32;
         }
         c_hat = own.envelope.max(eb).max(eff_base_f);
-        if c_hat > eff_base_f + 0.5 {
+        if !peers.is_empty() && !has_full_settled_day && cold_prior_val > c_hat {
+            c_hat = cold_prior_val;
+            peer_weight_pct = peer_weight_pct.max(80);
+            basis = "peer_lift";
+        } else if c_hat > eff_base_f + 0.5 {
             basis = if eb > own.envelope * 1.0001 { "peer_lift" } else { "envelope" };
         }
     } else if !peers.is_empty() {
-        let cold = (mu_k - tau_k).exp();
         peer_weight_pct = 100;
-        c_hat = cold.max(eff_base_f);
+        c_hat = cold_prior_val.max(eff_base_f);
         if c_hat > eff_base_f + 0.5 {
             basis = "cold_prior";
         }
@@ -819,7 +886,8 @@ pub fn compute_adaptive_steps_v3(
             } else {
                 0.0
             };
-            let floor_v = floor50((p as f64) * DAILY_DROP_RATIO.powf(dd)).min(sanity_cap);
+            // Use nearest-50 rounding (round50) instead of floor50 so 2.5s polls never ratchet -50/poll.
+            let floor_v = round50((p as f64) * DAILY_DROP_RATIO.powf(dd)).min(sanity_cap);
             if own.max_recent_w < STRONG_W && eff_alert <= floor_v && eff_alert < p {
                 if eff_alert < floor_v {
                     eff_alert = floor_v;
@@ -889,6 +957,7 @@ pub fn compute_adaptive_steps_v3(
     let mut low_quota_tightened = false;
 
     if (low_5h || low_wk) && eff_live_24h > 0 {
+        let hist_ref_day = own.envelope.max(c_hat).max(eff_base_f);
         let mut tight_cands: Vec<usize> = Vec::new();
         if low_5h {
             if let Some(fh) = input.five_hour_pct {
@@ -904,7 +973,10 @@ pub fn compute_adaptive_steps_v3(
                 if let Some(spp_wk) = steps_per_pct_wk {
                     tight_cands.push((wk.max(0.0) * spp_wk).round().clamp(0.0, 50_000.0) as usize);
                 } else if !low_5h {
-                    let wk_buf = ((wk.max(0.0) * 30.0).round().max(0.0) as usize).max(100);
+                    let wk_scale = (hist_ref_day * 3.5).max(eff_base_f * 3.0);
+                    let wk_buf = ((wk.max(0.0) / 100.0) * wk_scale)
+                        .round()
+                        .clamp(100.0, 50_000.0) as usize;
                     tight_cands.push(wk_buf);
                 }
             }
@@ -1295,5 +1367,79 @@ mod tests {
         assert_eq!(res.refuted_deg_events, 0);
         assert!(res.high_deg_capped);
         assert!(res.alert_limit < 2200, "a={}", res.alert_limit);
+    }
+
+    #[test]
+    fn v812_round50_anchor_no_ratchet_and_left_edge_no_domino_lock() {
+        // 1. Repeated polls with small elapsed delta (dd=0.01d) must NOT ratchet -50 per poll!
+        let mut own = HashMap::new();
+        own.insert(max_settled_h() - 24, steps(6000));
+        let inp = input_for("al***3", "ultra");
+        let r1 = compute_adaptive_steps_v3(
+            &inp,
+            &single("al***3", own),
+            &HashMap::new(),
+            Some((6000, NOW - 900.0)),
+        );
+        assert_eq!(r1.alert_limit, 6000, "tiny elapsed delta must not ratchet -50");
+
+        // 2. High-load first day (10,000 steps) where pre-event run_max was 0 must NOT domino-lock
+        //    on a mild 100-step degradation hour via left-edge 0 cap!
+        let mut own2 = HashMap::new();
+        own2.insert(max_settled_h() - 5, steps(5000));
+        own2.insert(max_settled_h() - 4, steps(5000));
+        own2.insert(
+            max_settled_h() - 3,
+            HourlyBucket {
+                steps: 100,
+                degraded: true,
+                deg_kind: "t2".to_string(),
+                deg_src: 1,
+                ..Default::default()
+            },
+        );
+        let r2 = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own2), &HashMap::new(), None);
+        assert!(r2.alert_limit >= 3000, "left-edge run_max=0 must not lock to base 1200, got {}", r2.alert_limit);
+    }
+
+    #[test]
+    fn v812_hour25_partial_day_peer_cliff_guard_and_low_wk_buffer() {
+        // 1. Account with only 1 settled hour (hour-25 partial day) + strong peer (8000) must NOT cliff to 1200
+        let mut own = HashMap::new();
+        own.insert(max_settled_h(), steps(250));
+        let mut peer = HashMap::new();
+        for d in 1..=3 {
+            peer.insert(max_settled_h() - d * 24, steps(8000));
+        }
+        let mut all = HashMap::new();
+        all.insert("al***3".to_string(), own);
+        all.insert("pe***9".to_string(), peer);
+        let mut tiers = HashMap::new();
+        tiers.insert("al***3".to_string(), "ultra".to_string());
+        tiers.insert("pe***9".to_string(), "ultra".to_string());
+        let r_peer = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &all, &tiers, None);
+        assert!(
+            r_peer.alert_limit >= 3500,
+            "hour-25 partial settled day should retain peer prior instead of cliffing, got {}",
+            r_peer.alert_limit
+        );
+
+        // 2. Sunday low weekly quota (9.5%) while paused (no burn rate) uses envelope-scaled buffer, not 50-step cliff
+        let mut own_wk = HashMap::new();
+        for d in 1..=3 {
+            own_wk.insert(max_settled_h() - d * 24, steps(6000));
+        }
+        let mut inp_wk = input_for("al***3", "ultra");
+        inp_wk.current_24h_steps = 500;
+        inp_wk.five_hour_pct = Some(80.0);
+        inp_wk.weekly_pct = Some(9.5);
+        inp_wk.burn_pct_per_hour = None;
+        inp_wk.weekly_burn_pct_per_hour = None;
+        let r_wk = compute_adaptive_steps_v3(&inp_wk, &single("al***3", own_wk), &HashMap::new(), None);
+        assert!(
+            r_wk.alert_limit >= 1500,
+            "low_wk paused fallback must scale with envelope rather than cliffing near 550, got {}",
+            r_wk.alert_limit
+        );
     }
 }

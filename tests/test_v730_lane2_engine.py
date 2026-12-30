@@ -907,15 +907,15 @@ class TestV730AdaptiveStepsAndJsonIntegration(unittest.TestCase):
                 )
                 eng._record_and_compute_quota_velocity(acc, now + idx * 20.0, record_sample=True)
             self.assertLessEqual(len(eng._quota_sample_rings), 32)
-            # Push 210 samples on one key -> deque maxlen caps at 180
+            # Push 620 samples on one key -> deque maxlen caps at 600 (v8.1.2 30m velocity horizon)
             acc_hot = AccountQuotaInfo(
                 short_label="ho***1",
                 online=True,
                 pools={"gemini": QuotaPoolInfo(name="gemini", five_hour_pct=80.0, five_hour_fraction=0.8)},
             )
-            for k in range(210):
-                eng._record_and_compute_quota_velocity(acc_hot, now + k * 20.0, record_sample=True)
-            self.assertEqual(len(eng._quota_sample_rings[("ho***1", "gemini")]), 180)
+            for k in range(620):
+                eng._record_and_compute_quota_velocity(acc_hot, now + k * 16.0, record_sample=True)
+            self.assertEqual(len(eng._quota_sample_rings[("ho***1", "gemini")]), 600)
 
     def test_proxy_outage_recovery_ignores_subagent_and_light_steps(self) -> None:
         with tempfile.TemporaryDirectory() as td:

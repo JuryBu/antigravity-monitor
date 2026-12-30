@@ -92,25 +92,24 @@ def parse_pb_map(buf: bytes | memoryview) -> Dict[int, List[object]]:
         wt = tag & 7
         if fn == 0:
             break
-        bucket = fields.setdefault(fn, [])
         if wt == 0:
             val, pos = _read_varint(view, pos)
-            bucket.append(val)
+            fields.setdefault(fn, []).append(val)
         elif wt == 2:
             size, pos = _read_varint(view, pos)
             if size < 0 or pos + size > length:
                 break
-            bucket.append(bytes(view[pos : pos + size]))
+            fields.setdefault(fn, []).append(bytes(view[pos : pos + size]))
             pos += size
         elif wt == 5:
             if pos + 4 > length:
                 break
-            bucket.append(bytes(view[pos : pos + 4]))
+            fields.setdefault(fn, []).append(bytes(view[pos : pos + 4]))
             pos += 4
         elif wt == 1:
             if pos + 8 > length:
                 break
-            bucket.append(bytes(view[pos : pos + 8]))
+            fields.setdefault(fn, []).append(bytes(view[pos : pos + 8]))
             pos += 8
         else:
             break

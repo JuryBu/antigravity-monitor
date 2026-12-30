@@ -1,17 +1,21 @@
 //! Native opaque borderless Appearance & Wallpaper Studio Modal.
 //! Features live miniature wallpaper + theme preview, 8 theme palette cards, 8 accent presets
-//! + native Win32 `EDIT` custom `#RRGGBB` input, 4 procedural wallpapers + safe local image picker,
-//! blur/dim/alpha sliders, border/density/capsule-segment toggles, live preview with clean cancel rollback,
-//! and sanitized 17-key JSON preset import/export.
+//! + borderless themed Win32 `EDIT` inputs, 4 procedural wallpapers + safe local image picker,
+//! blur/dim/alpha sliders, border/density/capsule-segment toggles, live preview with clean cancel
+//! rollback, and sanitized 17-key JSON preset import/export.
 //! 1:1 port of `ui/appearance_window.py`.
 
 use crate::app_state::{SharedUiState, UiAction};
-use crate::canvas::{to_wide, DibCanvas, DpiScale, FontCache, HitRect};
+use crate::canvas::{DibCanvas, DpiScale, FontCache, HitRect};
+use crate::themed_edit::{ThemedEditControl, WindowEditBrush};
 use crate::themes::{
-    get_base_theme, resolve_effective_theme, Rgb, ACCENT_PRESETS, THEME_ORDER,
+    ensure_readable_accent, get_base_theme, resolve_effective_theme, Rgb, ACCENT_PRESETS,
+    THEME_ORDER,
 };
-use crate::topmost::get_virtual_screen_bounds;
-use crate::wallpaper::{is_safe_wallpaper_path, WallpaperManager, WALLPAPER_PRESETS};
+use crate::topmost::get_monitor_work_area_for_point;
+use crate::wallpaper::{
+    is_safe_local_io_path, is_safe_wallpaper_path, WallpaperManager, WALLPAPER_PRESETS,
+};
 use monitor_core::config::{
     export_appearance_preset, import_appearance_preset, normalize_hex_color, sanitize_config_value,
     MonitorConfig,
@@ -19,13 +23,10 @@ use monitor_core::config::{
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    MoveWindow, SendMessageW, SetWindowPos, SetWindowTextW, ES_AUTOHSCROLL, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_SETFONT, WS_BORDER, WS_CHILD, WS_TABSTOP,
-    WS_VISIBLE,
+    GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 pub const ID_APP_ACCENT_EDIT: isize = 3301;
@@ -79,8 +80,9 @@ enum ActiveSlider {
 pub struct AppearanceWindowView {
     pub hwnd: HWND,
     pub visible: bool,
-    pub accent_edit: HWND,
-    pub subtitle_edit: HWND,
+    pub accent_edit: ThemedEditControl,
+    pub subtitle_edit: ThemedEditControl,
+    pub edit_brush: WindowEditBrush,
     pub draft: MonitorConfig,
     pub mini_wp_mgr: WallpaperManager,
     pub status_msg: String,
@@ -93,6 +95,7 @@ pub struct AppearanceWindowView {
     pub fonts: FontCache,
     pub hit_zones: Vec<AppearanceHitZone>,
     pub hover_hit: AppearanceHit,
+    pub pressed_hit: AppearanceHit,
     pub last_width: i32,
     pub last_height: i32,
     pub dragging: bool,
@@ -103,13 +106,17 @@ pub struct AppearanceWindowView {
 
 impl Default for AppearanceWindowView {
     fn default() -> Self {
+        let mut mini_wp_mgr = WallpaperManager::default();
+        // Keep decoded source cached while studio sliders (blur/dim/anchor) are dragged live!
+        mini_wp_mgr.retain_source = true;
         Self {
             hwnd: std::ptr::null_mut(),
             visible: false,
-            accent_edit: std::ptr::null_mut(),
-            subtitle_edit: std::ptr::null_mut(),
+            accent_edit: ThemedEditControl::default(),
+            subtitle_edit: ThemedEditControl::default(),
+            edit_brush: WindowEditBrush::default(),
             draft: MonitorConfig::default(),
-            mini_wp_mgr: WallpaperManager::default(),
+            mini_wp_mgr,
             status_msg: String::new(),
             status_is_err: false,
             blur_rect: HitRect::new(0, 0, 0, 0),
@@ -120,6 +127,7 @@ impl Default for AppearanceWindowView {
             fonts: FontCache::default(),
             hit_zones: Vec::new(),
             hover_hit: AppearanceHit::None,
+            pressed_hit: AppearanceHit::None,
             last_width: 0,
             last_height: 0,
             dragging: false,
@@ -130,78 +138,15 @@ impl Default for AppearanceWindowView {
     }
 }
 
-fn get_edit_text(h: HWND) -> String {
-    if h.is_null() {
-        return String::new();
-    }
-    unsafe {
-        let len = GetWindowTextLengthW(h);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-}
-
-fn set_edit_text(h: HWND, s: &str) {
-    if h.is_null() {
-        return;
-    }
-    let w = to_wide(s);
-    unsafe {
-        SetWindowTextW(h, w.as_ptr());
-    }
-}
-
 impl AppearanceWindowView {
     pub fn ensure_controls(&mut self, parent: HWND, dpi: DpiScale) {
-        if !self.accent_edit.is_null() || parent.is_null() {
+        if self.accent_edit.is_created() || parent.is_null() {
             return;
         }
-        let cls = to_wide("EDIT");
-        let empty = to_wide("");
         let f_mono = self.fonts.get(dpi, true, 82, false);
         let f_ui = self.fonts.get(dpi, false, 82, false);
-        unsafe {
-            let h1 = CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                90,
-                22,
-                parent,
-                ID_APP_ACCENT_EDIT as _,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            if !h1.is_null() {
-                SendMessageW(h1, WM_SETFONT, f_mono as usize, 1);
-                self.accent_edit = h1;
-            }
-            let h2 = CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                200,
-                22,
-                parent,
-                ID_APP_SUBTITLE_EDIT as _,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            if !h2.is_null() {
-                SendMessageW(h2, WM_SETFONT, f_ui as usize, 1);
-                self.subtitle_edit = h2;
-            }
-        }
+        self.accent_edit = ThemedEditControl::create(parent, ID_APP_ACCENT_EDIT, f_mono, Some(7));
+        self.subtitle_edit = ThemedEditControl::create(parent, ID_APP_SUBTITLE_EDIT, f_ui, Some(40));
     }
 
     pub fn load_from_config(&mut self, cfg: &MonitorConfig) {
@@ -209,18 +154,29 @@ impl AppearanceWindowView {
         self.status_msg.clear();
         self.status_is_err = false;
         self.suppress_edit_change = true;
-        set_edit_text(self.accent_edit, &self.draft.accent_color);
-        set_edit_text(self.subtitle_edit, &self.draft.custom_subtitle);
+        self.accent_edit.set_text(&self.draft.accent_color);
+        self.subtitle_edit.set_text(&self.draft.custom_subtitle);
         self.suppress_edit_change = false;
     }
 
     pub fn cancel_interaction(&mut self) {
         self.dragging = false;
         self.active_slider = ActiveSlider::None;
+        self.pressed_hit = AppearanceHit::None;
     }
 
     pub fn has_active_capture(&self) -> bool {
-        self.dragging || self.active_slider != ActiveSlider::None
+        self.dragging
+            || self.active_slider != ActiveSlider::None
+            || self.pressed_hit != AppearanceHit::None
+    }
+
+    pub fn handle_ctlcolor_edit(&self, hdc: HDC) -> LRESULT {
+        self.edit_brush.handle_ctlcolor(hdc)
+    }
+
+    pub fn current_is_dark(&self) -> bool {
+        !get_base_theme(&self.draft.theme).is_light
     }
 
     pub fn sync_edits(&mut self) -> Option<UiAction> {
@@ -228,17 +184,18 @@ impl AppearanceWindowView {
             return None;
         }
         let mut changed = false;
-        let raw_acc = get_edit_text(self.accent_edit);
-        let norm_acc = if raw_acc.trim().is_empty() {
+        let raw_acc = self.accent_edit.text();
+        let trimmed_acc = raw_acc.trim();
+        let norm_acc = if trimmed_acc.is_empty() {
             String::new()
         } else {
-            normalize_hex_color(&raw_acc)
+            normalize_hex_color(trimmed_acc)
         };
-        if (raw_acc.trim().is_empty() || !norm_acc.is_empty()) && norm_acc != self.draft.accent_color {
+        if (trimmed_acc.is_empty() || !norm_acc.is_empty()) && norm_acc != self.draft.accent_color {
             self.draft.accent_color = norm_acc;
             changed = true;
         }
-        let sub: String = get_edit_text(self.subtitle_edit).trim().chars().take(40).collect();
+        let sub: String = self.subtitle_edit.text().trim().chars().take(40).collect();
         if sub != self.draft.custom_subtitle {
             self.draft.custom_subtitle = sub;
             changed = true;
@@ -252,19 +209,17 @@ impl AppearanceWindowView {
 
     pub fn release_resources(&mut self) {
         self.canvas.release();
-        self.mini_wp_mgr.release_pixel_buffers();
+        self.fonts.clear();
+        self.mini_wp_mgr.clear_all();
         self.hit_zones.clear();
+        self.edit_brush.release();
         self.visible = false;
         self.dragging = false;
         self.active_slider = ActiveSlider::None;
-        for h in [&mut self.accent_edit, &mut self.subtitle_edit] {
-            if !h.is_null() {
-                unsafe {
-                    DestroyWindow(*h);
-                }
-                *h = std::ptr::null_mut();
-            }
-        }
+        self.pressed_hit = AppearanceHit::None;
+        self.hover_hit = AppearanceHit::None;
+        self.accent_edit.destroy();
+        self.subtitle_edit.destroy();
     }
 
     fn build_save_patch(&self) -> Map<String, Value> {
@@ -322,9 +277,15 @@ impl AppearanceWindowView {
         if self.dragging && !self.hwnd.is_null() {
             let dx = screen_x - self.drag_start_screen.0;
             let dy = screen_y - self.drag_start_screen.1;
-            let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
-            let nx = (self.drag_win_start.0 + dx).clamp(vx0 - self.last_width + 80, vx1 - 80);
-            let ny = (self.drag_win_start.1 + dy).clamp(vy0, vy1 - 60);
+            let dpi = DpiScale::for_hwnd(self.hwnd);
+            let keep_x = dpi.px(140).min(self.last_width.max(80));
+            let keep_y = dpi.px(60).min(self.last_height.max(40));
+            let (vx0, vy0, vx1, vy1) = get_monitor_work_area_for_point(screen_x, screen_y);
+            let min_x = vx0 - self.last_width + keep_x;
+            let max_x = (vx1 - keep_x).max(min_x);
+            let max_y = (vy1 - keep_y).max(vy0);
+            let nx = (self.drag_win_start.0 + dx).clamp(min_x, max_x);
+            let ny = (self.drag_win_start.1 + dy).clamp(vy0, max_y);
             unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -351,7 +312,9 @@ impl AppearanceWindowView {
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32, screen_x: i32, screen_y: i32) -> (Option<UiAction>, bool) {
-        match self.hit_test(x, y) {
+        let hit = self.hit_test(x, y);
+        self.pressed_hit = hit.clone();
+        match hit {
             AppearanceHit::HeaderDrag if !self.hwnd.is_null() => {
                 let mut rc: RECT = unsafe { std::mem::zeroed() };
                 unsafe {
@@ -382,6 +345,7 @@ impl AppearanceWindowView {
     }
 
     pub fn on_mouse_up(&mut self, x: i32, y: i32) -> (Option<UiAction>, bool) {
+        let pressed = std::mem::replace(&mut self.pressed_hit, AppearanceHit::None);
         if self.dragging {
             self.dragging = false;
             return (None, false);
@@ -390,7 +354,11 @@ impl AppearanceWindowView {
             self.active_slider = ActiveSlider::None;
             return (None, false);
         }
-        match self.hit_test(x, y) {
+        let hit = self.hit_test(x, y);
+        if pressed != AppearanceHit::None && hit != pressed {
+            return (None, false);
+        }
+        match hit {
             AppearanceHit::CloseBtn | AppearanceHit::BtnCancel => {
                 self.visible = false;
                 return (Some(UiAction::PreviewAppearance(None)), true);
@@ -401,11 +369,17 @@ impl AppearanceWindowView {
             AppearanceHit::Accent(hex) => {
                 self.draft.accent_color = hex.to_string();
                 self.suppress_edit_change = true;
-                set_edit_text(self.accent_edit, hex);
+                self.accent_edit.set_text(hex);
                 self.suppress_edit_change = false;
             }
             AppearanceHit::WpSource(s) => {
                 self.draft.wallpaper_source = s.to_string();
+                if s != "file" {
+                    self.status_is_err = false;
+                    if self.status_msg.contains("壁纸") {
+                        self.status_msg.clear();
+                    }
+                }
             }
             AppearanceHit::WpPreset(p) => {
                 self.draft.wallpaper_source = "preset".to_string();
@@ -454,14 +428,38 @@ impl AppearanceWindowView {
                 return (Some(UiAction::ImportAppearancePreset), false);
             }
             AppearanceHit::BtnResetDefaults => {
-                let mut def = MonitorConfig::default();
-                def.window_x = self.draft.window_x;
-                def.window_y = self.draft.window_y;
-                self.load_from_config(&def);
+                // Reset ONLY the 18 appearance fields; preserve topmost, poll_interval_ms, slots, etc.!
+                let def = MonitorConfig::default();
+                let mut next = self.draft.clone();
+                next.theme = def.theme;
+                next.accent_color = def.accent_color;
+                next.wallpaper_source = def.wallpaper_source;
+                next.wallpaper_preset = def.wallpaper_preset;
+                next.wallpaper_path = def.wallpaper_path;
+                next.wallpaper_mode = def.wallpaper_mode;
+                next.wallpaper_blur = def.wallpaper_blur;
+                next.wallpaper_dim = def.wallpaper_dim;
+                next.wallpaper_anchor = def.wallpaper_anchor;
+                next.wallpaper_tint_cards = def.wallpaper_tint_cards;
+                next.border_style = def.border_style;
+                next.ui_density = def.ui_density;
+                next.custom_subtitle = def.custom_subtitle;
+                next.bar_show_tps = def.bar_show_tps;
+                next.bar_show_freshness = def.bar_show_freshness;
+                next.bar_show_account = def.bar_show_account;
+                next.bar_show_steps = def.bar_show_steps;
+                next.window_alpha = def.window_alpha;
+                self.load_from_config(&next);
                 self.status_msg = "已恢复默认外观，点保存生效".to_string();
                 self.status_is_err = false;
             }
             AppearanceHit::BtnSave => {
+                let raw_acc = self.accent_edit.text();
+                if !raw_acc.trim().is_empty() && normalize_hex_color(raw_acc.trim()).is_empty() {
+                    self.status_msg = "自定义主色格式无效，请输入 #RRGGBB（例如 #60D5FA）或留空".to_string();
+                    self.status_is_err = true;
+                    return (None, true);
+                }
                 let _ = self.sync_edits();
                 let patch = self.build_save_patch();
                 self.visible = false;
@@ -491,6 +489,12 @@ impl AppearanceWindowView {
     }
 
     pub fn export_preset_to(&mut self, p: &Path) {
+        let ps = p.to_string_lossy();
+        if let Err(msg) = is_safe_local_io_path(&ps, false) {
+            self.status_msg = format!("导出路径不合法: {msg}");
+            self.status_is_err = true;
+            return;
+        }
         let payload = export_appearance_preset(&self.draft);
         let txt = serde_json::to_string_pretty(&payload).unwrap_or_default();
         match fs::write(p, txt) {
@@ -506,6 +510,12 @@ impl AppearanceWindowView {
     }
 
     pub fn import_preset_from(&mut self, p: &Path) -> Option<UiAction> {
+        let ps = p.to_string_lossy();
+        if let Err(msg) = is_safe_local_io_path(&ps, true) {
+            self.status_msg = format!("预设路径不合法: {msg}");
+            self.status_is_err = true;
+            return None;
+        }
         let ok_meta = fs::symlink_metadata(p)
             .ok()
             .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_PRESET_JSON_BYTES);
@@ -514,52 +524,57 @@ impl AppearanceWindowView {
             self.status_is_err = true;
             return None;
         }
-        if let Ok(raw) = fs::read_to_string(p) {
-            match serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| import_appearance_preset(&v).ok())
-            {
-                Some(patch) => {
-                    let mut cur_val = serde_json::to_value(&self.draft).unwrap_or(Value::Null);
-                    if let Some(obj) = cur_val.as_object_mut() {
-                        for (k, v) in patch {
-                            obj.insert(k, v);
-                        }
+        let raw = match fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status_msg = format!("读取预设文件失败: {e}");
+                self.status_is_err = true;
+                return None;
+            }
+        };
+        let clean_raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        match serde_json::from_str::<Value>(clean_raw)
+            .ok()
+            .and_then(|v| import_appearance_preset(&v).ok())
+        {
+            Some(patch) => {
+                let mut cur_val = serde_json::to_value(&self.draft).unwrap_or(Value::Null);
+                if let Some(obj) = cur_val.as_object_mut() {
+                    for (k, v) in patch {
+                        obj.insert(k, v);
                     }
-                    let merged = sanitize_config_value(&cur_val);
-                    self.load_from_config(&merged);
-                    self.status_msg = "已导入外观预设并实时预览".to_string();
-                    self.status_is_err = false;
-                    return Some(UiAction::PreviewAppearance(Some(self.draft.clone())));
                 }
-                None => {
-                    self.status_msg = "预设 JSON 格式不兼容或字段无效".to_string();
-                    self.status_is_err = true;
-                }
+                let merged = sanitize_config_value(&cur_val);
+                self.load_from_config(&merged);
+                self.status_msg = "已导入外观预设并实时预览".to_string();
+                self.status_is_err = false;
+                Some(UiAction::PreviewAppearance(Some(self.draft.clone())))
+            }
+            None => {
+                self.status_msg = "预设 JSON 格式不兼容或字段无效".to_string();
+                self.status_is_err = true;
+                None
             }
         }
-        None
     }
 
     pub fn invalidate_child_edits(&self) {
-        for h in [self.accent_edit, self.subtitle_edit] {
-            if !h.is_null() {
-                unsafe {
-                    InvalidateRect(h, std::ptr::null(), 1);
-                }
-            }
-        }
+        self.accent_edit.invalidate();
+        self.subtitle_edit.invalidate();
     }
 
     pub fn render(&mut self, dpi: DpiScale, _state: &SharedUiState) -> (i32, i32) {
         let w = dpi.px(860);
-        let h = dpi.px(650);
+        let h = dpi.px(652);
         self.last_width = w;
         self.last_height = h;
         self.canvas.ensure_size(w, h);
         self.hit_zones.clear();
 
         let base_t = get_base_theme(&self.draft.theme);
+        if self.draft.wallpaper_source == "none" {
+            self.mini_wp_mgr.release_pixel_buffers();
+        }
         let wp_tint = if self.draft.wallpaper_source != "none" && self.draft.wallpaper_tint_cards {
             self.mini_wp_mgr.extract_accent(
                 &self.draft.wallpaper_source,
@@ -576,6 +591,8 @@ impl AppearanceWindowView {
             &wp_tint,
             &self.draft.border_style,
         );
+        // Sync this studio window's OWN edit brush so live light/dark previews never bleed into Settings/Slots!
+        self.edit_brush.sync(&t);
 
         self.canvas.clear(t.window_bg);
         self.canvas.stroke_rect(0, 0, w, h, t.border);
@@ -595,8 +612,10 @@ impl AppearanceWindowView {
         self.canvas.draw_text_single(pad, y, dpi.px(320), hdr_h, "🎨 外观与壁纸工作室", f_title, t.text_primary, false);
         let close_w = dpi.px(26);
         let close_r = HitRect::new(w - pad - close_w, y + dpi.px(2), close_w, dpi.px(24));
-        self.canvas.fill_round_rect(close_r.x, close_r.y, close_r.w, close_r.h, dpi.px(5), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(close_r.x + dpi.px(7), close_r.y, close_r.w - dpi.px(8), close_r.h, "✕", f_bold, t.text_secondary, false);
+        let close_bg = if self.hover_hit == AppearanceHit::CloseBtn { t.red_bg } else { t.btn_bg };
+        let close_fg = if self.hover_hit == AppearanceHit::CloseBtn { t.red } else { t.text_secondary };
+        self.canvas.fill_round_rect(close_r.x, close_r.y, close_r.w, close_r.h, dpi.px(5), close_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(close_r.x, close_r.y, close_r.w, close_r.h, "✕", f_bold, close_fg);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::CloseBtn, rect: close_r });
         y += hdr_h + dpi.px(8);
 
@@ -630,6 +649,9 @@ impl AppearanceWindowView {
                 dpi.px(54) as u32,
             ) {
                 self.canvas.blit_rgb_buffer(pad + inset, y + inset, buf);
+            } else if !self.mini_wp_mgr.last_error.is_empty() && !self.status_is_err {
+                self.status_msg = format!("壁纸加载提示: {}", self.mini_wp_mgr.last_error);
+                self.status_is_err = true;
             }
         }
         // Miniature capsule + cards overlay inside preview
@@ -662,9 +684,9 @@ impl AppearanceWindowView {
             let ty = y + dpi.px(30) + row * (tile_h + tile_gap);
             let pt = get_base_theme(tk);
             let act = self.draft.theme == tk;
+            let hov = self.hover_hit == AppearanceHit::Theme(tk);
             let tr = HitRect::new(tx, ty, tile_w, tile_h);
-            self.canvas.fill_round_rect(tx, ty, tile_w, tile_h, dpi.px(6), pt.panel_bg, Some(if act { t.cyan } else { pt.border }));
-            // mini color dots
+            self.canvas.fill_round_rect(tx, ty, tile_w, tile_h, dpi.px(6), pt.panel_bg, Some(if act || hov { t.cyan } else { pt.border }));
             self.canvas.fill_circle((tx + dpi.px(12)) as f32, (ty + dpi.px(14)) as f32, dpi.px(4) as f32, pt.cyan);
             self.canvas.fill_circle((tx + dpi.px(24)) as f32, (ty + dpi.px(14)) as f32, dpi.px(4) as f32, pt.green);
             self.canvas.fill_circle((tx + dpi.px(36)) as f32, (ty + dpi.px(14)) as f32, dpi.px(4) as f32, pt.pink_accent);
@@ -675,9 +697,9 @@ impl AppearanceWindowView {
         y += th_h + dpi.px(10);
 
         // LEFT COLUMN: 3) Accent Color Card
-        let acc_h = dpi.px(122);
+        let acc_h = dpi.px(124);
         self.canvas.fill_round_rect(pad, y, left_w, acc_h, dpi.px(6), t.card_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(pad + dpi.px(10), y + dpi.px(6), dpi.px(200), dpi.px(18), "点缀主色（自动 WCAG 对比度守护）", f_bold, t.cyan, false);
+        self.canvas.draw_text_single(pad + dpi.px(10), y + dpi.px(6), dpi.px(240), dpi.px(18), "点缀主色（自动 WCAG 对比度守护）", f_bold, t.cyan, false);
         let sw_w = (left_w - dpi.px(20) - dpi.px(6) * 3) / 4;
         for (i, &(hex, name)) in ACCENT_PRESETS.iter().enumerate() {
             let col = (i % 4) as i32;
@@ -686,20 +708,23 @@ impl AppearanceWindowView {
             let sy = y + dpi.px(28) + row * dpi.px(28);
             let sr = HitRect::new(sx, sy, sw_w, dpi.px(24));
             let act = self.draft.accent_color.eq_ignore_ascii_case(hex);
-            self.canvas.fill_round_rect(sx, sy, sw_w, dpi.px(24), dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
+            let hov = self.hover_hit == AppearanceHit::Accent(hex);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(sx, sy, sw_w, dpi.px(24), dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
             let dot_col = if hex.is_empty() { t.cyan } else { Rgb::from_hex(hex) };
             self.canvas.fill_circle((sx + dpi.px(11)) as f32, (sy + dpi.px(12)) as f32, dpi.px(4) as f32, dot_col);
             self.canvas.draw_text_single(sx + dpi.px(20), sy, sw_w - dpi.px(24), dpi.px(24), name, f_small, t.text_primary, false);
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::Accent(hex), rect: sr });
         }
         let ay = y + dpi.px(88);
-        self.canvas.draw_text_single(pad + dpi.px(10), ay, dpi.px(116), dpi.px(22), "自定义 #RRGGBB:", f_small, t.text_secondary, false);
-        if !self.accent_edit.is_null() {
-            unsafe {
-                SendMessageW(self.accent_edit, WM_SETFONT, f_mono as usize, 0);
-                MoveWindow(self.accent_edit, pad + dpi.px(130), ay, dpi.px(112), dpi.px(22), 1);
-            }
-        }
+        self.canvas.draw_text_single(pad + dpi.px(10), ay, dpi.px(116), dpi.px(24), "自定义 #RRGGBB:", f_small, t.text_secondary, false);
+        self.accent_edit.layout(
+            &mut self.canvas,
+            dpi,
+            HitRect::new(pad + dpi.px(130), ay, dpi.px(116), dpi.px(24)),
+            f_mono,
+            &t,
+        );
 
         // RIGHT COLUMN: 1) Wallpaper Engine Card
         let mut ry = top_y;
@@ -713,40 +738,47 @@ impl AppearanceWindowView {
         for &(k, lbl, bw) in &[("none", "无壁纸", 66), ("preset", "内置艺术", 74), ("file", "本地图片", 74)] {
             let r = HitRect::new(sx, s_y, dpi.px(bw), dpi.px(24));
             let act = self.draft.wallpaper_source == k;
-            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
-            self.canvas.draw_text_single(r.x + dpi.px(8), r.y, r.w - dpi.px(12), r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::WpSource(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
+            self.canvas.draw_text_centered(r.x, r.y, r.w, r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::WpSource(k), rect: r });
             sx += dpi.px(bw) + dpi.px(6);
         }
 
-        // 4 Presets row
+        // 4 Presets row (WCAG readable accent on light & dark themes!)
         let p_y = ry + dpi.px(58);
         let pw = (right_w - dpi.px(20) - dpi.px(6) * 3) / 4;
         for (i, &(pk, plbl, phex)) in WALLPAPER_PRESETS.iter().enumerate() {
             let px = right_x + dpi.px(10) + (i as i32) * (pw + dpi.px(6));
             let pr = HitRect::new(px, p_y, pw, dpi.px(24));
             let act = self.draft.wallpaper_source == "preset" && self.draft.wallpaper_preset == pk;
-            self.canvas.fill_round_rect(pr.x, pr.y, pr.w, pr.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { Rgb::from_hex(phex) } else { t.border_soft }));
-            self.canvas.draw_text_single(pr.x + dpi.px(6), pr.y, pr.w - dpi.px(10), pr.h, plbl, f_small, if act { Rgb::from_hex(phex) } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::WpPreset(pk);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            let accent = ensure_readable_accent(Rgb::from_hex(phex), bg, t.is_light, 4.5);
+            self.canvas.fill_round_rect(pr.x, pr.y, pr.w, pr.h, dpi.px(5), bg, Some(if act || hov { accent } else { t.border_soft }));
+            self.canvas.draw_text_centered(pr.x, pr.y, pr.w, pr.h, plbl, f_small, if act { accent } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::WpPreset(pk), rect: pr });
         }
 
         // Local file picker row
         let f_y = ry + dpi.px(88);
         let pick_r = HitRect::new(right_x + dpi.px(10), f_y, dpi.px(88), dpi.px(24));
-        self.canvas.fill_round_rect(pick_r.x, pick_r.y, pick_r.w, pick_r.h, dpi.px(5), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(pick_r.x + dpi.px(8), pick_r.y, pick_r.w - dpi.px(12), pick_r.h, "选择图片...", f_small, t.btn_text, false);
+        let pick_bg = if self.hover_hit == AppearanceHit::PickWpFile { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(pick_r.x, pick_r.y, pick_r.w, pick_r.h, dpi.px(5), pick_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(pick_r.x, pick_r.y, pick_r.w, pick_r.h, "选择图片...", f_small, t.btn_text);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::PickWpFile, rect: pick_r });
 
         let clr_r = HitRect::new(right_x + right_w - dpi.px(56), f_y, dpi.px(46), dpi.px(24));
-        self.canvas.fill_round_rect(clr_r.x, clr_r.y, clr_r.w, clr_r.h, dpi.px(5), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(clr_r.x + dpi.px(8), clr_r.y, clr_r.w - dpi.px(12), clr_r.h, "清除", f_small, t.text_muted, false);
+        let clr_bg = if self.hover_hit == AppearanceHit::ClearWpFile { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(clr_r.x, clr_r.y, clr_r.w, clr_r.h, dpi.px(5), clr_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(clr_r.x, clr_r.y, clr_r.w, clr_r.h, "清除", f_small, t.text_muted);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::ClearWpFile, rect: clr_r });
 
         let wp_disp = if self.draft.wallpaper_path.is_empty() {
             "未选择本地图片（支持 PNG/JPG/WEBP/BMP）".to_string()
         } else {
-            std::path::Path::new(&self.draft.wallpaper_path)
+            Path::new(&self.draft.wallpaper_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| self.draft.wallpaper_path.clone())
@@ -759,8 +791,10 @@ impl AppearanceWindowView {
         for &(k, lbl, mw) in &[("banner", "顶部横幅", 68), ("showcase", "橱窗半景", 68), ("backdrop", "全背景", 56)] {
             let r = HitRect::new(mx, m_y, dpi.px(mw), dpi.px(22));
             let act = self.draft.wallpaper_mode == k;
-            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
-            self.canvas.draw_text_single(r.x + dpi.px(6), r.y, r.w - dpi.px(8), r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::WpMode(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
+            self.canvas.draw_text_centered(r.x, r.y, r.w, r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::WpMode(k), rect: r });
             mx += dpi.px(mw) + dpi.px(5);
         }
@@ -768,8 +802,10 @@ impl AppearanceWindowView {
         for &(k, lbl, aw) in &[("top", "顶", 34), ("center", "中", 34), ("bottom", "底", 34)] {
             let r = HitRect::new(mx, m_y, dpi.px(aw), dpi.px(22));
             let act = self.draft.wallpaper_anchor == k;
-            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
-            self.canvas.draw_text_single(r.x + dpi.px(8), r.y, r.w - dpi.px(10), r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::WpAnchor(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
+            self.canvas.draw_text_centered(r.x, r.y, r.w, r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::WpAnchor(k), rect: r });
             mx += dpi.px(aw) + dpi.px(4);
         }
@@ -797,9 +833,10 @@ impl AppearanceWindowView {
         // Tint cards checkbox
         let tint_y = ry + dpi.px(236);
         let tint_r = HitRect::new(right_x + dpi.px(10), tint_y, dpi.px(220), dpi.px(22));
-        self.canvas.fill_round_rect(tint_r.x, tint_y + dpi.px(3), dpi.px(16), dpi.px(16), dpi.px(3), if self.draft.wallpaper_tint_cards { t.cyan } else { t.card_alt_bg }, Some(t.border));
+        let tint_bdr = if self.hover_hit == AppearanceHit::ToggleWpTint { t.cyan } else { t.border };
+        self.canvas.fill_round_rect(tint_r.x, tint_y + dpi.px(3), dpi.px(16), dpi.px(16), dpi.px(3), if self.draft.wallpaper_tint_cards { t.cyan } else { t.card_alt_bg }, Some(tint_bdr));
         if self.draft.wallpaper_tint_cards {
-            self.canvas.draw_text_single(tint_r.x + dpi.px(3), tint_y + dpi.px(2), dpi.px(12), dpi.px(16), "✓", f_small, t.window_bg, false);
+            self.canvas.draw_text_centered(tint_r.x, tint_y + dpi.px(3), dpi.px(16), dpi.px(16), "✓", f_small, t.window_bg);
         }
         self.canvas.draw_text_single(tint_r.x + dpi.px(22), tint_y, dpi.px(196), dpi.px(22), "提取壁纸主色自动润色卡片", f_small, t.text_primary, false);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::ToggleWpTint, rect: tint_r });
@@ -807,7 +844,7 @@ impl AppearanceWindowView {
         ry += wp_h + dpi.px(10);
 
         // RIGHT COLUMN: 2) Border, Density, Subtitle & Capsule Segments Card
-        let st_h = dpi.px(184);
+        let st_h = dpi.px(186);
         self.canvas.fill_round_rect(right_x, ry, right_w, st_h, dpi.px(6), t.card_bg, Some(t.border_soft));
         self.canvas.draw_text_single(right_x + dpi.px(10), ry + dpi.px(6), dpi.px(240), dpi.px(18), "边框、布局密度与顶栏分段", f_bold, t.cyan, false);
 
@@ -816,8 +853,10 @@ impl AppearanceWindowView {
         for &(k, lbl, bw) in &[("soft", "柔和边框", 72), ("accent", "点缀描边", 72), ("minimal", "极简隐框", 72)] {
             let r = HitRect::new(bx, b_y, dpi.px(bw), dpi.px(22));
             let act = self.draft.border_style == k;
-            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
-            self.canvas.draw_text_single(r.x + dpi.px(8), r.y, r.w - dpi.px(12), r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::BorderStyle(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
+            self.canvas.draw_text_centered(r.x, r.y, r.w, r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BorderStyle(k), rect: r });
             bx += dpi.px(bw) + dpi.px(6);
         }
@@ -829,21 +868,24 @@ impl AppearanceWindowView {
         for &(k, lbl, dw) in &[("compact", "紧凑", 52), ("normal", "标准", 52), ("relaxed", "舒展", 52)] {
             let r = HitRect::new(dx, d_y, dpi.px(dw), dpi.px(22));
             let act = self.draft.ui_density == k;
-            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), if act { t.btn_active } else { t.btn_bg }, Some(if act { t.cyan } else { t.border_soft }));
-            self.canvas.draw_text_single(r.x + dpi.px(10), r.y, r.w - dpi.px(14), r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            let hov = self.hover_hit == AppearanceHit::Density(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
+            self.canvas.fill_round_rect(r.x, r.y, r.w, r.h, dpi.px(5), bg, Some(if act || hov { t.cyan } else { t.border_soft }));
+            self.canvas.draw_text_centered(r.x, r.y, r.w, r.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::Density(k), rect: r });
             dx += dpi.px(dw) + dpi.px(6);
         }
 
         let sub_y = ry + dpi.px(92);
-        self.canvas.draw_text_single(right_x + dpi.px(10), sub_y, dpi.px(74), dpi.px(22), "个性签名:", f_small, t.text_secondary, false);
-        if !self.subtitle_edit.is_null() {
-            let f_ui = self.fonts.get(dpi, false, 82, false);
-            unsafe {
-                SendMessageW(self.subtitle_edit, WM_SETFONT, f_ui as usize, 0);
-                MoveWindow(self.subtitle_edit, right_x + dpi.px(86), sub_y, right_w - dpi.px(98), dpi.px(22), 1);
-            }
-        }
+        self.canvas.draw_text_single(right_x + dpi.px(10), sub_y, dpi.px(74), dpi.px(24), "个性签名:", f_small, t.text_secondary, false);
+        let f_ui = self.fonts.get(dpi, false, 82, false);
+        self.subtitle_edit.layout(
+            &mut self.canvas,
+            dpi,
+            HitRect::new(right_x + dpi.px(86), sub_y, right_w - dpi.px(98), dpi.px(24)),
+            f_ui,
+            &t,
+        );
 
         // 4 Capsule segment checkboxes (2x2)
         let segs = [
@@ -854,11 +896,12 @@ impl AppearanceWindowView {
         ];
         for (hit, lbl, on, c, row) in segs {
             let sx = right_x + dpi.px(10) + c * dpi.px(190);
-            let sy = ry + dpi.px(124) + row * dpi.px(26);
+            let sy = ry + dpi.px(126) + row * dpi.px(26);
             let r = HitRect::new(sx, sy, dpi.px(180), dpi.px(22));
-            self.canvas.fill_round_rect(sx, sy + dpi.px(3), dpi.px(16), dpi.px(16), dpi.px(3), if on { t.cyan } else { t.card_alt_bg }, Some(t.border));
+            let bdr = if self.hover_hit == hit { t.cyan } else { t.border };
+            self.canvas.fill_round_rect(sx, sy + dpi.px(3), dpi.px(16), dpi.px(16), dpi.px(3), if on { t.cyan } else { t.card_alt_bg }, Some(bdr));
             if on {
-                self.canvas.draw_text_single(sx + dpi.px(3), sy + dpi.px(2), dpi.px(12), dpi.px(16), "✓", f_small, t.window_bg, false);
+                self.canvas.draw_text_centered(sx, sy + dpi.px(3), dpi.px(16), dpi.px(16), "✓", f_small, t.window_bg);
             }
             self.canvas.draw_text_single(sx + dpi.px(22), sy, dpi.px(156), dpi.px(22), lbl, f_small, t.text_primary, false);
             self.hit_zones.push(AppearanceHitZone { hit, rect: r });
@@ -881,28 +924,33 @@ impl AppearanceWindowView {
         let by = h - dpi.px(42);
         let bh = dpi.px(30);
         let exp_r = HitRect::new(pad, by, dpi.px(106), bh);
-        self.canvas.fill_round_rect(exp_r.x, exp_r.y, exp_r.w, exp_r.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(exp_r.x + dpi.px(12), exp_r.y, exp_r.w - dpi.px(20), exp_r.h, "导出预设...", f_bold, t.btn_text, false);
+        let exp_bg = if self.hover_hit == AppearanceHit::BtnExportPreset { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(exp_r.x, exp_r.y, exp_r.w, exp_r.h, dpi.px(6), exp_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(exp_r.x, exp_r.y, exp_r.w, exp_r.h, "导出预设...", f_bold, t.btn_text);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BtnExportPreset, rect: exp_r });
 
         let imp_r = HitRect::new(exp_r.x + exp_r.w + dpi.px(8), by, dpi.px(106), bh);
-        self.canvas.fill_round_rect(imp_r.x, imp_r.y, imp_r.w, imp_r.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(imp_r.x + dpi.px(12), imp_r.y, imp_r.w - dpi.px(20), imp_r.h, "导入预设...", f_bold, t.btn_text, false);
+        let imp_bg = if self.hover_hit == AppearanceHit::BtnImportPreset { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(imp_r.x, imp_r.y, imp_r.w, imp_r.h, dpi.px(6), imp_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(imp_r.x, imp_r.y, imp_r.w, imp_r.h, "导入预设...", f_bold, t.btn_text);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BtnImportPreset, rect: imp_r });
 
         let rst_r = HitRect::new(imp_r.x + imp_r.w + dpi.px(8), by, dpi.px(92), bh);
-        self.canvas.fill_round_rect(rst_r.x, rst_r.y, rst_r.w, rst_r.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(rst_r.x + dpi.px(12), rst_r.y, rst_r.w - dpi.px(20), rst_r.h, "恢复默认", f_bold, t.text_secondary, false);
+        let rst_bg = if self.hover_hit == AppearanceHit::BtnResetDefaults { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(rst_r.x, rst_r.y, rst_r.w, rst_r.h, dpi.px(6), rst_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(rst_r.x, rst_r.y, rst_r.w, rst_r.h, "恢复默认", f_bold, t.text_secondary);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BtnResetDefaults, rect: rst_r });
 
         let save_r = HitRect::new(w - pad - dpi.px(116), by, dpi.px(116), bh);
-        self.canvas.fill_round_rect(save_r.x, save_r.y, save_r.w, save_r.h, dpi.px(6), t.green_bg, Some(t.green));
-        self.canvas.draw_text_single(save_r.x + dpi.px(14), save_r.y, save_r.w - dpi.px(24), save_r.h, "保存外观", f_bold, t.green, false);
+        let save_bg = if self.hover_hit == AppearanceHit::BtnSave { t.btn_hover } else { t.green_bg };
+        self.canvas.fill_round_rect(save_r.x, save_r.y, save_r.w, save_r.h, dpi.px(6), save_bg, Some(t.green));
+        self.canvas.draw_text_centered(save_r.x, save_r.y, save_r.w, save_r.h, "保存外观", f_bold, t.green);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BtnSave, rect: save_r });
 
         let cancel_r = HitRect::new(save_r.x - dpi.px(10) - dpi.px(92), by, dpi.px(92), bh);
-        self.canvas.fill_round_rect(cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(cancel_r.x + dpi.px(14), cancel_r.y, cancel_r.w - dpi.px(24), cancel_r.h, "取消", f_bold, t.btn_text, false);
+        let cancel_bg = if self.hover_hit == AppearanceHit::BtnCancel { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, dpi.px(6), cancel_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, "取消", f_bold, t.btn_text);
         self.hit_zones.push(AppearanceHitZone { hit: AppearanceHit::BtnCancel, rect: cancel_r });
 
         (w, h)

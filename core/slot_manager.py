@@ -338,7 +338,7 @@ def _acquire_cross_proc_cleanup_mutex() -> Tuple[bool, Optional[int]]:
         k32.CloseHandle.restype = wintypes.BOOL
         handle = k32.CreateMutexW(None, False, _CLEANUP_MUTEX_NAME)
         if not handle:
-            return True, None
+            return False, None
         WAIT_OBJECT_0 = 0x00000000
         WAIT_ABANDONED = 0x00000080
         res = int(k32.WaitForSingleObject(handle, 0))
@@ -347,7 +347,7 @@ def _acquire_cross_proc_cleanup_mutex() -> Tuple[bool, Optional[int]]:
         k32.CloseHandle(handle)
         return False, None
     except Exception:
-        return True, None
+        return False, None
 
 
 def _release_cross_proc_cleanup_mutex(handle: Optional[int]) -> None:

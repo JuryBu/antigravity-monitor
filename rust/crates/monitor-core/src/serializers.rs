@@ -5,7 +5,7 @@ use crate::constants::{cache_reason_cn, cold_short_badge, T1_CONSEC_MISS_THRESHO
 use crate::formatting::{
     compute_large_ctx_ttft_allowance, epoch_to_iso_local, epoch_to_iso_utc, epoch_to_local_mdhms,
     epoch_to_local_ymdhms, format_bytes_human, format_countdown, format_delta_tokens,
-    format_media_size, format_model_name, format_tokens, mask_email, round_n,
+    format_media_tag, format_model_name, format_tokens, mask_email, round_n,
     truncate_display_width,
 };
 use crate::models::{ConversationDetailReport, ConversationSummary, LogEvent, MonitorSnapshot};
@@ -70,6 +70,15 @@ fn serialize_conversation_summary(c: &ConversationSummary, include_steps: bool) 
     );
     data.insert("active_media_count".into(), json!(c.active_media_count));
     data.insert("active_media_bytes".into(), json!(c.active_media_bytes));
+    data.insert(
+        "active_media_breakdown".into(),
+        json!({
+            "image": c.active_media_images,
+            "video": c.active_media_videos,
+            "audio": c.active_media_audios,
+            "doc": c.active_media_docs,
+        }),
+    );
     data.insert("media_ttft_exempted".into(), json!(c.media_ttft_exempted));
     data.insert("is_carryover_preview".into(), json!(c.is_carryover_preview));
     data.insert(
@@ -156,6 +165,12 @@ fn serialize_conversation_summary(c: &ConversationSummary, include_steps: bool) 
                     "is_account_switch": s.is_account_switch,
                     "active_media_count": s.active_media_count,
                     "active_media_bytes": s.active_media_bytes,
+                    "active_media_breakdown": {
+                        "image": s.active_media_images,
+                        "video": s.active_media_videos,
+                        "audio": s.active_media_audios,
+                        "doc": s.active_media_docs,
+                    },
                 })
             })
             .collect();
@@ -1113,9 +1128,15 @@ pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
             }
             let media_s = if c.active_media_count > 0 {
                 format!(
-                    " 图{}({})",
-                    c.active_media_count,
-                    format_media_size(c.active_media_bytes)
+                    " {}",
+                    format_media_tag(
+                        c.active_media_count,
+                        c.active_media_images,
+                        c.active_media_videos,
+                        c.active_media_audios,
+                        c.active_media_docs,
+                        c.active_media_bytes
+                    )
                 )
             } else {
                 String::new()
@@ -1169,9 +1190,15 @@ pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
             );
             let tc_media_s = if tc.active_media_count > 0 {
                 format!(
-                    " | 多模态 图{}({})",
-                    tc.active_media_count,
-                    format_media_size(tc.active_media_bytes)
+                    " | 多模态 {}",
+                    format_media_tag(
+                        tc.active_media_count,
+                        tc.active_media_images,
+                        tc.active_media_videos,
+                        tc.active_media_audios,
+                        tc.active_media_docs,
+                        tc.active_media_bytes
+                    )
                 )
             } else {
                 String::new()
@@ -1185,8 +1212,9 @@ pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
             ));
         } else {
             let q = snap.target_conversation_query.trim();
-            let q_disp = if q.len() >= 24 && q.contains('-') {
-                format!("{}…", &q[..q.len().min(6)])
+            let q_disp = if q.chars().count() >= 24 && q.contains('-') {
+                let head: String = q.chars().take(6).collect();
+                format!("{head}…")
             } else {
                 q.to_string()
             };
@@ -1309,26 +1337,34 @@ pub fn format_detail_text_report(report: &ConversationDetailReport) -> String {
         ),
     ];
 
-    let cur_mc = report.points.last().map_or(0, |p| p.active_media_count);
-    let cur_mb = report.points.last().map_or(0, |p| p.active_media_bytes);
+    let cur_pt = report.points.last();
     let peak_media_pt = report
         .points
         .iter()
         .max_by_key(|p| (p.active_media_count, p.active_media_bytes));
     if let Some(pm) = peak_media_pt {
         if pm.active_media_count > 0 {
-            let cur_m_s = if cur_mc > 0 {
-                format!("图{}({})", cur_mc, format_media_size(cur_mb))
-            } else {
-                "0项".to_string()
+            let cur_m_s = match cur_pt {
+                Some(cp) if cp.active_media_count > 0 => format_media_tag(
+                    cp.active_media_count,
+                    cp.active_media_images,
+                    cp.active_media_videos,
+                    cp.active_media_audios,
+                    cp.active_media_docs,
+                    cp.active_media_bytes,
+                ),
+                _ => "0项".to_string(),
             };
-            let peak_m_s = format!(
-                "图{}({})",
+            let peak_m_s = format_media_tag(
                 pm.active_media_count,
-                format_media_size(pm.active_media_bytes)
+                pm.active_media_images,
+                pm.active_media_videos,
+                pm.active_media_audios,
+                pm.active_media_docs,
+                pm.active_media_bytes,
             );
             lines.push(format!(
-                "多模态载荷: 当前 {cur_m_s} / 峰值 {peak_m_s}（多图每轮随请求重传会拉高 TTFT 上传耗时，引擎已自动豁免暗限速误判）"
+                "多模态载荷: 当前 {cur_m_s} / 峰值 {peak_m_s}（多模态附件每轮随请求重传会拉高 TTFT 上传耗时，引擎已自动豁免暗限速误判）"
             ));
         }
     }
@@ -1372,9 +1408,15 @@ pub fn format_detail_text_report(report: &ConversationDetailReport) -> String {
         };
         let m_part = if pt.active_media_count > 0 {
             format!(
-                " │ 图{}({})",
-                pt.active_media_count,
-                format_media_size(pt.active_media_bytes)
+                " │ {}",
+                format_media_tag(
+                    pt.active_media_count,
+                    pt.active_media_images,
+                    pt.active_media_videos,
+                    pt.active_media_audios,
+                    pt.active_media_docs,
+                    pt.active_media_bytes
+                )
             )
         } else {
             String::new()

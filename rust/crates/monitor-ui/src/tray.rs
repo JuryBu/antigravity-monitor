@@ -258,7 +258,7 @@ impl TrayController {
     }
 
     pub fn update_status(&mut self, level: &str, tooltip: &str) {
-        if !self.enabled || !self.added || self.hwnd.is_null() {
+        if !self.enabled || self.hwnd.is_null() {
             return;
         }
         let norm_lvl = match level {
@@ -267,11 +267,15 @@ impl TrayController {
             _ => "green",
         };
         let short_tip: String = tooltip.chars().take(120).collect();
+        if !self.added {
+            self.current_level = norm_lvl.to_string();
+            self.current_tip = short_tip;
+            self.add_icon();
+            return;
+        }
         if norm_lvl == self.current_level && short_tip == self.current_tip {
             return;
         }
-        self.current_level = norm_lvl.to_string();
-        self.current_tip = short_tip;
         let Some(&hicon) = self.icons.get(norm_lvl).or_else(|| self.icons.get("green")) else {
             return;
         };
@@ -282,8 +286,16 @@ impl TrayController {
             nid.uID = TRAY_UID;
             nid.uFlags = NIF_ICON | NIF_TIP;
             nid.hIcon = hicon;
-            Self::copy_wide_fixed(&mut nid.szTip, &self.current_tip);
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            Self::copy_wide_fixed(&mut nid.szTip, &short_tip);
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+                self.current_level = norm_lvl.to_string();
+                self.current_tip = short_tip;
+            } else {
+                // Explorer may have restarted or dropped the icon; clear added so next tick re-adds
+                self.added = false;
+                self.current_level = norm_lvl.to_string();
+                self.current_tip = short_tip;
+            }
         }
     }
 

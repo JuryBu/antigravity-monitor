@@ -94,8 +94,8 @@ pub fn live_snap_elapsed_sec(snap: &MonitorSnapshot) -> i64 {
     }
     let now = monitor_core::formatting::now_epoch_f64();
     let diff = now - snap.generated_at;
-    if diff.is_finite() && (0.0..=30.0).contains(&diff) {
-        diff.floor() as i64
+    if diff.is_finite() && diff >= 0.0 {
+        (diff.floor() as i64).min(86_400)
     } else {
         0
     }

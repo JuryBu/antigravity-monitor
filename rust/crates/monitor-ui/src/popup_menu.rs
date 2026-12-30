@@ -4,7 +4,7 @@
 
 use crate::canvas::{to_wide, DibCanvas, DpiScale, FontCache};
 use crate::themes::ThemePalette;
-use crate::topmost::{apply_win11_rounded_corners, get_virtual_screen_bounds};
+use crate::topmost::{apply_win11_rounded_corners, get_monitor_work_area_for_point};
 use std::cell::RefCell;
 use std::sync::Once;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -18,10 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WM_ACTIVATE, WM_CANCELMODE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
     WM_RBUTTONUP, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -323,7 +323,7 @@ fn open_submenu_for(st: &mut ActivePopupState, parent_idx: usize) {
         GetWindowRect(st.root.hwnd, &mut rrc);
     }
     let row_y0 = st.root.row_rects.get(parent_idx).map(|r| r.0).unwrap_or(0);
-    let (vx, vy, vr, vb) = get_virtual_screen_bounds();
+    let (vx, vy, vr, vb) = get_monitor_work_area_for_point(rrc.right, rrc.top + row_y0);
     let mut sx = rrc.right - 2;
     if sx + sw > vr - 4 {
         sx = (rrc.left - sw + 2).max(vx + 4);
@@ -402,6 +402,16 @@ unsafe extern "system" fn menu_wnd_proc(
                 }
             });
             EndPaint(hwnd, &ps);
+            0
+        }
+        WM_CANCELMODE => {
+            POPUP_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(st) = b.as_mut() {
+                        st.done = true;
+                    }
+                }
+            });
             0
         }
         WM_ACTIVATE => {
@@ -615,6 +625,11 @@ pub fn show_themed_popup_menu(
     if items.is_empty() {
         return None;
     }
+    // Re-entrancy guard: refuse overlapping popup session instead of clobbering active HWNDs
+    let already_active = POPUP_STATE.with(|cell| cell.borrow().is_some());
+    if already_active {
+        return None;
+    }
     let root_hwnd = create_menu_hwnd(owner);
     if root_hwnd.is_null() {
         return None;
@@ -630,7 +645,7 @@ pub fn show_themed_popup_menu(
         }
         (pt.x, pt.y)
     });
-    let (vx, vy, vr, vb) = get_virtual_screen_bounds();
+    let (vx, vy, vr, vb) = get_monitor_work_area_for_point(ax, ay);
     let x = ax.clamp(vx + 4, (vr - w - 4).max(vx + 4));
     let mut y = if align_bottom { ay - h } else { ay };
     if y + h > vb - 4 {
@@ -669,6 +684,7 @@ pub fn show_themed_popup_menu(
         }
     });
 
+    let mut deferred_quit_code: Option<i32> = None;
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         loop {
@@ -679,7 +695,12 @@ pub fn show_themed_popup_menu(
                 break;
             }
             let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-            if r <= 0 {
+            if r == 0 {
+                // Preserve WM_QUIT exit code and re-post after destroying popup windows
+                deferred_quit_code = Some(msg.wParam as i32);
+                break;
+            }
+            if r < 0 {
                 break;
             }
             TranslateMessage(&msg);
@@ -702,6 +723,11 @@ pub fn show_themed_popup_menu(
             None
         }
     });
+    if let Some(code) = deferred_quit_code {
+        unsafe {
+            PostQuitMessage(code);
+        }
+    }
     result
 }
 

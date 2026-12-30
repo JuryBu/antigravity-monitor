@@ -8,7 +8,7 @@
 
 推荐通过仓库根目录的无阻塞包装脚本 `agy-watch.cmd` 调用（支持 Windows 10/11，**无 `pause` 阻塞**）：
 
-- **默认原生模式（v8.0.0+）**：当 `bin\antigravity-monitor-cli.exe` 存在且未传入 `--python` 时，直接调用原生 Rust 命令行二进制（冷启 `< 1.0 s`、峰值私有内存 `< 20 MB`，与 Python 输出保持 `schema_version: "1.0"` 100% 兼容）；本地尚未编译时运行 `.\scripts\build_rust.ps1` 即可生成。
+- **默认原生模式（v8.1.2+）**：当 `bin\antigravity-monitor-cli.exe` 存在且未传入 `--python` 时，直接调用原生 Rust 命令行二进制（冷启 `< 1.0 s`、峰值私有内存 `< 20 MB`，与 Python 输出保持 `schema_version: "1.0"` 100% 兼容，支持四类多模态媒体统计字段与严格参数互斥校验）；本地尚未编译时运行 `.\scripts\build_rust.ps1` 即可生成。
 - **自动/手动 Python 回退**：在任意参数位置附加 `--python`，或删除/尚未构建 `bin\antigravity-monitor-cli.exe` 时，自动清空可能干扰 Python 3.9 的 `PYTHONUTF8`，按 `.venv -> venv -> Python 3.14..3.10 -> py launcher` 顺序无缝回退至 `main.py` 并保持 UTF-8 stdout/stderr。
 
 ```powershell

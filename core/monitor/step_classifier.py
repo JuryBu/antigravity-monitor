@@ -39,9 +39,11 @@ from core.monitor.models import (
     _RawStepSlot,
 )
 from core.monitor.freshness_stats import (
+    EPS_FLOOR as _FRESH_EPS_FLOOR,
+    FREQ_MAX_IDLE as _FRESH_FREQ_MAX_IDLE,
     FREQ_SURVIVAL as _FRESH_FREQ_SURVIVAL,
+    IDLE_ATTRIB as _FRESH_IDLE_ATTRIB,
     STREAK_HIGH_SURVIVAL as _FRESH_STREAK_HIGH_SURVIVAL,
-    eval_idle_rewarm_streak as _eval_idle_rewarm_streak,
     fresh_family_index as _fresh_family_index,
     observation_gap_sec as _observation_gap_sec,
 )
@@ -324,9 +326,16 @@ def compute_adaptive_daily_steps_limits(
 def _freshness_sort_key(c: ConversationSummary) -> Tuple[int, float, int, float]:
     if c.freshness_invalid_reason:
         return (0, -float(c.consec_miss), -c.context_tokens, -c.latest_timestamp)
+    if str(getattr(c, "freshness_zone", "") or "") == "expired":
+        return (3, 0.0, -c.context_tokens, -c.latest_timestamp)
     rem = c.freshness_remaining_sec
-    rescue_w = int(getattr(c, "freshness_rescue_sec", 0) or 0) or FRESHNESS_RESCUE_WINDOW_SEC
-    if rem is None or rem < -rescue_w:
+    exp_sec = int(getattr(c, "freshness_expire_sec", 0) or 0)
+    raw_rescue = getattr(c, "freshness_rescue_sec", None)
+    if exp_sec > 0 and raw_rescue is not None:
+        rescue_w = max(0, int(raw_rescue))
+    else:
+        rescue_w = int(raw_rescue or 0) or FRESHNESS_RESCUE_WINDOW_SEC
+    if rem is None or rem <= -rescue_w:
         return (3, 0.0, -c.context_tokens, -c.latest_timestamp)
     size_bonus = 35.0 if c.context_tokens >= 300_000 else (15.0 if c.context_tokens >= 200_000 else 0.0)
     if rem <= 60:  # rescue (-90..0) 与 warn (1..60) 同属高优先抢救桶
@@ -641,6 +650,9 @@ def classify_steps(
     prev_out: int = 0
     # Current no-hit miss streak: (classified_idx, gap_sec, was_idle_rewarm, prev_total_at_step)
     miss_streak: List[Tuple[int, float, bool, int]] = []
+    streak_prod: float = 1.0
+    streak_all_high: bool = True
+    streak_fam: Optional[int] = None
     # Earlier idle_rewarm steps with survival >= 0.80: (classified_idx, prev_total_at_step)
     high_surv_idles: List[Tuple[int, int]] = []
     prev_ts: Optional[float] = None
@@ -654,6 +666,7 @@ def classify_steps(
     has_prior_compact: bool = False
     first_non_ooo_ts: Optional[float] = None
     consumed_rule_watermark: float = 0.0
+    consumed_switch_watermark: float = 0.0
     non_ooo_hit_ts: List[float] = []
     switches = sorted(account_switches) if account_switches else []
     rule_ts = (
@@ -678,6 +691,10 @@ def classify_steps(
             after_checkpoint = bool(item.after_checkpoint)
             media_cnt = int(item.active_media_count or 0)
             media_bytes = int(item.active_media_bytes or 0)
+            media_img = int(getattr(item, "active_media_images", 0) or 0)
+            media_vid = int(getattr(item, "active_media_videos", 0) or 0)
+            media_aud = int(getattr(item, "active_media_audios", 0) or 0)
+            media_doc = int(getattr(item, "active_media_docs", 0) or 0)
             is_error_retry = bool(item.is_error_retry)
         else:
             inp = max(0, int(item.get("input_tokens", 0) or 0))
@@ -690,6 +707,10 @@ def classify_steps(
             after_checkpoint = bool(item.get("after_checkpoint", False))
             media_cnt = int(item.get("active_media_count", 0) or 0)
             media_bytes = int(item.get("active_media_bytes", 0) or 0)
+            media_img = int(item.get("active_media_images", 0) or 0)
+            media_vid = int(item.get("active_media_videos", 0) or 0)
+            media_aud = int(item.get("active_media_audios", 0) or 0)
+            media_doc = int(item.get("active_media_docs", 0) or 0)
             is_error_retry = bool(item.get("is_error_retry", False))
 
         total = inp + cr
@@ -703,11 +724,13 @@ def classify_steps(
         is_delayed_ooo = prev_ts is not None and ts > 0.0 and prev_ts > 0.0 and ts < prev_ts - 5.0
 
         crossed_switch = False
+        matched_switch_ts = 0.0
         if prev_ts is not None and ts > prev_ts and switches:
             for sw_ts in switches:
-                if prev_ts < sw_ts <= ts + 2.0:
+                if sw_ts > consumed_switch_watermark and prev_ts < sw_ts <= ts + 2.0:
                     crossed_switch = True
-                    break
+                    if sw_ts > matched_switch_ts:
+                        matched_switch_ts = sw_ts
 
         latest_t_rule: Optional[float] = None
         if rule_ts and ts > 0.0:
@@ -767,44 +790,64 @@ def classify_steps(
         is_idle_rewarm = prev_ts is not None and ts > 0 and prev_ts > 0 and (ts - prev_ts) >= eff_idle_sec
         step_gap: Optional[float] = None
         fresh_curve: Optional[Any] = None
-        idle_verdict: Optional[Any] = None
         dynamic_flip_streak = False
         dynamic_flip_freq = False
         dynamic_high_surv_cur = False
+        cur_s_val = 0.0
         if freshness_store is not None:
-            fresh_curve = freshness_store.curve(_fresh_family_index(prev_model or model))
+            dyn_fam = _fresh_family_index(prev_model or model)
+            fresh_curve = freshness_store.curve(dyn_fam)
             if prev_ts is not None and ts > 0 and prev_ts > 0:
                 step_gap = _observation_gap_sec(ts, prev_ts, None, prev_out)
             is_idle_rewarm = False
             if is_expected_cold_candidate and step_gap is not None and not is_delayed_ooo:
                 cur_idx_eval = len(classified)
                 min_r10_eval = max(0, cur_idx_eval - 9)
+                if high_surv_idles:
+                    high_surv_idles = [(ih, pth) for ih, pth in high_surv_idles if ih >= min_r10_eval]
                 prior_high_r10 = sum(
                     1
                     for idx_i, _pt_i in high_surv_idles
-                    if idx_i >= min_r10_eval
-                    and idx_i < len(classified)
-                    and classified[idx_i].reason == "idle_rewarm"
+                    if idx_i < len(classified) and classified[idx_i].reason == "idle_rewarm"
                 )
-                cur_streak_gaps = [g for _ci, g, _wi, _pt in miss_streak] + [step_gap]
-                idle_verdict = _eval_idle_rewarm_streak(
-                    fresh_curve,
-                    cur_streak_gaps,
-                    prior_high_r10,
-                )
-                is_idle_rewarm = bool(idle_verdict.idle_ok)
-                if idle_verdict.idle_ok:
-                    dynamic_high_surv_cur = bool(fresh_curve.hit_prob_at(step_gap) >= _FRESH_FREQ_SURVIVAL)
-                elif idle_verdict.gate in ("B1", "B2"):
+                if streak_fam != dyn_fam:
+                    streak_prod = 1.0
+                    streak_all_high = True
+                    for _ci, sg, _wi, _pt in miss_streak:
+                        ps = fresh_curve.hit_prob_at(float(sg))
+                        streak_prod *= max(1e-9, min(1.0, 1.0 - ps))
+                        if ps < _FRESH_STREAK_HIGH_SURVIVAL:
+                            streak_all_high = False
+                    streak_fam = dyn_fam
+                s_cur = fresh_curve.hit_prob_at(float(step_gap))
+                cur_s_val = s_cur
+                eps = max(_FRESH_EPS_FLOOR, min(0.5, float(fresh_curve.eps)))
+                cand_prod = streak_prod * max(1e-9, min(1.0, 1.0 - s_cur))
+                cand_all_high = streak_all_high and (s_cur >= _FRESH_STREAK_HIGH_SURVIVAL)
+                cand_len = len(miss_streak) + 1
+                p_abn = eps / (eps + (1.0 - eps) * cand_prod)
+                p_nat_cur = (1.0 - s_cur) / max(1e-12, (1.0 - s_cur) + eps * s_cur)
+
+                if float(step_gap) < float(fresh_curve.g_idle) or p_nat_cur < _FRESH_IDLE_ATTRIB:
+                    gate = "A"
+                elif p_abn >= 0.5:
+                    gate = "B1"
+                elif cand_len >= 2 and cand_all_high:
+                    gate = "B2"
+                elif prior_high_r10 + (1 if s_cur >= _FRESH_FREQ_SURVIVAL else 0) >= _FRESH_FREQ_MAX_IDLE:
+                    gate = "C"
+                else:
+                    gate = ""
+
+                is_idle_rewarm = (gate == "")
+                if is_idle_rewarm:
+                    dynamic_high_surv_cur = bool(s_cur >= _FRESH_FREQ_SURVIVAL)
+                elif gate in ("B1", "B2"):
                     dynamic_flip_streak = True
-                elif idle_verdict.gate == "C":
+                elif gate == "C":
                     dynamic_flip_freq = True
-                elif idle_verdict.gate == "A" and miss_streak:
-                    # 1:1 with Rust: a short-gap abnormal miss right after idle_rewarm can still trip joint B1/B2
-                    all_high = all(
-                        fresh_curve.hit_prob_at(sg) >= _FRESH_STREAK_HIGH_SURVIVAL for sg in cur_streak_gaps
-                    )
-                    if idle_verdict.p_abn >= 0.5 or (len(cur_streak_gaps) >= 2 and all_high):
+                elif gate == "A" and miss_streak:
+                    if p_abn >= 0.5 or (cand_len >= 2 and cand_all_high):
                         dynamic_flip_streak = True
             elif step_gap is not None:
                 is_idle_rewarm = bool(step_gap >= float(fresh_curve.g_idle))
@@ -888,6 +931,10 @@ def classify_steps(
                 is_account_switch=crossed_switch,
                 active_media_count=media_cnt,
                 active_media_bytes=media_bytes,
+                active_media_images=media_img,
+                active_media_videos=media_vid,
+                active_media_audios=media_aud,
+                active_media_docs=media_doc,
                 wasted_cold_tokens=step_wasted,
             )
         )
@@ -909,6 +956,9 @@ def classify_steps(
                 g_val = float(step_gap or 0.0)
                 pt_b = int(prev_total or 0)
                 miss_streak.append((cur_ci, g_val, True, pt_b))
+                streak_prod *= max(1e-9, min(1.0, 1.0 - cur_s_val))
+                if cur_s_val < _FRESH_STREAK_HIGH_SURVIVAL:
+                    streak_all_high = False
                 if dynamic_high_surv_cur:
                     high_surv_idles.append((cur_ci, pt_b))
             elif cls == "abnormal_miss":
@@ -926,10 +976,18 @@ def classify_steps(
                             _flip_to_abn(idx_h, pt_h)
                     high_surv_idles = [(ih, pth) for ih, pth in high_surv_idles if ih < min_r10_idx]
                 miss_streak.append((cur_ci, g_val, False, pt_b))
+                streak_prod *= max(1e-9, min(1.0, 1.0 - cur_s_val))
+                if cur_s_val < _FRESH_STREAK_HIGH_SURVIVAL:
+                    streak_all_high = False
             else:
                 miss_streak = []
+                streak_prod = 1.0
+                streak_all_high = True
+                streak_fam = None
         # Do not let an out-of-order delayed historical step clobber the forward cursor or rule watermark
         if not is_delayed_ooo:
+            if reason == "account_switch" and matched_switch_ts > consumed_switch_watermark:
+                consumed_switch_watermark = matched_switch_ts
             if latest_t_rule is not None and latest_t_rule > consumed_rule_watermark:
                 # Advance monotonic watermark on ANY expected_cold after t_rule (including <32K)
                 # OR when an abnormal_miss was explicitly blocked from reusing t_rule by an ongoing miss/rule_change chain

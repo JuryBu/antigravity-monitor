@@ -3,16 +3,18 @@
 
 use crate::canvas::{to_wide, DibCanvas, DpiScale, FontCache};
 use crate::themes::{Rgb, ThemePalette};
-use crate::topmost::{apply_win11_rounded_corners, get_virtual_screen_bounds};
+use crate::topmost::{
+    apply_win11_rounded_corners, get_dpi_for_point, get_monitor_work_area_for_point,
+};
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSW, WS_POPUP,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, MA_NOACTIVATE,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TOOLTIP_CLASS: &str = "AgyMonitorTooltipWndV8";
@@ -37,7 +39,10 @@ unsafe extern "system" fn tooltip_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // Click/hover pass-through so a flipped tooltip near bottom-right NEVER steals WM_MOUSELEAVE and flickers!
+        WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_DPICHANGED => 0,
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -79,7 +84,7 @@ impl TooltipWindow {
             let hinst = GetModuleHandleW(std::ptr::null());
             let cls_w = to_wide(TOOLTIP_CLASS);
             let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: 0,
                 lpfnWndProc: Some(tooltip_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
@@ -152,11 +157,15 @@ impl TooltipWindow {
             self.hide();
             return;
         }
-        let dpi = DpiScale::for_hwnd(self.hwnd);
+        // Query target monitor work area & effective DPI from cursor position FIRST (fixes cross-monitor DPI mismatch)
+        let (vx, vy, vr, vb) = get_monitor_work_area_for_point(cursor_x, cursor_y);
+        let dpi = DpiScale::from_dpi(get_dpi_for_point(cursor_x, cursor_y));
         let pad_x = dpi.px(10);
         let pad_y = dpi.px(8);
-        let max_text_w = dpi.px(440);
+        let max_text_w = dpi.px(520).min(((vr - vx) - pad_x * 2 - dpi.px(24)).max(dpi.px(200)));
+        let max_win_h = dpi.px(560).min(((vb - vy) - dpi.px(24)).max(dpi.px(160)));
         let line_gap = dpi.px(3);
+        let muted_col = theme.text_muted;
 
         let (win_w, win_h) = TOOLTIP_STATE.with(|cell| {
             let mut opt = cell.borrow_mut();
@@ -172,21 +181,29 @@ impl TooltipWindow {
             st.bg = theme.card_bg;
             st.border = theme.border;
             st.lines = lines;
-            st.canvas.ensure_size(max_text_w + pad_x * 2, dpi.px(64));
+            // Lightweight measurement DC without allocating a temporary DIBSection
+            st.canvas.ensure_measure_dc();
 
+            // Pass 1: measure natural single-line width to determine final content_w
             let mut max_w = dpi.px(140);
+            for (txt, _, bold) in &st.lines {
+                let font = st.fonts.get(dpi, false, if *bold { 92 } else { 88 }, *bold);
+                let (tw, _th) = st.canvas.measure_text(txt, font);
+                let clamped_w = (tw + dpi.px(2)).min(max_text_w);
+                if clamped_w > max_w {
+                    max_w = clamped_w;
+                }
+            }
+            let content_w = max_w.min(max_text_w);
+
+            // Pass 2: measure wrapped heights at the EXACT final `content_w` (eliminates wrap-height mismatch clipping)
             let mut total_h = pad_y * 2;
             let mut row_heights = Vec::with_capacity(st.lines.len());
             for (txt, _, bold) in &st.lines {
                 let font = st.fonts.get(dpi, false, if *bold { 92 } else { 88 }, *bold);
-                let (tw, _th) = st.canvas.measure_text(txt, font);
-                let clamped_w = tw.min(max_text_w);
-                if clamped_w > max_w {
-                    max_w = clamped_w;
-                }
                 let mh = st
                     .canvas
-                    .measure_wrapped_height(txt, font, max_text_w)
+                    .measure_wrapped_height(txt, font, content_w)
                     .max(dpi.px(16));
                 row_heights.push(mh);
                 total_h += mh + line_gap;
@@ -194,23 +211,51 @@ impl TooltipWindow {
             if !row_heights.is_empty() {
                 total_h -= line_gap;
             }
-            let w = (max_w + pad_x * 2).min(max_text_w + pad_x * 2);
-            let h = total_h.min(dpi.px(560)).max(dpi.px(28));
+            let w = content_w + pad_x * 2;
+            let h = total_h.min(max_win_h).max(dpi.px(28));
 
-            st.canvas.ensure_size(w, h);
+            if !st.canvas.ensure_size(w, h) {
+                return (w, h);
+            }
             st.canvas.clear(st.bg);
-            st.canvas.stroke_rect(0, 0, w, h, st.border);
             let mut cy = pad_y;
-            for ((txt, col, bold), rh) in st.lines.iter().zip(row_heights.iter()) {
+            let foot_reserve = dpi.px(18);
+            let total_rows = st.lines.len();
+            for (idx, ((txt, col, bold), rh)) in st.lines.iter().zip(row_heights.iter()).enumerate() {
+                let remaining = total_rows.saturating_sub(idx);
+                let bottom_limit = if remaining > 1 {
+                    h - pad_y - foot_reserve
+                } else {
+                    h - pad_y
+                };
+                if cy + *rh > bottom_limit && idx > 0 {
+                    let f_foot = st.fonts.get(dpi, false, 84, false);
+                    let more_txt = format!("… 其余 {remaining} 行已折叠（单击打开详情窗查看）");
+                    st.canvas.draw_text_single(
+                        pad_x,
+                        (h - pad_y - foot_reserve).max(cy),
+                        content_w,
+                        foot_reserve,
+                        &more_txt,
+                        f_foot,
+                        muted_col,
+                        false,
+                    );
+                    break;
+                }
                 let font = st.fonts.get(dpi, false, if *bold { 92 } else { 88 }, *bold);
-                st.canvas
-                    .draw_text_wrapped(pad_x, cy, w - pad_x * 2, *rh, txt, font, *col);
+                let avail_h = (h - pad_y - cy).max(0);
+                if avail_h > 0 {
+                    st.canvas
+                        .draw_text_wrapped(pad_x, cy, content_w, (*rh).min(avail_h), txt, font, *col);
+                }
                 cy += *rh + line_gap;
             }
+            // Draw outer border LAST so no text can ever paint over the bottom edge
+            st.canvas.stroke_rect(0, 0, w, h, st.border);
             (w, h)
         });
 
-        let (vx, vy, vr, vb) = get_virtual_screen_bounds();
         let mut x = cursor_x + dpi.px(14);
         let mut y = cursor_y + dpi.px(18);
         if x + win_w > vr - 6 {
@@ -219,10 +264,20 @@ impl TooltipWindow {
         if y + win_h > vb - 6 {
             y = (cursor_y - win_h - dpi.px(12)).max(vy + 6);
         }
+        x = x.clamp(vx + 4, (vr - win_w - 4).max(vx + 4));
+        y = y.clamp(vy + 4, (vb - win_h - 4).max(vy + 4));
 
         unsafe {
             let z = if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            SetWindowPos(self.hwnd, z, x, y, win_w, win_h, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            SetWindowPos(
+                self.hwnd,
+                z,
+                x,
+                y,
+                win_w,
+                win_h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
+            );
             InvalidateRect(self.hwnd, std::ptr::null(), 0);
             if !self.visible {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -238,6 +293,13 @@ impl TooltipWindow {
             }
             self.visible = false;
         }
+        // Release tooltip DIBSection immediately on hide so high-DPI idle RSS stays ultra-low
+        TOOLTIP_STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.canvas.release();
+                st.lines.clear();
+            }
+        });
     }
 
     pub fn destroy(&mut self) {

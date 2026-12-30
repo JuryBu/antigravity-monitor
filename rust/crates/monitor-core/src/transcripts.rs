@@ -8,7 +8,10 @@
 //! - Full tracking of `CHECKPOINT` / `USER_INPUT` reverts, local media allowlist sizes,
 //!   last-16 `ERROR_MESSAGE` events, 30s error-retry markers, and `USER_EXPLICIT` / subagent flags.
 
-use crate::formatting::{parse_iso_timestamp, parse_pbtxt_title};
+use crate::formatting::{
+    classify_media_category, parse_iso_timestamp, parse_pbtxt_title, MEDIA_CAT_AUDIO,
+    MEDIA_CAT_IMAGE, MEDIA_CAT_VIDEO,
+};
 use crate::models::RawStepSlot;
 use crate::sqlite_reader::SummaryDbRow;
 use std::collections::{BTreeMap, HashMap};
@@ -25,7 +28,7 @@ const COMPACT_STEP_MIN_TAIL: usize = 64;
 const COMPACT_STEP_RETENTION_SEC: f64 = 25.0 * 3600.0;
 const SEEK_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const SEEK_PREWARM_BYTES: u64 = 2 * 1024 * 1024;
-const MEDIA_ANCHOR_MAX_BACK_BYTES: u64 = 8 * 1024 * 1024;
+const MEDIA_ANCHOR_MAX_BACK_BYTES: u64 = 4 * 1024 * 1024;
 const HEADER_ROLE_PROBE_BYTES: usize = 64 * 1024;
 const HEADER_ROLE_PROBE_MAX_BYTES: usize = 256 * 1024;
 const MEDIA_SIZE_CACHE_CAP: usize = 1024;
@@ -111,6 +114,33 @@ impl FixedTailRing {
         } else if self.pos > 0 {
             out.extend_from_slice(&self.buf[..self.pos]);
         }
+    }
+
+    #[inline]
+    fn contains_bytes(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if !self.full {
+            return contains_bytes(&self.buf[..self.pos], needle);
+        }
+        let a = &self.buf[self.pos..self.cap];
+        let b = &self.buf[..self.pos];
+        if contains_bytes(a, needle) || contains_bytes(b, needle) {
+            return true;
+        }
+        // Check wrap seam spanning end of `a` and start of `b`
+        if needle.len() > 1 && !a.is_empty() && !b.is_empty() {
+            let take_a = a.len().min(needle.len() - 1);
+            let take_b = b.len().min(needle.len() - 1);
+            let mut seam = [0u8; 32];
+            if take_a + take_b <= seam.len() {
+                seam[..take_a].copy_from_slice(&a[a.len() - take_a..]);
+                seam[take_a..take_a + take_b].copy_from_slice(&b[..take_b]);
+                return contains_bytes(&seam[..take_a + take_b], needle);
+            }
+        }
+        false
     }
 }
 
@@ -298,10 +328,14 @@ fn line_cap_for_head(head: &[u8]) -> (usize, usize) {
     let scan = &head[..head.len().min(512)];
     if contains_bytes(scan, b"\"USER_INPUT\"") {
         (MAX_USER_INPUT_LINE_BYTES, LONG_USER_KEEP_TAIL)
+    } else if contains_bytes(scan, b"\"GENERIC\"") {
+        // Antigravity 2.0 `GENERIC` tool lines can be multi-100KB; trailing `"media":[...]`
+        // lives in the final 4 KiB, so keep 1 KiB head + 4 KiB tail without buffering 64 KiB text!
+        (LONG_LINE_KEEP_HEAD, 4096)
     } else if contains_bytes(scan, b"\"ERROR_MESSAGE\"") {
         (MAX_ERROR_LINE_BYTES, LONG_LINE_KEEP_TAIL)
     } else if contains_bytes(scan, b"\"media\"") {
-        (MAX_FULL_LINE_BYTES, LONG_LINE_KEEP_TAIL)
+        (MAX_USER_INPUT_LINE_BYTES, LONG_USER_KEEP_TAIL)
     } else {
         // PLANNER_RESPONSE / CHECKPOINT / TOOL_RESULT without media: all scalar fields live in first 640B or last 1024B!
         (LONG_LINE_KEEP_HEAD, LONG_LINE_KEEP_TAIL)
@@ -470,23 +504,186 @@ fn read_head_tail_jsonl_line(
     (total, false)
 }
 
-/// Zero-DOM extractor for `"uri":"..."` entries inside a `"media":[...]` slice.
-fn extract_media_uris_fast<'a>(buf: &'a [u8]) -> Vec<&'a str> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MediaTotals {
+    count: i32,
+    bytes: u64,
+    images: u16,
+    videos: u16,
+    audios: u16,
+    docs: u16,
+}
+
+#[inline]
+fn canonical_media_key(uri: &str) -> String {
+    if let Some(p) = resolve_safe_local_media_path(uri) {
+        let norm = p.replace('\\', "/");
+        #[cfg(windows)]
+        {
+            return norm.to_lowercase();
+        }
+        #[cfg(not(windows))]
+        {
+            return norm;
+        }
+    }
+    uri.trim().to_string()
+}
+
+fn compute_unique_media_totals(active_media: &HashMap<(i64, String), (u8, u64)>) -> MediaTotals {
+    if active_media.is_empty() {
+        return MediaTotals::default();
+    }
+    // Deduplicate by canonical asset URI so reading 4 clips from the same MP4 does not 4x file size,
+    // while keeping per-(step, uri) entries intact so reverting one clip never erases earlier clips.
+    let mut seen: HashMap<&str, (u8, u64)> = HashMap::with_capacity(active_media.len());
+    for ((_, key), &(cat, sz)) in active_media {
+        seen.entry(key.as_str())
+            .and_modify(|e| {
+                if sz > e.1 {
+                    e.1 = sz;
+                }
+            })
+            .or_insert((cat, sz));
+    }
+    let mut out = MediaTotals {
+        count: seen.len() as i32,
+        ..Default::default()
+    };
+    for (cat, sz) in seen.into_values() {
+        out.bytes = out.bytes.saturating_add(sz);
+        match cat {
+            MEDIA_CAT_IMAGE => out.images = out.images.saturating_add(1),
+            MEDIA_CAT_VIDEO => out.videos = out.videos.saturating_add(1),
+            MEDIA_CAT_AUDIO => out.audios = out.audios.saturating_add(1),
+            _ => out.docs = out.docs.saturating_add(1),
+        }
+    }
+    out
+}
+
+fn insert_active_media_item(
+    step_idx: i64,
+    mime_type: &str,
+    uri: &str,
+    active_media: &mut HashMap<(i64, String), (u8, u64)>,
+    lookup_media_size: &mut dyn FnMut(&str) -> u64,
+) {
+    let raw_u = uri.trim();
+    if raw_u.is_empty() {
+        return;
+    }
+    let canon = canonical_media_key(raw_u);
+    let key = (step_idx, canon);
+    if active_media.contains_key(&key) {
+        return;
+    }
+    let cat = classify_media_category(mime_type, raw_u);
+    let sz = lookup_media_size(raw_u);
+    active_media.insert(key, (cat, sz));
+    while active_media.len() > MAX_ACTIVE_MEDIA_ENTRIES {
+        if let Some(oldest_k) = active_media
+            .keys()
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .cloned()
+        {
+            active_media.remove(&oldest_k);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Decode a JSON string literal slice starting right after the opening `"` (stops at unescaped `"`).
+fn decode_json_string_at(slice: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut i = start;
+    let mut has_esc = false;
+    while i < slice.len() {
+        let b = slice[i];
+        if b == b'"' {
+            let end = i;
+            if !has_esc {
+                let s = std::str::from_utf8(&slice[start..end]).ok()?;
+                return Some((s.to_string(), end + 1));
+            }
+            // Quote-wrap and delegate full escape/surrogate decoding to serde_json
+            let mut quoted = Vec::with_capacity(end - start + 2);
+            quoted.push(b'"');
+            quoted.extend_from_slice(&slice[start..end]);
+            quoted.push(b'"');
+            let decoded: String = serde_json::from_slice(&quoted).ok()?;
+            return Some((decoded, end + 1));
+        }
+        if b == b'\\' {
+            has_esc = true;
+            i = i.saturating_add(2);
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-DOM extractor for `(mime_type, uri)` entries inside the trailing top-level `"media":[...]` array.
+/// Properly decodes JSON escapes (including Windows `\\` paths) and ignores nested objects.
+fn extract_media_items_fast(buf: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let start = find_bytes(buf, b"\"media\":[")
-        .or_else(|| find_bytes(buf, b"\"media\": ["));
-    let Some(mut pos) = start else {
+    // Search from the end first because `"media":[...]` sits at the tail of USER_INPUT / GENERIC lines,
+    // preventing false hits on literal `"media":[` snippets pasted earlier inside `content`.
+    let start = memchr::memmem::rfind(buf, b"\"media\":[")
+        .or_else(|| memchr::memmem::rfind(buf, b"\"media\": ["))
+        .or_else(|| {
+            // Flexible whitespace between `"media"`, `:`, and `[`
+            let mut scan = buf;
+            while let Some(pos) = memchr::memmem::rfind(scan, b"\"media\"") {
+                let mut k = pos + 7;
+                while k < buf.len() && matches!(buf[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if k < buf.len() && buf[k] == b':' {
+                    k += 1;
+                    while k < buf.len() && matches!(buf[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if k < buf.len() && buf[k] == b'[' {
+                        return Some(pos);
+                    }
+                }
+                scan = &scan[..pos];
+            }
+            None
+        });
+    let Some(pos) = start else {
         return out;
     };
     let mut slice = &buf[pos..];
-    // Stop at closing ']' of the media array (ignoring escaped quotes)
-    if let Some(arr_start) = slice.iter().position(|&b| b == b'[') {
-        slice = &slice[arr_start + 1..];
+    let Some(arr_start) = slice.iter().position(|&b| b == b'[') else {
+        return out;
+    };
+    slice = &slice[arr_start + 1..];
+
+    // Walk direct `{ ... }` children inside the `"media"` array
+    let mut i = 0usize;
+    while i < slice.len() {
+        while i < slice.len() && matches!(slice[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= slice.len() || slice[i] == b']' {
+            break;
+        }
+        if slice[i] != b'{' {
+            // Skip unexpected non-object element safely
+            i += 1;
+            continue;
+        }
+        // Locate matching closing '}' for this direct child object
+        let obj_start = i + 1;
         let mut depth = 1usize;
         let mut in_str = false;
         let mut esc = false;
-        let mut end = slice.len();
-        for (i, &b) in slice.iter().enumerate() {
+        i += 1;
+        while i < slice.len() && depth > 0 {
+            let b = slice[i];
             if in_str {
                 if esc {
                     esc = false;
@@ -497,51 +694,76 @@ fn extract_media_uris_fast<'a>(buf: &'a [u8]) -> Vec<&'a str> {
                 }
             } else if b == b'"' {
                 in_str = true;
-            } else if b == b'[' {
+            } else if b == b'{' {
                 depth += 1;
-            } else if b == b']' {
+            } else if b == b'}' {
                 depth -= 1;
-                if depth == 0 {
-                    end = i;
-                    break;
-                }
             }
+            i += 1;
         }
-        slice = &slice[..end];
-    }
-    pos = 0;
-    while pos < slice.len() {
-        let Some(rel) = find_bytes(&slice[pos..], b"\"uri\"") else {
+        if depth != 0 {
             break;
-        };
-        let mut i = pos + rel + 5;
-        while i < slice.len() && matches!(slice[i], b' ' | b'\t') {
-            i += 1;
         }
-        if i < slice.len() && slice[i] == b':' {
-            i += 1;
-            while i < slice.len() && matches!(slice[i], b' ' | b'\t') {
-                i += 1;
-            }
-            if i < slice.len() && slice[i] == b'"' {
-                i += 1;
-                let s_start = i;
-                while i < slice.len() && slice[i] != b'"' && slice[i] != b'\\' {
-                    i += 1;
+        let obj = &slice[obj_start..i - 1];
+        // Parse only direct top-level keys of this object (`uri` & `mime_type`)
+        let mut uri = String::new();
+        let mut mime = String::new();
+        let mut j = 0usize;
+        let mut sub_depth = 0usize;
+        while j < obj.len() {
+            let b = obj[j];
+            if sub_depth > 0 {
+                if b == b'"' {
+                    if let Some((_, next_j)) = decode_json_string_at(obj, j + 1) {
+                        j = next_j;
+                        continue;
+                    } else {
+                        break;
+                    }
+                } else if b == b'{' || b == b'[' {
+                    sub_depth += 1;
+                } else if b == b'}' || b == b']' {
+                    sub_depth -= 1;
                 }
-                if i < slice.len() && slice[i] == b'"' {
-                    if let Ok(u) = std::str::from_utf8(&slice[s_start..i]) {
-                        let u_tr = u.trim();
-                        if !u_tr.is_empty() {
-                            out.push(u_tr);
+                j += 1;
+                continue;
+            }
+            if b == b'"' {
+                if let Some((key, mut next_j)) = decode_json_string_at(obj, j + 1) {
+                    while next_j < obj.len() && matches!(obj[next_j], b' ' | b'\t' | b'\r' | b'\n') {
+                        next_j += 1;
+                    }
+                    if next_j < obj.len() && obj[next_j] == b':' {
+                        next_j += 1;
+                        while next_j < obj.len() && matches!(obj[next_j], b' ' | b'\t' | b'\r' | b'\n') {
+                            next_j += 1;
+                        }
+                        if next_j < obj.len() && obj[next_j] == b'"' {
+                            if let Some((val, after_v)) = decode_json_string_at(obj, next_j + 1) {
+                                if key == "uri" {
+                                    uri = val;
+                                } else if key == "mime_type" || key == "mimeType" {
+                                    mime = val;
+                                }
+                                j = after_v;
+                                continue;
+                            }
+                        } else if next_j < obj.len() && (obj[next_j] == b'{' || obj[next_j] == b'[') {
+                            sub_depth = 1;
+                            j = next_j + 1;
+                            continue;
                         }
                     }
-                    pos = i + 1;
+                    j = next_j;
                     continue;
                 }
             }
+            j += 1;
         }
-        pos = pos + rel + 5;
+        let u_tr = uri.trim();
+        if !u_tr.is_empty() {
+            out.push((mime, u_tr.to_string()));
+        }
     }
     out
 }
@@ -687,6 +909,10 @@ struct CompactStepSlot {
     output_tokens: i64,
     active_media_bytes: u64,
     active_media_count: i32,
+    active_media_images: u16,
+    active_media_videos: u16,
+    active_media_audios: u16,
+    active_media_docs: u16,
     model_id: u16,
     flags: u8, // 1=has_step_index, 2=after_checkpoint, 4=after_revert, 8=is_error_retry
 }
@@ -709,7 +935,7 @@ pub struct TranscriptCacheEntry {
     pub error_events: Vec<TranscriptErrorSnap>,
     pub user_input_snaps: Vec<TranscriptUserSnap>,
     pub last_ctx: i64,
-    pub active_media: HashMap<(i64, String), u64>,
+    pub active_media: HashMap<(i64, String), (u8, u64)>,
     pub pending_checkpoint: bool,
     pub pending_revert: bool,
     pub seen_max_planner_step: i64,
@@ -724,6 +950,7 @@ struct IncParseMeta {
     last_error_ts: f64,
     last_user_si: Option<i64>,
     active_media_bytes: u64,
+    media_totals: MediaTotals,
     saw_media_anchor: bool,
 }
 
@@ -746,7 +973,7 @@ struct CompactTranscript {
     error_events: Vec<TranscriptErrorSnap>,
     user_input_snaps: Vec<TranscriptUserSnap>,
     last_ctx: i64,
-    active_media: HashMap<(i64, String), u64>,
+    active_media: HashMap<(i64, String), (u8, u64)>,
     pending_checkpoint: bool,
     pending_revert: bool,
     seen_max_planner_step: i64,
@@ -836,6 +1063,10 @@ impl CompactTranscript {
             output_tokens: slot.output_tokens,
             active_media_bytes: slot.active_media_bytes,
             active_media_count: slot.active_media_count,
+            active_media_images: slot.active_media_images,
+            active_media_videos: slot.active_media_videos,
+            active_media_audios: slot.active_media_audios,
+            active_media_docs: slot.active_media_docs,
             model_id: mid,
             flags,
         });
@@ -965,6 +1196,10 @@ impl CompactTranscript {
                 after_revert: (s.flags & 4) != 0,
                 active_media_count: s.active_media_count,
                 active_media_bytes: s.active_media_bytes,
+                active_media_images: s.active_media_images,
+                active_media_videos: s.active_media_videos,
+                active_media_audios: s.active_media_audios,
+                active_media_docs: s.active_media_docs,
                 is_error_retry: (s.flags & 8) != 0,
             });
         }
@@ -1196,33 +1431,35 @@ fn probe_first_planner_ts(fh: &mut File, file_size: u64) -> Option<f64> {
     None
 }
 
-/// Optional bounded backward anchor scan (max 8 MiB before `start`) for active media on live slow/error chats.
-/// Scans ONLY `CHECKPOINT` / `USER_INPUT` lines, skipping `PLANNER_RESPONSE` / `TOOL_RESULT`.
+/// Bounded zero-allocation backward scan (<= 4 MiB before `seek_start`, stacked on top of the
+/// 2 MiB binary-seek prewarm -> 6 MiB total coverage) to recover active media state across
+/// `CHECKPOINT` / `USER_INPUT` / `GENERIC` / media-bearing lines before the seek cutoff.
 fn backscan_media_anchor(
     fh: &mut File,
     seek_start: u64,
     lookup_media_size: &mut dyn FnMut(&str) -> u64,
-) -> (HashMap<(i64, String), u64>, u64) {
-    let mut active_media: HashMap<(i64, String), u64> = HashMap::new();
-    let mut media_bytes: u64 = 0;
+) -> (HashMap<(i64, String), (u8, u64)>, MediaTotals) {
+    let mut active_media: HashMap<(i64, String), (u8, u64)> = HashMap::new();
     if seek_start == 0 {
-        return (active_media, 0);
+        return (active_media, MediaTotals::default());
     }
     let back_from = seek_start.saturating_sub(MEDIA_ANCHOR_MAX_BACK_BYTES);
     let align_start = find_next_line_start(fh, back_from, seek_start).unwrap_or(back_from);
     if align_start >= seek_start || fh.seek(SeekFrom::Start(align_start)).is_err() {
-        return (active_media, 0);
+        return (active_media, MediaTotals::default());
     }
     let Ok(sub_fh) = fh.try_clone() else {
-        return (active_media, 0);
+        return (active_media, MediaTotals::default());
     };
     let mut reader = BufReader::with_capacity(64 * 1024, sub_fh);
-    let mut line_buf = Vec::with_capacity(2048);
-    let mut tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut combined = Vec::with_capacity(5120);
+    let mut tail_ring = FixedTailRing::new(4096);
     let mut pos = align_start;
+    let mut seen_max_si: Option<i64> = None;
     while pos < seek_start {
         let (n, ended_nl) =
-            read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_ring, 1024, LONG_USER_KEEP_TAIL);
+            read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_ring, 1024, 4096);
         if n == 0 || !ended_nl {
             break;
         }
@@ -1231,37 +1468,34 @@ fn backscan_media_anchor(
         let lt = extract_json_str_fast(head, b"\"type\"");
         if lt == Some("CHECKPOINT") {
             active_media.clear();
-            media_bytes = 0;
-        } else if lt == Some("USER_INPUT") {
-            let mut combined = line_buf.clone();
-            tail_ring.append_to(&mut combined);
-            if contains_bytes(&combined, b"\"media\"") {
-                let m_si = extract_json_i64_fast(head, b"\"step_index\"").unwrap_or(0);
-                for uri in extract_media_uris_fast(&combined) {
-                    let key = (m_si, uri.to_string());
-                    if !active_media.contains_key(&key) {
-                        let sz = lookup_media_size(uri);
-                        active_media.insert(key, sz);
-                        media_bytes = media_bytes.saturating_add(sz);
-                        while active_media.len() > MAX_ACTIVE_MEDIA_ENTRIES {
-                            if let Some(oldest_k) = active_media
-                                .keys()
-                                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                                .cloned()
-                            {
-                                if let Some(old_sz) = active_media.remove(&oldest_k) {
-                                    media_bytes = media_bytes.saturating_sub(old_sz);
-                                }
-                            } else {
-                                break;
-                            }
-                        }
+            seen_max_si = extract_json_i64_fast(head, b"\"step_index\"");
+        } else if lt == Some("PLANNER_RESPONSE") {
+            if let Some(si) = extract_json_i64_fast(head, b"\"step_index\"") {
+                if seen_max_si.is_some_and(|sp| si < sp) {
+                    active_media.retain(|(msi, _), _| *msi < si);
+                }
+                seen_max_si = Some(si);
+            }
+        } else if matches!(lt, Some("USER_INPUT") | Some("GENERIC") | Some("MEDIA") | Some("ATTACHMENT") | None) {
+            let m_si = extract_json_i64_fast(head, b"\"step_index\"").unwrap_or_else(|| seen_max_si.unwrap_or(0));
+            if lt == Some("USER_INPUT") && seen_max_si.is_some_and(|sp| m_si <= sp && m_si > 0) {
+                active_media.retain(|(msi, _), _| *msi < m_si);
+            }
+            // Zero-allocation fast reject for 99.9% of tool/text lines that carry no `"media"` array!
+            if contains_bytes(&line_buf, b"\"media\"") || tail_ring.contains_bytes(b"\"media\"") {
+                combined.clear();
+                combined.extend_from_slice(&line_buf);
+                tail_ring.append_to(&mut combined);
+                if contains_bytes(&combined, b"\"media\":[") || contains_bytes(&combined, b"\"media\": [") {
+                    for (mime, uri) in extract_media_items_fast(&combined) {
+                        insert_active_media_item(m_si, &mime, &uri, &mut active_media, lookup_media_size);
                     }
                 }
             }
         }
     }
-    (active_media, media_bytes)
+    let totals = compute_unique_media_totals(&active_media);
+    (active_media, totals)
 }
 
 #[inline]
@@ -1450,7 +1684,11 @@ fn resolve_safe_local_media_path(raw: &str) -> Option<String> {
         return None;
     }
 
-    let cand: String = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
+    let cand: String = if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    {
         let after_scheme = &trimmed[5..];
         let without_qf = after_scheme
             .split(&['?', '#'][..])
@@ -1619,6 +1857,31 @@ fn parse_transcript_cold_standalone(
     } else {
         (false, false)
     };
+    let mut local_media_cache: HashMap<String, u64> = HashMap::new();
+    let (init_media, init_totals) = if seek_start > 0
+        && (now_ts <= 0.0 || now_ts - fallback_mtime <= 3600.0)
+    {
+        backscan_media_anchor(&mut fh, seek_start, &mut |uri| {
+            let raw = uri.trim();
+            if raw.is_empty() {
+                return 0;
+            }
+            if let Some(&sz) = local_media_cache.get(raw) {
+                return sz;
+            }
+            let sz = resolve_safe_local_media_path(raw)
+                .and_then(|p| fs::metadata(p).ok())
+                .filter(|m| m.is_file() && m.len() > 0)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if local_media_cache.len() < MEDIA_SIZE_CACHE_CAP {
+                local_media_cache.insert(raw.to_string(), sz);
+            }
+            sz
+        })
+    } else {
+        (HashMap::new(), MediaTotals::default())
+    };
     if fh.seek(SeekFrom::Start(seek_start)).is_err() {
         return None;
     }
@@ -1638,21 +1901,19 @@ fn parse_transcript_cold_standalone(
         },
         has_user_explicit: hdr_ue,
         has_subagent_marker: hdr_sm,
+        active_media: init_media,
         ..TranscriptCacheEntry::default()
     };
-    let mut full_inc = IncParseMeta::default();
-    let mut local_media_cache: HashMap<String, u64> = HashMap::new();
+    let mut full_inc = IncParseMeta {
+        active_media_bytes: init_totals.bytes,
+        media_totals: init_totals,
+        ..IncParseMeta::default()
+    };
     let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
     let mut long_tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
     let mut consumed_offset: u64 = seek_start;
     let mut tail_sig = StackTailSig::default();
-    let media_stat_floor = if now_ts > 0.0 {
-        (now_ts - 3600.0).max(0.0)
-    } else if lookback_cutoff > 0.0 {
-        (lookback_cutoff - 600.0).max(0.0)
-    } else {
-        0.0
-    };
+    let mut unterminated_eof_parsed = false;
 
     loop {
         let (n, ended_nl, _trunc) = read_bounded_jsonl_line(
@@ -1679,7 +1940,7 @@ fn parse_transcript_cold_standalone(
                 &mut full_entry,
                 &mut full_inc,
                 fallback_mtime,
-                media_stat_floor,
+                0.0,
                 &mut |uri| {
                     let raw = uri.trim();
                     if raw.is_empty() {
@@ -1701,18 +1962,19 @@ fn parse_transcript_cold_standalone(
             );
         } else {
             // Only accept an EOF line without '\n' if it parses as a genuinely complete JSON object;
-            // never swallow nested-'}' truncated half-lines and NEVER reset consumed_offset to 0!
+            // clear tail_sig afterwards so appending '\n' later forces a clean re-read instead of double-counting!
             let tr_strip = trim_ascii_whitespace(&line_buf);
             if tr_strip.starts_with(b"{")
                 && tr_strip.ends_with(b"}")
                 && serde_json::from_slice::<serde_json::Value>(tr_strip).is_ok()
             {
+                unterminated_eof_parsed = true;
                 Self::parse_line_with_media_lookup_ex(
                     tr_strip,
                     &mut full_entry,
                     &mut full_inc,
                     fallback_mtime,
-                    media_stat_floor,
+                    0.0,
                     &mut |uri| {
                         let raw = uri.trim();
                         if raw.is_empty() {
@@ -1736,48 +1998,10 @@ fn parse_transcript_cold_standalone(
         }
     }
 
-    // Bounded backward media anchor probe ONLY for active chats with recent errors and no prewarm anchor.
-    let need_anchor = seek_start > 0
-        && !full_inc.saw_media_anchor
-        && !full_entry.error_events.is_empty()
-        && (now_ts <= 0.0 || now_ts - full_inc.max_step_ts <= 1800.0);
-    if need_anchor {
-        let mut fh_back = reader.into_inner();
-        let (anchor_media, anchor_bytes) = backscan_media_anchor(&mut fh_back, seek_start, &mut |uri| {
-            let raw = uri.trim();
-            if raw.is_empty() {
-                return 0;
-            }
-            if let Some(&sz) = local_media_cache.get(raw) {
-                return sz;
-            }
-            let sz = resolve_safe_local_media_path(raw)
-                .and_then(|p| fs::metadata(p).ok())
-                .filter(|m| m.is_file() && m.len() > 0)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if local_media_cache.len() < MEDIA_SIZE_CACHE_CAP {
-                local_media_cache.insert(raw.to_string(), sz);
-            }
-            sz
-        });
-        if !anchor_media.is_empty() {
-            let mc = anchor_media.len() as i32;
-            for rs in &mut full_entry.raw_steps {
-                if rs.active_media_count == 0 {
-                    rs.active_media_count = mc;
-                    rs.active_media_bytes = anchor_bytes;
-                }
-            }
-            full_entry.active_media = anchor_media;
-            full_inc.active_media_bytes = anchor_bytes;
-        }
-    }
-
     full_entry.offset = consumed_offset;
-    if retain_cache {
+    if retain_cache && !unterminated_eof_parsed {
         full_entry.tail_sig = tail_sig.as_slice().to_vec();
-    } else {
+    } else if !retain_cache {
         full_entry.active_media = HashMap::new();
     }
     trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
@@ -1790,7 +2014,7 @@ fn parse_transcript_cold_standalone(
 fn append_media_items_with_lookup(
     step_idx: i64,
     media_val: Option<&serde_json::Value>,
-    active_media: &mut HashMap<(i64, String), u64>,
+    active_media: &mut HashMap<(i64, String), (u8, u64)>,
     active_media_bytes: &mut u64,
     lookup_media_size: &mut dyn FnMut(&str) -> u64,
 ) {
@@ -1806,27 +2030,14 @@ fn append_media_items_with_lookup(
         else {
             continue;
         };
-        let key = (step_idx, uri.to_string());
-        if active_media.contains_key(&key) {
-            continue;
-        }
-        let sz = lookup_media_size(uri);
-        active_media.insert(key, sz);
-        *active_media_bytes = active_media_bytes.saturating_add(sz);
-        while active_media.len() > MAX_ACTIVE_MEDIA_ENTRIES {
-            if let Some(oldest_k) = active_media
-                .keys()
-                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                .cloned()
-            {
-                if let Some(old_sz) = active_media.remove(&oldest_k) {
-                    *active_media_bytes = active_media_bytes.saturating_sub(old_sz);
-                }
-            } else {
-                break;
-            }
-        }
+        let mime = m_item
+            .get("mime_type")
+            .or_else(|| m_item.get("mimeType"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        insert_active_media_item(step_idx, mime, uri, active_media, lookup_media_size);
     }
+    *active_media_bytes = compute_unique_media_totals(active_media).bytes;
 }
 
 fn parse_line_with_media_lookup(
@@ -1910,11 +2121,12 @@ fn parse_line_with_media_lookup_ex(
                                 .and_then(|o| o.get("content").and_then(|v| v.as_str()).map(|s| s.chars().take(160).collect::<String>().to_lowercase()))
                                 .unwrap_or_default()
                         });
+                    let mtot = inc.media_totals;
                     entry.error_events.push(TranscriptErrorSnap {
                         timestamp: ets,
                         text_lower: content_snip,
-                        media_count: entry.active_media.len() as i32,
-                        media_bytes: inc.active_media_bytes,
+                        media_count: mtot.count,
+                        media_bytes: mtot.bytes,
                         context_tokens: entry.last_ctx,
                     });
                     if ets > inc.last_error_ts {
@@ -1941,11 +2153,12 @@ fn parse_line_with_media_lookup_ex(
                             .unwrap_or("");
                         let text_lower: String =
                             content.chars().take(160).collect::<String>().to_lowercase();
+                        let mtot = inc.media_totals;
                         entry.error_events.push(TranscriptErrorSnap {
                             timestamp: ets,
                             text_lower,
-                            media_count: entry.active_media.len() as i32,
-                            media_bytes: inc.active_media_bytes,
+                            media_count: mtot.count,
+                            media_bytes: mtot.bytes,
                             context_tokens: entry.last_ctx,
                         });
                         if ets > inc.last_error_ts {
@@ -1976,6 +2189,7 @@ fn parse_line_with_media_lookup_ex(
                 inc.saw_media_anchor = true;
                 entry.active_media.clear();
                 inc.active_media_bytes = 0;
+                inc.media_totals = MediaTotals::default();
                 entry.last_ctx = 0;
                 return false;
             }
@@ -1988,6 +2202,7 @@ fn parse_line_with_media_lookup_ex(
                     inc.saw_media_anchor = true;
                     entry.active_media.clear();
                     inc.active_media_bytes = 0;
+                    inc.media_totals = MediaTotals::default();
                     entry.last_ctx = 0;
                     return false;
                 }
@@ -2062,8 +2277,8 @@ fn parse_line_with_media_lookup_ex(
                                 inc.max_step_ts = uts;
                             }
                             entry.active_media.retain(|(msi, _), _| *msi < usi);
-                            inc.active_media_bytes =
-                                entry.active_media.values().copied().sum();
+                            inc.media_totals = compute_unique_media_totals(&entry.active_media);
+                            inc.active_media_bytes = inc.media_totals.bytes;
 
                             let mut prev_ctx: i64 = 0;
                             for prev_r in entry.raw_steps.iter().rev() {
@@ -2095,9 +2310,8 @@ fn parse_line_with_media_lookup_ex(
                         inc.last_user_si = Some(usi);
                     }
                 }
-                let allow_media_stat =
-                    media_stat_floor_ts <= 0.0 || u_ts.map_or(true, |t| t >= media_stat_floor_ts);
-                if !is_ooo_user_entry && allow_media_stat {
+                let _ = media_stat_floor_ts;
+                if !is_ooo_user_entry {
                     let m_si = u_si.unwrap_or_else(|| inc.seen_planner_idx.unwrap_or(0));
                     if let Some(ref u_obj) = fallback_obj {
                         if u_obj.get("media").is_some() {
@@ -2108,39 +2322,34 @@ fn parse_line_with_media_lookup_ex(
                                 &mut inc.active_media_bytes,
                                 lookup_media_size,
                             );
+                            inc.media_totals = compute_unique_media_totals(&entry.active_media);
                         }
-                    } else if contains_bytes(raw_line, b"\"media\"") {
-                        let uris = extract_media_uris_fast(raw_line);
-                        for uri in uris {
-                            let key = (m_si, uri.to_string());
-                            if !entry.active_media.contains_key(&key) {
-                                let sz = lookup_media_size(uri);
-                                entry.active_media.insert(key, sz);
-                                inc.active_media_bytes = inc.active_media_bytes.saturating_add(sz);
-                                while entry.active_media.len() > MAX_ACTIVE_MEDIA_ENTRIES {
-                                    if let Some(oldest_k) = entry
-                                        .active_media
-                                        .keys()
-                                        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                                        .cloned()
-                                    {
-                                        if let Some(old_sz) = entry.active_media.remove(&oldest_k) {
-                                            inc.active_media_bytes = inc.active_media_bytes.saturating_sub(old_sz);
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
+                    } else if contains_bytes(raw_line, b"\"media\":[")
+                        || contains_bytes(raw_line, b"\"media\": [")
+                    {
+                        let items = extract_media_items_fast(raw_line);
+                        if !items.is_empty() {
+                            for (mime, uri) in items {
+                                insert_active_media_item(
+                                    m_si,
+                                    &mime,
+                                    &uri,
+                                    &mut entry.active_media,
+                                    lookup_media_size,
+                                );
                             }
+                            inc.media_totals = compute_unique_media_totals(&entry.active_media);
+                            inc.active_media_bytes = inc.media_totals.bytes;
                         }
                     }
                 }
                 if let Some(uts) = u_ts {
                     if !is_ooo_user_entry {
+                        let mtot = inc.media_totals;
                         entry.user_input_snaps.push(TranscriptUserSnap {
                             timestamp: uts,
-                            media_count: entry.active_media.len() as i32,
-                            media_bytes: inc.active_media_bytes,
+                            media_count: mtot.count,
+                            media_bytes: mtot.bytes,
                             context_tokens: entry.last_ctx,
                         });
                         if is_real_human_user_input(raw_line, head_bytes) && uts > entry.last_user_input_ts {
@@ -2153,23 +2362,44 @@ fn parse_line_with_media_lookup_ex(
         }
 
         // Non-PLANNER_RESPONSE allowlist: USER_INPUT / CHECKPOINT / ERROR_MESSAGE were handled above.
-        // Skip all known/explicit other types (RUN_COMMAND, CODE_ACTION, MCP_TOOL_RESULT, TOOL_RESULT, etc.)
-        // without triggering `serde_json::from_slice` or NTFS metadata stats.
+        // Only Antigravity 2.0 `GENERIC` (read_file images/videos/audios/PDFs), `MEDIA`/`ATTACHMENT`,
+        // or untyped lines may attach top-level `media`; skip RUN_COMMAND / CODE_ACTION / TOOL_RESULT etc.
         if !has_pr {
-            if line_type.is_some() {
+            if !matches!(line_type, None | Some("GENERIC") | Some("MEDIA") | Some("ATTACHMENT")) {
                 return false;
             }
-            let tail_start = raw_line.len().saturating_sub(1024);
-            let maybe_media = contains_bytes(head_slice, b"\"media\":[")
-                || contains_bytes(head_slice, b"\"media\": [")
-                || contains_bytes(&raw_line[tail_start..], b"\"media\":[")
-                || contains_bytes(&raw_line[tail_start..], b"\"media\": [");
-            if maybe_media {
-                let fast_m_ts = extract_json_str_fast(head_bytes, b"\"created_at\"")
+            if !contains_bytes(raw_line, b"\"media\":[") && !contains_bytes(raw_line, b"\"media\": [") {
+                return false;
+            }
+            let fast_items = extract_media_items_fast(raw_line);
+            if !fast_items.is_empty() {
+                let m_si = extract_json_i64_fast(head_bytes, b"\"step_index\"");
+                let m_ts = extract_json_str_fast(head_bytes, b"\"created_at\"")
                     .and_then(parse_iso_ts_fast);
-                if media_stat_floor_ts > 0.0 && fast_m_ts.is_some_and(|t| t < media_stat_floor_ts) {
-                    return false;
+                let is_ooo_media = match (m_si, inc.seen_planner_idx, m_ts) {
+                    (Some(msi), Some(sp), Some(mts)) => {
+                        msi < sp && inc.max_step_ts > 0.0 && mts < inc.max_step_ts - 5.0
+                    }
+                    _ => false,
+                };
+                if !is_ooo_media {
+                    let eff_si = m_si.unwrap_or_else(|| inc.seen_planner_idx.unwrap_or(0));
+                    for (mime, uri) in fast_items {
+                        insert_active_media_item(
+                            eff_si,
+                            &mime,
+                            &uri,
+                            &mut entry.active_media,
+                            lookup_media_size,
+                        );
+                    }
+                    inc.media_totals = compute_unique_media_totals(&entry.active_media);
+                    inc.active_media_bytes = inc.media_totals.bytes;
                 }
+                return false;
+            }
+            // Fallback DOM parse only for unusual formatting when line is reasonably small
+            if line_type.is_none() && raw_line.len() <= MAX_USER_INPUT_LINE_BYTES {
                 if let Ok(m_obj) = serde_json::from_slice::<serde_json::Value>(raw_line) {
                     if m_obj.get("media").is_some() {
                         let m_si = json_val_to_i64(m_obj.get("step_index"));
@@ -2179,16 +2409,11 @@ fn parse_line_with_media_lookup_ex(
                             .and_then(parse_iso_ts_fast);
                         let is_ooo_media = match (m_si, inc.seen_planner_idx, m_ts) {
                             (Some(msi), Some(sp), Some(mts)) => {
-                                msi < sp
-                                    && inc.max_step_ts > 0.0
-                                    && mts < inc.max_step_ts - 5.0
+                                msi < sp && inc.max_step_ts > 0.0 && mts < inc.max_step_ts - 5.0
                             }
                             _ => false,
                         };
-                        if !is_ooo_media
-                            && (media_stat_floor_ts <= 0.0
-                                || m_ts.map_or(true, |t| t >= media_stat_floor_ts))
-                        {
+                        if !is_ooo_media {
                             let eff_si =
                                 m_si.unwrap_or_else(|| inc.seen_planner_idx.unwrap_or(0));
                             Self::append_media_items_with_lookup(
@@ -2198,6 +2423,7 @@ fn parse_line_with_media_lookup_ex(
                                 &mut inc.active_media_bytes,
                                 lookup_media_size,
                             );
+                            inc.media_totals = compute_unique_media_totals(&entry.active_media);
                         }
                     }
                 }
@@ -2310,7 +2536,8 @@ fn parse_line_with_media_lookup_ex(
                         inc.max_step_ts = ts;
                     }
                     entry.active_media.retain(|(msi, _), _| *msi < si);
-                    inc.active_media_bytes = entry.active_media.values().copied().sum();
+                    inc.media_totals = compute_unique_media_totals(&entry.active_media);
+                    inc.active_media_bytes = inc.media_totals.bytes;
                 }
             } else if inc.seen_planner_idx.is_none()
                 || (inc.seen_planner_idx.map_or(false, |sp| si > sp)
@@ -2326,6 +2553,12 @@ fn parse_line_with_media_lookup_ex(
             inc.max_step_ts = ts;
         }
 
+        let is_ooo_planner = raw_si.is_some_and(|si| {
+            inc.seen_planner_idx.is_some_and(|sp| si < sp)
+                && inc.max_step_ts > 0.0
+                && ts > 0.0
+                && ts < inc.max_step_ts - 5.0
+        });
         if ts > 0.0 {
             if inc.min_step_ts <= 0.0 || ts < inc.min_step_ts {
                 inc.min_step_ts = ts;
@@ -2334,7 +2567,7 @@ fn parse_line_with_media_lookup_ex(
                 inc.max_step_ts = ts;
             }
         }
-        entry.last_ctx = tot_tok;
+        let mtot = inc.media_totals;
         let step_idx = Some(raw_si.unwrap_or(entry.raw_steps.len() as i64));
         entry.raw_steps.push(RawStepSlot {
             step_index: step_idx,
@@ -2343,16 +2576,23 @@ fn parse_line_with_media_lookup_ex(
             input_tokens: inp_tok,
             cache_read_tokens: cr_tok,
             output_tokens: out_tok,
-            after_checkpoint: entry.pending_checkpoint,
-            after_revert: is_rev,
-            active_media_count: entry.active_media.len() as i32,
-            active_media_bytes: inc.active_media_bytes,
+            after_checkpoint: if is_ooo_planner { false } else { entry.pending_checkpoint },
+            after_revert: if is_ooo_planner { false } else { is_rev },
+            active_media_count: mtot.count,
+            active_media_bytes: mtot.bytes,
+            active_media_images: mtot.images,
+            active_media_videos: mtot.videos,
+            active_media_audios: mtot.audios,
+            active_media_docs: mtot.docs,
             is_error_retry: is_err_retry_flag,
         });
-        entry.pending_checkpoint = false;
-        inc.pending_cp_si = None;
-        entry.pending_revert = false;
-        inc.last_error_ts = 0.0;
+        if !is_ooo_planner {
+            entry.last_ctx = tot_tok;
+            entry.pending_checkpoint = false;
+            inc.pending_cp_si = None;
+            entry.pending_revert = false;
+            inc.last_error_ts = 0.0;
+        }
         did_revert
     }
 
@@ -2590,6 +2830,15 @@ fn parse_line_with_media_lookup_ex(
             } else {
                 (false, false)
             };
+            let (init_media, init_totals) = if seek_start > 0
+                && (now_ts <= 0.0 || now_ts - fallback_mtime <= 3600.0)
+            {
+                backscan_media_anchor(&mut fh, seek_start, &mut |uri| {
+                    self.get_local_media_size_cached(uri)
+                })
+            } else {
+                (HashMap::new(), MediaTotals::default())
+            };
             if fh.seek(SeekFrom::Start(seek_start)).is_err() {
                 return None;
             }
@@ -2608,20 +2857,19 @@ fn parse_line_with_media_lookup_ex(
                 },
                 has_user_explicit: hdr_ue,
                 has_subagent_marker: hdr_sm,
+                active_media: init_media,
                 ..TranscriptCacheEntry::default()
             };
-            let mut full_inc = IncParseMeta::default();
+            let mut full_inc = IncParseMeta {
+                active_media_bytes: init_totals.bytes,
+                media_totals: init_totals,
+                ..IncParseMeta::default()
+            };
             let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
             let mut long_tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
             let mut consumed_offset: u64 = seek_start;
             let mut tail_sig = StackTailSig::default();
-            let media_stat_floor = if now_ts > 0.0 {
-                (now_ts - 3600.0).max(0.0)
-            } else if lookback_cutoff > 0.0 {
-                (lookback_cutoff - 600.0).max(0.0)
-            } else {
-                0.0
-            };
+            let mut unterminated_eof_parsed = false;
 
             loop {
                 let (n, ended_nl, _trunc) = read_bounded_jsonl_line(
@@ -2648,7 +2896,7 @@ fn parse_line_with_media_lookup_ex(
                         &mut full_entry,
                         &mut full_inc,
                         fallback_mtime,
-                        media_stat_floor,
+                        0.0,
                         &mut |uri| self.get_local_media_size_cached(uri),
                     );
                 } else {
@@ -2657,12 +2905,13 @@ fn parse_line_with_media_lookup_ex(
                         && tr_strip.ends_with(b"}")
                         && serde_json::from_slice::<serde_json::Value>(tr_strip).is_ok()
                     {
+                        unterminated_eof_parsed = true;
                         Self::parse_line_with_media_lookup_ex(
                             tr_strip,
                             &mut full_entry,
                             &mut full_inc,
                             fallback_mtime,
-                            media_stat_floor,
+                            0.0,
                             &mut |uri| self.get_local_media_size_cached(uri),
                         );
                     }
@@ -2670,7 +2919,11 @@ fn parse_line_with_media_lookup_ex(
             }
 
             full_entry.offset = consumed_offset;
-            full_entry.tail_sig = tail_sig.as_slice().to_vec();
+            full_entry.tail_sig = if unterminated_eof_parsed {
+                Vec::new()
+            } else {
+                tail_sig.as_slice().to_vec()
+            };
             trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
             trim_tail_vec(&mut full_entry.user_input_snaps, MAX_TAIL_EVENTS);
             let seq = self.next_seq();
@@ -2852,6 +3105,10 @@ fn parse_line_with_media_lookup_ex(
                 is_error_retry: is_err_retry,
                 active_media_count: 0,
                 active_media_bytes: 0,
+                active_media_images: 0,
+                active_media_videos: 0,
+                active_media_audios: 0,
+                active_media_docs: 0,
             });
             pending_cp = false;
             pending_rev = false;
@@ -3664,8 +3921,9 @@ mod tests {
         let mut long_tail = FixedTailRing::new(LONG_USER_KEEP_TAIL);
         let (_n, ended_nl, trunc) = read_bounded_jsonl_line(&mut reader, &mut out_buf, &mut tail_sig, &mut long_tail, true);
         assert!(ended_nl && trunc);
-        let uris = extract_media_uris_fast(&out_buf);
-        assert_eq!(uris, vec!["file:///C:/sample/pic1.png"]);
+        let items = extract_media_items_fast(&out_buf);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1, "file:///C:/sample/pic1.png");
 
         // 3. EOF unterminated half-line ending in nested `}` is NOT swallowed and never resets offset=0
         let tp2 = td.join("half_nested.jsonl");
@@ -3691,6 +3949,84 @@ mod tests {
         ct.inc.max_step_ts = now_ts;
         ct.trim_for_steady_cache(now_ts, now_ts - 7.0 * 86_400.0);
         assert_eq!(ct.raw_steps.len(), 3000);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v812_generic_multimodal_dedup_revert_eof_and_utf8_safety() {
+        let td = std::env::temp_dir().join(format!("agym_v812_media_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let p_img = td.join("shot.webp");
+        let p_vid = td.join("clip.mp4");
+        let p_aud = td.join("voice.mp3");
+        let p_pdf = td.join("paper.pdf");
+        fs::write(&p_img, vec![1u8; 100]).unwrap();
+        fs::write(&p_vid, vec![2u8; 500]).unwrap();
+        fs::write(&p_aud, vec![3u8; 200]).unwrap();
+        fs::write(&p_pdf, vec![4u8; 300]).unwrap();
+
+        let u_img = p_img.to_string_lossy().replace('\\', "/");
+        let u_vid = p_vid.to_string_lossy().replace('\\', "/");
+        // Test JSON-escaped Windows backslash path too!
+        let u_vid_win = p_vid.to_string_lossy().replace('\\', "\\\\");
+        let u_aud = p_aud.to_string_lossy().replace('\\', "/");
+        let u_pdf = p_pdf.to_string_lossy().replace('\\', "/");
+
+        // Old >2h GENERIC attachments + repeated video reads across steps + partial revert + CHECKPOINT
+        let tp = td.join("generic_media.jsonl");
+        let content = format!(
+            concat!(
+                "{{\"step_index\":1,\"type\":\"GENERIC\",\"created_at\":\"2026-12-30T08:00:00Z\",\"media\":[{{\"mime_type\":\"video/mp4\",\"uri\":\"{uv}\"}}]}}\n",
+                "{{\"step_index\":2,\"type\":\"GENERIC\",\"created_at\":\"2026-12-30T08:01:00Z\",\"media\":[{{\"mime_type\":\"video/mp4\",\"uri\":\"{uvw}\"}},{{\"mime_type\":\"audio/mpeg\",\"uri\":\"{ua}\"}}]}}\n",
+                "{{\"step_index\":3,\"type\":\"GENERIC\",\"created_at\":\"2026-12-30T08:02:00Z\",\"media\":[{{\"mime_type\":\"image/webp\",\"uri\":\"{ui}\"}},{{\"mime_type\":\"application/pdf\",\"uri\":\"{up}\"}}]}}\n",
+                "{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T11:30:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":200}}\n",
+                "{{\"step_index\":2,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T11:31:00Z\",\"content\":\"revert to step 2\"}}\n",
+                "{{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T11:31:10Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":100}}\n",
+                "{{\"step_index\":6,\"type\":\"CHECKPOINT\",\"created_at\":\"2026-12-30T11:32:00Z\"}}\n",
+                "{{\"step_index\":7,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T11:32:10Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":100}}\n"
+            ),
+            uv = u_vid,
+            uvw = u_vid_win,
+            ua = u_aud,
+            ui = u_img,
+            up = u_pdf,
+        );
+        fs::write(&tp, content.as_bytes()).unwrap();
+        let mut sc = TranscriptScanner::new(td.clone(), td.clone());
+        let now_ts = parse_iso_ts_fast("2026-12-30T11:35:00Z").unwrap();
+        let ent = sc.read_transcript_cached_ex("gm", &tp, None, true, 0.0, now_ts).unwrap();
+        assert_eq!(ent.raw_steps.len(), 3);
+        // Step 4: 4 unique assets (1 img + 1 deduped vid + 1 aud + 1 pdf), total bytes = 100+500+200+300 = 1100 (NOT 1600!)
+        let s0 = &ent.raw_steps[0];
+        assert_eq!(s0.active_media_count, 4);
+        assert_eq!(s0.active_media_bytes, 1100);
+        assert_eq!((s0.active_media_images, s0.active_media_videos, s0.active_media_audios, s0.active_media_docs), (1, 1, 1, 1));
+        // Step 5 (after revert to step_index=2): step 1's video MUST remain intact (500 B), step 2/3 removed
+        let s1 = &ent.raw_steps[1];
+        assert_eq!(s1.active_media_count, 1);
+        assert_eq!(s1.active_media_bytes, 500);
+        assert_eq!((s1.active_media_images, s1.active_media_videos, s1.active_media_audios, s1.active_media_docs), (0, 1, 0, 0));
+        // Step 7 (after CHECKPOINT): cleared to 0
+        let s2 = &ent.raw_steps[2];
+        assert_eq!(s2.active_media_count, 0);
+        assert_eq!(s2.active_media_bytes, 0);
+
+        // Non-ASCII URI must never panic on UTF-8 byte boundary slice
+        assert!(resolve_safe_local_media_path("中文前缀://foo.png").is_none());
+
+        // EOF complete JSON without '\n' followed by appending '\n' must NOT double-count step!
+        let tp_eof = td.join("eof_nl.jsonl");
+        let l1 = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T10:00:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":100}\n";
+        let l2 = "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T10:00:10Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":45000,\"output_tokens\":100}";
+        fs::write(&tp_eof, format!("{l1}{l2}")).unwrap();
+        let e_before = sc.read_transcript_cached_ex("eof_nl", &tp_eof, None, true, 0.0, 0.0).unwrap();
+        assert_eq!(e_before.raw_steps.len(), 2);
+        fs::write(&tp_eof, format!("{l1}{l2}\n")).unwrap();
+        let e_after = sc.read_transcript_cached_ex("eof_nl", &tp_eof, None, true, 0.0, 0.0).unwrap();
+        assert_eq!(e_after.raw_steps.len(), 2);
+
         let _ = fs::remove_dir_all(&td);
     }
 }

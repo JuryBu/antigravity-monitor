@@ -508,6 +508,12 @@ impl CapsuleBarView {
 
         self.hit_zones.clear();
 
+        // Reserve right-side Expand (`▾`/`▴`) & Minimize (`—`) button zone first so clipped segments never paint over buttons
+        let by = (h - btn_h) / 2;
+        let exp_x = total_w - pad_r - btn_w * 2 - btn_gap;
+        let min_x = total_w - pad_r - btn_w;
+        let max_seg_right = (exp_x - dpi.px(6)).max(pad_l + dpi.px(40));
+
         // Draw status dot
         let mut x = pad_l;
         let cy = (h as f32) * 0.5;
@@ -517,6 +523,9 @@ impl CapsuleBarView {
 
         for (idx, (seg, &(pref_w, val_w))) in segs.iter().zip(measured.iter()).enumerate() {
             if idx >= 2 {
+                if x + sep_pad * 2 + 1 + dpi.px(16) > max_seg_right {
+                    break;
+                }
                 x += sep_pad;
                 self.canvas
                     .fill_rect(x, dpi.px(9), 1, h - dpi.px(18), t.divider);
@@ -524,11 +533,23 @@ impl CapsuleBarView {
             } else if idx == 1 {
                 x += dpi.px(10);
             }
+            if x >= max_seg_right {
+                break;
+            }
             let seg_x0 = if idx == 0 { status_start_x } else { x };
             if let Some(pref) = seg.prefix_label {
+                let avail_p = (max_seg_right - x).max(0);
+                if avail_p <= 0 {
+                    break;
+                }
+                let draw_pw = (pref_w + 2).min(avail_p);
                 self.canvas
-                    .draw_text_single(x, 0, pref_w + 2, h, pref, f_ui, t.text_muted, false);
-                x += pref_w;
+                    .draw_text_single(x, 0, draw_pw, h, pref, f_ui, t.text_muted, false);
+                x = (x + pref_w).min(max_seg_right);
+            }
+            let avail_v = (max_seg_right - x).max(0);
+            if avail_v <= 0 {
+                break;
             }
             let font = match (seg.mono, seg.bold) {
                 (true, true) => f_mono_b,
@@ -536,19 +557,18 @@ impl CapsuleBarView {
                 (false, true) => f_ui_b,
                 (false, false) => f_ui,
             };
+            let draw_vw = (val_w + 4).min(avail_v);
             self.canvas
-                .draw_text_single(x, 0, val_w + 4, h, &seg.text, font, seg.color, false);
-            x += val_w;
-            self.hit_zones.push(CapsuleHitZone {
-                kind: seg.kind,
-                rect: HitRect::new(seg_x0, 0, (x - seg_x0).max(8), h),
-            });
+                .draw_text_single(x, 0, draw_vw, h, &seg.text, font, seg.color, false);
+            x = (x + val_w).min(max_seg_right);
+            let seg_w = (x - seg_x0).max(8).min((max_seg_right - seg_x0).max(0));
+            if seg_w > 0 {
+                self.hit_zones.push(CapsuleHitZone {
+                    kind: seg.kind,
+                    rect: HitRect::new(seg_x0, 0, seg_w, h),
+                });
+            }
         }
-
-        // Right-side Expand (`▾`/`▴`) & Minimize (`—`) buttons
-        let by = (h - btn_h) / 2;
-        let exp_x = total_w - pad_r - btn_w * 2 - btn_gap;
-        let min_x = total_w - pad_r - btn_w;
 
         let exp_rect = HitRect::new(exp_x, by, btn_w, btn_h);
         if self.hover_kind == CapsuleHitKind::ToggleExpandBtn {

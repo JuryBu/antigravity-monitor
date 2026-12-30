@@ -10,7 +10,7 @@ use crate::themes::{compute_steps_color, Rgb, ThemePalette};
 use chrono::{Local, TimeZone};
 use monitor_core::constants::{cold_short_badge, HISTORY_RANGE_SPECS};
 use monitor_core::formatting::{
-    format_bytes_human, format_delta_tokens, format_tokens, resolve_cache_visual_tier,
+    format_bytes_human, format_tokens, resolve_cache_visual_tier,
     truncate_display_width,
 };
 use monitor_core::models::{ConversationSummary, MonitorSnapshot};
@@ -79,7 +79,9 @@ pub fn render_expanded_panel(
         outer_px = outer_px.max(dpi.px(14));
     }
 
-    let panel_w = dpi.px(650).max(min_width);
+    let (vx, vy, vr, vb) = crate::topmost::get_virtual_screen_bounds();
+    let max_screen_w = (vr - vx - 8).max(dpi.px(560));
+    let panel_w = dpi.px(650).max(min_width).min(max_screen_w);
     let inner_w = panel_w - outer_px * 2;
     let banner_h = if wp_active && wp_mode == "banner" {
         match density {
@@ -97,47 +99,55 @@ pub fn render_expanded_panel(
         0
     };
 
-    let conv_rows = cfg.conv_list_rows.clamp(3, 12) as i32;
+    let desired_conv_rows = cfg.conv_list_rows.clamp(3, 12) as i32;
     let row_h = dpi.px(24);
     let has_update_banner = state
         .latest_update
         .as_ref()
         .map(|u| u.has_update && u.remote_version != cfg.update_ignored_version)
         .unwrap_or(false);
-    let has_active_toast = state
+    // Single Instant::now() capture eliminates TOCTOU empty toast frame between sizing and painting
+    let now_inst = std::time::Instant::now();
+    let active_toast_msg: Option<String> = state
         .toast_banner
         .as_ref()
-        .is_some_and(|(_, _, exp)| *exp > std::time::Instant::now());
+        .and_then(|(msg, _, exp)| if *exp > now_inst { Some(msg.clone()) } else { None });
     let has_alert_banner = state
         .snapshot
         .as_ref()
         .map(|s| !s.proxy_outage_note.is_empty() || !s.cache_culprit_summary.is_empty() || !s.t2_recovery_note.is_empty())
         .unwrap_or(false)
-        || has_active_toast;
+        || active_toast_msg.is_some();
 
-    // Compute exact deterministic height before allocating DIBSection
-    let head_h = dpi.px(154)
+    // Compute exact deterministic heights derived from `card_py` so no card ever overflows at any DPI/density
+    let head_h = card_py * 2
+        + dpi.px(138)
         + if has_update_banner { dpi.px(26) } else { 0 }
         + if !cfg.custom_subtitle.is_empty() && banner_h == 0 { dpi.px(18) } else { 0 };
-    let mid_h = dpi.px(92);
-    let conv_card_h = dpi.px(52) + conv_rows * row_h + dpi.px(14);
-    let log_card_h = dpi.px(74);
+    let mid_h = card_py * 2 + dpi.px(76);
+    let log_cell_h = dpi.px(44);
+    let log_card_h = card_py * 2 + dpi.px(20) + log_cell_h;
     let alert_h = if has_alert_banner { dpi.px(28) + gap } else { 0 };
     let footer_h = dpi.px(32);
 
-    let total_h = outer_px
+    // Clamp rendered conversation rows against screen height so bottom cards & buttons stay reachable on high-DPI 1080p
+    let fixed_h = outer_px * 2
         + if banner_h > 0 { banner_h + gap } else { 0 }
         + head_h
         + gap
         + mid_h
         + gap
-        + conv_card_h
+        + (card_py + dpi.px(41) + dpi.px(16))
         + gap
         + log_card_h
         + gap
         + alert_h
-        + footer_h
-        + outer_px;
+        + footer_h;
+    let max_panel_h = ((vb - vy) - dpi.px(44)).max(dpi.px(420));
+    let max_fit_rows = ((max_panel_h - fixed_h) / row_h.max(1)).clamp(3, 12);
+    let conv_rows = desired_conv_rows.min(max_fit_rows);
+    let conv_card_h = card_py + dpi.px(41) + conv_rows * row_h + dpi.px(16);
+    let total_h = fixed_h + conv_rows * row_h;
 
     view.canvas.ensure_size(panel_w, total_h);
     view.canvas.clear(t.panel_bg);
@@ -206,13 +216,14 @@ pub fn render_expanded_panel(
         if !cfg.custom_subtitle.is_empty() {
             let sub = cfg.custom_subtitle.as_str();
             let (sw, _) = view.canvas.measure_text(sub, f_small);
-            let pill_w = sw + dpi.px(16);
+            let max_pill_w = (inner_w - dpi.px(16)).max(dpi.px(48));
+            let pill_w = (sw + dpi.px(16)).min(max_pill_w);
             let pill_h = dpi.px(20);
             let px = outer_px + inner_w - pill_w - dpi.px(8);
             let py = y + banner_h - pill_h - dpi.px(6);
             view.canvas.fill_round_rect(px, py, pill_w, pill_h, dpi.px(6), t.card_bg, Some(t.border_soft));
             view.canvas
-                .draw_text_single(px + dpi.px(8), py, sw + 4, pill_h, sub, f_small, t.text_primary, false);
+                .draw_text_single(px + dpi.px(8), py, pill_w - dpi.px(16), pill_h, sub, f_small, t.text_primary, false);
         }
         y += banner_h + gap;
     }
@@ -268,7 +279,27 @@ pub fn render_expanded_panel(
         cy += dpi.px(18);
     }
 
-    // Row 2: Account pill + Tier badge + Back-to-live + History Range tabs
+    // Row 2: Account pill + Tier badge + Back-to-live + History Range tabs (width-budgeted to prevent collisions)
+    let pill_h = dpi.px(20);
+    let mut tabs_total_w = 0;
+    for &(_, rshort, _) in HISTORY_RANGE_SPECS.iter() {
+        let (rw, _) = view.canvas.measure_text(rshort, f_small);
+        tabs_total_w += rw + dpi.px(10) + dpi.px(4);
+    }
+    let show_tier_pill = !snap.is_custom_account_view && snap.account.online && !snap.account.tier_label.is_empty();
+    let tier_pill_w = if show_tier_pill {
+        view.canvas.measure_text(&snap.account.tier_label, f_small).0 + dpi.px(16)
+    } else {
+        0
+    };
+    let show_back_pill = snap.is_custom_account_view || snap.history_range != "30m";
+    let back_pill_w = if show_back_pill {
+        view.canvas.measure_text("返实时", f_small).0 + dpi.px(16)
+    } else {
+        0
+    };
+    let max_ap_w = (cw - tabs_total_w - tier_pill_w - back_pill_w - dpi.px(8)).max(dpi.px(76));
+
     let acc_pill_txt = if snap.is_custom_account_view {
         format!("{} ▾", if snap.resolved_account.is_empty() { "全机" } else { &snap.resolved_account })
     } else if !snap.account.online && snap.hub_pid_alive {
@@ -277,21 +308,20 @@ pub fn render_expanded_panel(
         format!("{} ▾", if snap.account.short_label.is_empty() { "离线" } else { &snap.account.short_label })
     };
     let (apw, _) = view.canvas.measure_text(&acc_pill_txt, f_bold);
-    let ap_box_w = apw + dpi.px(22);
-    let pill_h = dpi.px(20);
+    let ap_box_w = (apw + dpi.px(22)).min(max_ap_w);
     let ap_bg = if snap.is_custom_account_view { t.btn_hover } else { t.card_alt_bg };
     let ap_fg = if snap.is_custom_account_view { t.cyan } else { t.text_primary };
     view.canvas
         .fill_round_rect(cx, cy, ap_box_w, pill_h, dpi.px(4), ap_bg, Some(t.border_soft));
     view.canvas
-        .draw_text_single(cx + dpi.px(7), cy, ap_box_w - dpi.px(10), pill_h, &acc_pill_txt, f_bold, ap_fg, false);
+        .draw_text_single(cx + dpi.px(7), cy, (ap_box_w - dpi.px(10)).max(dpi.px(24)), pill_h, &acc_pill_txt, f_bold, ap_fg, false);
     view.hit_zones.push(PanelHitZone {
         hit: PanelHit::AccountDropdown,
         rect: HitRect::new(cx, cy, ap_box_w, pill_h),
     });
 
     let mut rx = cx + ap_box_w + dpi.px(6);
-    if !snap.is_custom_account_view && snap.account.online && !snap.account.tier_label.is_empty() {
+    if show_tier_pill {
         let (tbg, tfg) = match snap.account.tier_label.as_str() {
             "Ultra" => (t.purple_bg, t.purple),
             "Pro" => (t.btn_hover, t.cyan),
@@ -304,7 +334,7 @@ pub fn render_expanded_panel(
             .draw_text_single(rx + dpi.px(5), cy, tw + 2, pill_h, &snap.account.tier_label, f_small, tfg, false);
         rx += tbw + dpi.px(6);
     }
-    if snap.is_custom_account_view || snap.history_range != "30m" {
+    if show_back_pill {
         let btxt = "返实时";
         let (bw, _) = view.canvas.measure_text(btxt, f_small);
         let bbw = bw + dpi.px(10);
@@ -544,8 +574,13 @@ pub fn render_expanded_panel(
         false,
     );
     let (tps_big, tps_col) = focus.speed_text_and_color(&t);
+    let tps_font = if view.canvas.measure_text(&tps_big, f_big).0 <= scw {
+        f_big
+    } else {
+        f_title
+    };
     view.canvas
-        .draw_text_single(scx, y + card_py + dpi.px(20), scw, dpi.px(28), &tps_big, f_big, tps_col, false);
+        .draw_text_single(scx, y + card_py + dpi.px(20), scw, dpi.px(28), &tps_big, tps_font, tps_col, false);
     let ttft_sub = match (focus.ttft, focus.ttft_avg, focus.ttft_max) {
         (Some(cur), Some(avg), Some(mx)) => format!("TTFT {cur:.1}s · 近10步均 {avg:.1}s / 峰 {mx:.1}s"),
         (Some(cur), _, _) => format!("首字延迟 TTFT {cur:.1}s"),
@@ -645,13 +680,31 @@ pub fn render_expanded_panel(
         .fill_round_rect(outer_px, y, inner_w, conv_card_h, dpi.px(8), t.card_bg, Some(t.border_soft));
     let mut ty = y + card_py;
     let convs = filtered_conversations(snap, &cfg.conv_filter);
-    let header_title = format!(
-        "活跃对话 (主 {} / 子 {} · 展示 {}/{})",
-        snap.total_matched_main,
-        snap.total_matched_sub,
-        convs.len().min(conv_rows as usize),
-        convs.len()
-    );
+    let max_off = convs.len().saturating_sub(conv_rows as usize);
+    if state.conv_scroll_offset > max_off {
+        state.conv_scroll_offset = max_off;
+    }
+    let slice_start = state.conv_scroll_offset;
+    let shown_cnt = convs.len().saturating_sub(slice_start).min(conv_rows as usize);
+    let need_scrollbar = convs.len() > conv_rows as usize;
+    let header_title = if need_scrollbar && shown_cnt > 0 {
+        format!(
+            "活跃对话 (主 {} / 子 {} · 展示 {}-{}/{})",
+            snap.total_matched_main,
+            snap.total_matched_sub,
+            slice_start + 1,
+            slice_start + shown_cnt,
+            convs.len()
+        )
+    } else {
+        format!(
+            "活跃对话 (主 {} / 子 {} · 展示 {}/{})",
+            snap.total_matched_main,
+            snap.total_matched_sub,
+            shown_cnt,
+            convs.len()
+        )
+    };
     view.canvas
         .draw_text_single(cx, ty, cw - dpi.px(170), dpi.px(20), &header_title, f_bold, t.text_primary, false);
 
@@ -689,16 +742,20 @@ pub fn render_expanded_panel(
     }
     ty += dpi.px(23);
 
-    // Column headers (9-col layout; col_title_w=142 leaves >=48px for "平均速度" even in backdrop+relaxed)
-    let col_role_w = dpi.px(26);
-    let col_title_w = dpi.px(142);
-    let col_model_w = dpi.px(92);
-    let col_ctx_w = dpi.px(56);
-    let col_ttft_bar_w = dpi.px(60);
-    let col_ttft_val_w = dpi.px(42);
-    let col_cache_bar_w = dpi.px(78);
-    let col_hit_w = dpi.px(54);
-    let col_tps_w = cw - (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w + col_cache_bar_w + col_hit_w);
+    // Reserve right scrollbar gutter when overflowing; tuned columns keep TTFT/TPS comfortably spacious
+    let sb_gutter = if need_scrollbar { dpi.px(8) } else { 0 };
+    let table_w = cw - sb_gutter;
+    let col_role_w = dpi.px(24);
+    let col_model_w = dpi.px(90);
+    let col_ctx_w = dpi.px(54);
+    let col_ttft_bar_w = dpi.px(58);
+    let col_ttft_val_w = dpi.px(46);
+    let col_cache_bar_w = dpi.px(74);
+    let col_hit_w = dpi.px(52);
+    let col_tps_min = dpi.px(54);
+    let fixed_other = col_role_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w + col_cache_bar_w + col_hit_w;
+    let col_title_w = dpi.px(132).min((table_w - fixed_other - col_tps_min).max(dpi.px(84)));
+    let col_tps_w = (table_w - fixed_other - col_title_w).max(dpi.px(46));
 
     let hdrs = [
         (0, col_role_w, "类"),
@@ -709,7 +766,7 @@ pub fn render_expanded_panel(
         (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w, col_ttft_val_w, "首字"),
         (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w, col_cache_bar_w, "近10步缓存"),
         (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w + col_cache_bar_w, col_hit_w, "平均命中"),
-        (cw - col_tps_w, col_tps_w, "平均速度"),
+        (table_w - col_tps_w, col_tps_w, "平均速度"),
     ];
     for &(ox, ow, label) in &hdrs {
         view.canvas
@@ -719,17 +776,13 @@ pub fn render_expanded_panel(
     view.canvas.fill_rect(cx, ty - 1, cw, 1, t.divider);
 
     let list_top = ty;
-    let max_off = convs.len().saturating_sub(conv_rows as usize);
-    if state.conv_scroll_offset > max_off {
-        state.conv_scroll_offset = max_off;
-    }
-    let slice_start = state.conv_scroll_offset;
+    let list_h = conv_rows * row_h;
 
     if convs.is_empty() {
         view.canvas.draw_text_single(
             cx,
             ty + dpi.px(16),
-            cw,
+            table_w,
             dpi.px(20),
             "当前视角下暂无活跃对话记录",
             f_ui,
@@ -739,13 +792,13 @@ pub fn render_expanded_panel(
     } else {
         for (i, c) in convs.iter().skip(slice_start).take(conv_rows as usize).enumerate() {
             let ry = ty + (i as i32) * row_h;
-            let row_rect = HitRect::new(cx, ry, cw, row_h);
+            let row_rect = HitRect::new(cx, ry, table_w, row_h);
             let is_hover = matches!(&view.hover, PanelHit::ConvRow(id) if id == &c.conversation_id);
             let is_pin = state.pinned_conv_id.as_deref() == Some(c.conversation_id.as_str());
             if is_hover {
-                view.canvas.fill_round_rect(cx, ry, cw, row_h - 1, dpi.px(4), t.btn_hover, None);
+                view.canvas.fill_round_rect(cx, ry, table_w, row_h - 1, dpi.px(4), t.btn_hover, None);
             } else if i % 2 == 1 {
-                view.canvas.fill_rect(cx, ry, cw, row_h - 1, t.card_alt_bg);
+                view.canvas.fill_rect(cx, ry, table_w, row_h - 1, t.card_alt_bg);
             }
             draw_conv_row(
                 view,
@@ -775,8 +828,25 @@ pub fn render_expanded_panel(
                 rect: row_rect,
             });
         }
+        // Custom theme-adaptive vertical scrollbar when list overflows
+        if need_scrollbar {
+            let sb_w = dpi.px(5).max(3);
+            let sb_x = cx + cw - sb_w;
+            let track_y = list_top + dpi.px(2);
+            let track_h = (list_h - dpi.px(4)).max(dpi.px(24));
+            view.canvas.fill_round_rect(sb_x, track_y, sb_w, track_h, sb_w / 2, t.bar_track, None);
+            let thumb_h = (((track_h as f64) * (conv_rows as f64) / (convs.len() as f64)).round() as i32)
+                .clamp(dpi.px(18), track_h);
+            let travel = (track_h - thumb_h).max(0);
+            let thumb_y = if max_off > 0 {
+                track_y + (((travel as f64) * (slice_start as f64) / (max_off as f64)).round() as i32)
+            } else {
+                track_y
+            };
+            view.canvas.fill_round_rect(sb_x, thumb_y, sb_w, thumb_h, sb_w / 2, t.border, None);
+        }
     }
-    view.conv_list_rect = HitRect::new(cx, list_top, cw, conv_rows * row_h);
+    view.conv_list_rect = HitRect::new(cx, list_top, cw, list_h);
 
     // Resize grip bar at bottom of Card 4
     let grip_y = y + conv_card_h - dpi.px(12);
@@ -868,12 +938,8 @@ pub fn render_expanded_panel(
             format_cache_culprit_banner(snap)
         } else if !snap.t2_recovery_note.is_empty() {
             snap.t2_recovery_note.clone()
-        } else if let Some((ref msg, _, exp)) = state.toast_banner {
-            if exp > std::time::Instant::now() {
-                msg.clone()
-            } else {
-                String::new()
-            }
+        } else if let Some(ref msg) = active_toast_msg {
+            msg.clone()
         } else {
             String::new()
         };
@@ -970,12 +1036,7 @@ fn draw_conv_row(
     x += cols[2];
 
     // 4. Context tokens
-    let ctx_s = if c.latest_context_delta != 0 {
-        format!("{}", format_tokens(c.context_tokens))
-    } else {
-        format_tokens(c.context_tokens)
-    };
-    let _ = format_delta_tokens(c.latest_context_delta);
+    let ctx_s = format_tokens(c.context_tokens);
     view.canvas
         .draw_text_single(x, y, cols[3] - 4, h, &ctx_s, f_mono, t.text_secondary, false);
     x += cols[3];
@@ -985,22 +1046,23 @@ fn draw_conv_row(
     let slot_gap = dpi.px(1);
     let bar_max_h = h - dpi.px(8);
     let base_y = y + h - dpi.px(4);
+    let placeholder_h = dpi.px(2).max(1);
     for (idx, tf_opt) in c.recent_ttfts.iter().rev().take(10).rev().enumerate() {
         let bx = x + (idx as i32) * (slot_w + slot_gap);
-        if let Some(tf) = tf_opt {
-            let bh = (((*tf / 60.0).clamp(0.12, 1.0)) * (bar_max_h as f64)).round() as i32;
-            let bc = if *tf >= 90.0 {
+        if let Some(tf) = tf_opt.filter(|v| v.is_finite() && *v >= 0.0) {
+            let bh = (((tf / 60.0).clamp(0.12, 1.0)) * (bar_max_h as f64)).round() as i32;
+            let bc = if tf >= 90.0 {
                 t.red
-            } else if *tf >= 45.0 {
+            } else if tf >= 45.0 {
                 t.orange
-            } else if *tf >= 15.0 {
+            } else if tf >= 15.0 {
                 t.cyan
             } else {
                 t.green
             };
             view.canvas.fill_rect(bx, base_y - bh, slot_w, bh, bc);
         } else {
-            view.canvas.fill_rect(bx, base_y - 2, slot_w, 2, t.bar_dim);
+            view.canvas.fill_rect(bx, base_y - placeholder_h, slot_w, placeholder_h, t.bar_dim);
         }
     }
     x += cols[4];

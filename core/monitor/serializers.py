@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +22,7 @@ from core.monitor.formatting import (
     format_delta_tokens,
     format_freshness_status,
     format_media_size,
+    format_media_tag,
     format_model_name,
     format_relative_age,
     format_tokens,
@@ -66,6 +68,12 @@ def _serialize_conversation_summary(c: ConversationSummary, include_steps: bool 
         "latest_time_local": _epoch_to_iso_local(c.latest_timestamp) if c.latest_timestamp > 0 else None,
         "active_media_count": c.active_media_count,
         "active_media_bytes": c.active_media_bytes,
+        "active_media_breakdown": {
+            "image": int(getattr(c, "active_media_images", 0) or 0),
+            "video": int(getattr(c, "active_media_videos", 0) or 0),
+            "audio": int(getattr(c, "active_media_audios", 0) or 0),
+            "doc": int(getattr(c, "active_media_docs", 0) or 0),
+        },
         "media_ttft_exempted": c.media_ttft_exempted,
         "is_carryover_preview": c.is_carryover_preview,
         "large_ctx_ttft_allowance_sec": round(c.large_ctx_ttft_allowance_sec, 1),
@@ -124,6 +132,12 @@ def _serialize_conversation_summary(c: ConversationSummary, include_steps: bool 
                 "is_account_switch": s.is_account_switch,
                 "active_media_count": s.active_media_count,
                 "active_media_bytes": s.active_media_bytes,
+                "active_media_breakdown": {
+                    "image": int(getattr(s, "active_media_images", 0) or 0),
+                    "video": int(getattr(s, "active_media_videos", 0) or 0),
+                    "audio": int(getattr(s, "active_media_audios", 0) or 0),
+                    "doc": int(getattr(s, "active_media_docs", 0) or 0),
+                },
             }
             for s in c.recent_steps
         ]
@@ -196,23 +210,31 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
         for ev in recent_ev_flat
     ]
 
-    large_freshness_json = [
-        {
-            "short_id": fc.short_id,
-            "title": fc.title,
-            "model": fc.model,
-            "context_tokens": fc.context_tokens,
-            "freshness_remaining_sec": fc.freshness_remaining_sec,
-            "freshness_window_sec": int(getattr(fc, "freshness_window_sec", 210) or 210),
-            "freshness_rescue_sec": int(getattr(fc, "freshness_rescue_sec", 90) or 90),
-            "freshness_expire_sec": int(getattr(fc, "freshness_expire_sec", 0) or 0),
-            "freshness_hit_prob_pct": getattr(fc, "freshness_hit_prob_pct", None),
-            "freshness_basis": str(getattr(fc, "freshness_basis", "") or ""),
-            "freshness_zone": str(getattr(fc, "freshness_zone", "") or ""),
-            "freshness_invalid_reason": fc.freshness_invalid_reason,
-        }
-        for fc in (snap.large_freshness_list or [])[:12]
-    ]
+    large_freshness_json = (
+        []
+        if snap.is_custom_account_view
+        else [
+            {
+                "short_id": fc.short_id,
+                "title": fc.title,
+                "model": fc.model,
+                "context_tokens": fc.context_tokens,
+                "freshness_remaining_sec": fc.freshness_remaining_sec,
+                "freshness_window_sec": int(getattr(fc, "freshness_window_sec", 210) or 210),
+                "freshness_rescue_sec": (
+                    int(getattr(fc, "freshness_rescue_sec"))
+                    if getattr(fc, "freshness_rescue_sec", None) is not None
+                    else 90
+                ),
+                "freshness_expire_sec": int(getattr(fc, "freshness_expire_sec", 0) or 0),
+                "freshness_hit_prob_pct": getattr(fc, "freshness_hit_prob_pct", None),
+                "freshness_basis": str(getattr(fc, "freshness_basis", "") or ""),
+                "freshness_zone": str(getattr(fc, "freshness_zone", "") or ""),
+                "freshness_invalid_reason": fc.freshness_invalid_reason,
+            }
+            for fc in (snap.large_freshness_list or [])[:12]
+        ]
+    )
 
     last_t2_ts = float(getattr(snap, "last_t2_error_ts", 0.0) or 0.0)
     last_t2_age_sec = max(0, int(round(snap.generated_at - last_t2_ts))) if last_t2_ts > 0.0 else None
@@ -529,7 +551,16 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
     else:
         payload["target_conversation"] = None
 
-    return mask_email(json.dumps(payload, ensure_ascii=False, indent=2))
+    def _scrub_nonfinite(obj: Any) -> Any:
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, dict):
+            return {k: _scrub_nonfinite(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_scrub_nonfinite(v) for v in obj]
+        return obj
+
+    return mask_email(json.dumps(_scrub_nonfinite(payload), ensure_ascii=False, indent=2, allow_nan=False))
 
 
 def format_detail_text_report(report: ConversationDetailReport) -> str:
@@ -561,14 +592,31 @@ def format_detail_text_report(report: ConversationDetailReport) -> str:
         f"缓存统计: 有效命中率 {hit_ratio}{tok_hit_part} (命中 {report.cache_hit_steps} / 异常掉缓存 {report.abnormal_miss_steps} / 正常冷启 {report.expected_cold_steps})",
         f"速度统计: TTFT 均 {avg_t} / P95 {p95_t} / 峰 {max_t} | 平均速度 {avg_p}",
     ]
-    cur_mc = report.points[-1].active_media_count if report.points else 0
-    cur_mb = report.points[-1].active_media_bytes if report.points else 0
+    cur_pt = report.points[-1] if report.points else None
     peak_media_pt = max(report.points, key=lambda p: (p.active_media_count, p.active_media_bytes)) if report.points else None
     if peak_media_pt is not None and peak_media_pt.active_media_count > 0:
-        cur_m_s = f"图{cur_mc}({format_media_size(cur_mb)})" if cur_mc > 0 else "0项"
-        peak_m_s = f"图{peak_media_pt.active_media_count}({format_media_size(peak_media_pt.active_media_bytes)})"
+        cur_m_s = (
+            format_media_tag(
+                cur_pt.active_media_count,
+                getattr(cur_pt, "active_media_images", 0),
+                getattr(cur_pt, "active_media_videos", 0),
+                getattr(cur_pt, "active_media_audios", 0),
+                getattr(cur_pt, "active_media_docs", 0),
+                cur_pt.active_media_bytes,
+            )
+            if (cur_pt is not None and cur_pt.active_media_count > 0)
+            else "0项"
+        )
+        peak_m_s = format_media_tag(
+            peak_media_pt.active_media_count,
+            getattr(peak_media_pt, "active_media_images", 0),
+            getattr(peak_media_pt, "active_media_videos", 0),
+            getattr(peak_media_pt, "active_media_audios", 0),
+            getattr(peak_media_pt, "active_media_docs", 0),
+            peak_media_pt.active_media_bytes,
+        )
         lines.append(
-            f"多模态载荷: 当前 {cur_m_s} / 峰值 {peak_m_s}（多图每轮随请求重传会拉高 TTFT 上传耗时，引擎已自动豁免暗限速误判）"
+            f"多模态载荷: 当前 {cur_m_s} / 峰值 {peak_m_s}（多模态附件每轮随请求重传会拉高 TTFT 上传耗时，引擎已自动豁免暗限速误判）"
         )
     large_ctx_allow = compute_large_ctx_ttft_allowance(report.latest_context_tokens, report.max_context_tokens)
     if large_ctx_allow >= 10.0:
@@ -592,7 +640,11 @@ def format_detail_text_report(report: ConversationDetailReport) -> str:
                 r_tag = base_tag
         else:
             r_tag = base_tag
-        m_part = f" │ 图{pt.active_media_count}({format_media_size(pt.active_media_bytes)})" if pt.active_media_count > 0 else ""
+        m_part = (
+            f" │ {format_media_tag(pt.active_media_count, getattr(pt, 'active_media_images', 0), getattr(pt, 'active_media_videos', 0), getattr(pt, 'active_media_audios', 0), getattr(pt, 'active_media_docs', 0), pt.active_media_bytes)}"
+            if pt.active_media_count > 0
+            else ""
+        )
         lines.append(
             f"  #{pt.step_index:<4} {hm} │ [{pt.model}] │ {format_tokens(pt.total_tokens):>6} ({format_delta_tokens(pt.context_delta):>7}){m_part} "
             f"│ 缓存 {pt.hit_rate:5.1f}% │ 首字 {t_s:>6} │ {p_s:>6} [{r_tag}]"
@@ -769,7 +821,11 @@ def format_text_summary(snap: MonitorSnapshot) -> str:
             tf = f" TTFT {c.ttft_sec:.1f}s" if c.ttft_sec is not None else ""
             if c.ttft_avg_sec is not None and c.ttft_max_sec is not None and len([x for x in c.recent_ttfts if x is not None]) >= 2:
                 tf += f"(均{c.ttft_avg_sec:.0f}/峰{c.ttft_max_sec:.0f}s)"
-            media_s = f" 图{c.active_media_count}({format_media_size(c.active_media_bytes)})" if c.active_media_count > 0 else ""
+            media_s = (
+                f" {format_media_tag(c.active_media_count, getattr(c, 'active_media_images', 0), getattr(c, 'active_media_videos', 0), getattr(c, 'active_media_audios', 0), getattr(c, 'active_media_docs', 0), c.active_media_bytes)}"
+                if c.active_media_count > 0
+                else ""
+            )
             last_st = c.recent_steps[-1] if c.recent_steps else None
             c_hit_s = _format_hit_with_cold_badge(
                 c.latest_hit_rate,
@@ -792,7 +848,11 @@ def format_text_summary(snap: MonitorSnapshot) -> str:
                 tc.latest_cache_reason or (tc_last.reason if tc_last is not None else ""),
                 is_compact=bool(tc_last.is_compact) if tc_last is not None else False,
             )
-            tc_media_s = f" | 多模态 图{tc.active_media_count}({format_media_size(tc.active_media_bytes)})" if tc.active_media_count > 0 else ""
+            tc_media_s = (
+                f" | 多模态 {format_media_tag(tc.active_media_count, getattr(tc, 'active_media_images', 0), getattr(tc, 'active_media_videos', 0), getattr(tc, 'active_media_audios', 0), getattr(tc, 'active_media_docs', 0), tc.active_media_bytes)}"
+                if tc.active_media_count > 0
+                else ""
+            )
             lines.append(
                 f"定向对话 ({tc.short_id}): {tc.model} | 上下文 {format_tokens(tc.context_tokens)} ({format_delta_tokens(tc.latest_context_delta)}){tc_media_s} "
                 f"| 缓存 {tc_hit_s} | 保鲜 {fresh_s}"

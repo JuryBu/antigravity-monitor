@@ -200,20 +200,20 @@ class AntigravityCapsuleApp(
         self._surface = tk.Frame(self._outer, bg=self.theme["panel_bg"])
         self._surface.pack(fill="both", expand=True)
 
-        self._var_topmost = tk.BooleanVar(value=bool(self.config["topmost"]))
+        self._var_topmost = tk.BooleanVar(master=self.root, value=bool(self.config["topmost"]))
         self._effective_topmost: bool = bool(self.config["topmost"])
         self._popup_guard_depth: int = 0
         self._last_topmost_check_ts: float = 0.0
         self._last_topmost_enforce_ts: float = 0.0
         self._topmost_blocker_hwnd: int = 0
         self._topmost_blocker_fails: int = 0
-        self._var_startup = tk.BooleanVar(value=self._startup_cached)
-        self._var_notifications = tk.BooleanVar(value=bool(self.config["notifications_enabled"]))
-        self._var_start_min = tk.BooleanVar(value=bool(self.config["start_minimized"]))
-        self._var_auto_clean = tk.BooleanVar(value=bool(self.config.get("slot_auto_clean_enabled", False)))
-        self._var_update_check = tk.BooleanVar(value=bool(self.config.get("update_check_enabled", True)))
-        self._var_update_mode = tk.StringVar(value=self._current_update_mode())
-        self._var_auto_update = tk.BooleanVar(value=bool(self.config.get("auto_update_restart", False)))
+        self._var_startup = tk.BooleanVar(master=self.root, value=self._startup_cached)
+        self._var_notifications = tk.BooleanVar(master=self.root, value=bool(self.config["notifications_enabled"]))
+        self._var_start_min = tk.BooleanVar(master=self.root, value=bool(self.config["start_minimized"]))
+        self._var_auto_clean = tk.BooleanVar(master=self.root, value=bool(self.config.get("slot_auto_clean_enabled", False)))
+        self._var_update_check = tk.BooleanVar(master=self.root, value=bool(self.config.get("update_check_enabled", True)))
+        self._var_update_mode = tk.StringVar(master=self.root, value=self._current_update_mode())
+        self._var_auto_update = tk.BooleanVar(master=self.root, value=bool(self.config.get("auto_update_restart", False)))
 
         self._tooltip_win: Optional[tk.Toplevel] = None
         self._tooltip_pool_win: Optional[tk.Toplevel] = None

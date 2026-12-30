@@ -296,6 +296,8 @@ class PollPipelineMixin:
     ) -> MonitorSnapshot:
         now = now_ts if now_ts is not None else time.time()
         self._log_tailer.poll(now)
+        if getattr(self, "_freshness_store", None) is not None:
+            self._freshness_store.decay_quiet_families(now)
 
         hr_key = (history_range or "30m").strip().lower()
         if hr_key not in HISTORY_RANGE_SPECS:
@@ -2214,6 +2216,13 @@ class PollPipelineMixin:
                         degraded_hours=degraded_hours,
                         now_ts=now,
                     )
+            if self.brain_dir.is_dir() and hasattr(self._ledger, "merge_settled_history_buckets"):
+                settled_end_h_p = int(math.floor((now - 86400.0) / 3600.0))
+                self._ledger.merge_settled_history_buckets(
+                    self._hist_hourly_buckets_cache,
+                    settled_end_h_p,
+                    now,
+                )
 
         # Compute thread-safe current-24h degradation indicator inside engine lock for UI tooltip preview
         current_24h_has_degradation = grade in ("T1", "T2", "T3")

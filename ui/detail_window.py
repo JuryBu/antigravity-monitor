@@ -21,6 +21,7 @@ from core.log_monitor import (
     format_delta_tokens,
     format_detail_text_report,
     format_media_size,
+    format_media_tag,
     format_tokens,
     is_severe_freshness_invalid,
     resolve_latest_same_family_tps,
@@ -389,6 +390,7 @@ class ConversationDetailWindow:
         screen_bounds_fn: Optional[Callable[[tk.Tk], Tuple[int, int, int, int]]] = None,
         slow_tps_threshold: float = 40.0,
         async_load: bool = False,
+        topmost: bool = True,
     ) -> None:
         self._parent = parent
         self.theme: Dict[str, str] = theme
@@ -424,12 +426,13 @@ class ConversationDetailWindow:
         self._closed: bool = False
         self._after_ids: List[str] = []
 
+        self._own_topmost: bool = bool(topmost)
         self.win = tk.Toplevel(parent)
         self.win.withdraw()
         self.win.title("单对话长线体检")
         self.win.overrideredirect(True)
         self.win.resizable(False, False)
-        self.win.attributes("-topmost", True)
+        self.win.attributes("-topmost", self._own_topmost)
         self.win.bind("<Escape>", self._on_escape_key)
         self.win.bind("<Left>", lambda _e: self._step_locked_point(-1))
         self.win.bind("<Right>", lambda _e: self._step_locked_point(1))
@@ -456,6 +459,16 @@ class ConversationDetailWindow:
         self._build_ui()
         self.apply_theme(theme)
         self._lock_window_size()
+
+    def set_topmost(self, enabled: bool) -> None:
+        self._own_topmost = bool(enabled)
+        if self._closed:
+            return
+        try:
+            if self.win.winfo_exists():
+                self.win.attributes("-topmost", self._own_topmost)
+        except tk.TclError:
+            pass
 
     def _build_ui(self) -> None:
         # Header bar (draggable): pack right-side controls first so long titles can never push them out
@@ -1057,7 +1070,7 @@ class ConversationDetailWindow:
         try:
             self.win.clipboard_clear()
             self.win.clipboard_append(txt)
-            self.win.update()
+            self.win.update_idletasks()
         except tk.TclError:
             return
         btn = self._act_btns["copy"]
@@ -1823,7 +1836,11 @@ class ConversationDetailWindow:
         strm_s = f" (流 {float(pt.streaming_sec):.1f}s)" if pt.streaming_sec is not None else ""
         m_cnt = int(getattr(pt, "active_media_count", 0) or 0)
         m_bytes = int(getattr(pt, "active_media_bytes", 0) or 0)
-        m_seg = f" · 图{m_cnt}({format_media_size(m_bytes)})" if m_cnt > 0 else ""
+        m_seg = (
+            f" · {format_media_tag(m_cnt, getattr(pt, 'active_media_images', 0), getattr(pt, 'active_media_videos', 0), getattr(pt, 'active_media_audios', 0), getattr(pt, 'active_media_docs', 0), m_bytes)}"
+            if m_cnt > 0
+            else ""
+        )
 
         hint_seg = ""
         if bucket_count > 1:

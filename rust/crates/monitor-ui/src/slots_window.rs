@@ -1,22 +1,24 @@
 //! Native opaque borderless Conversation Slots & Subagent Cleanup Modal.
-//! Uses a native Win32 `EDIT` control for live search + DIBSection software rendering
-//! for KPI cards, filter/sort tabs, scrollable conversation table, and safe one-click cleanup.
+//! Uses a borderless themed Win32 `EDIT` control for live search + DIBSection software rendering
+//! for KPI cards, filter/sort tabs, scrollable conversation table with themed scrollbar, and
+//! two-step armed safe cleanup.
 //! 1:1 port of `ui/slots_window.py`.
 
 use crate::app_state::{SharedUiState, UiAction};
-use crate::canvas::{to_wide, DibCanvas, DpiScale, FontCache, HitRect};
-use crate::topmost::get_virtual_screen_bounds;
+use crate::canvas::{DibCanvas, DpiScale, FontCache, HitRect};
+use crate::themed_edit::{ThemedEditControl, WindowEditBrush};
+use crate::topmost::get_monitor_work_area_for_point;
 use monitor_core::formatting::{format_bytes_human, format_relative_age};
 use monitor_core::models::{SlotConversationItem, SlotInventorySnapshot};
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    MoveWindow, SendMessageW, SetWindowPos, ES_AUTOHSCROLL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, WM_SETFONT, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 pub const ID_SLOTS_SEARCH_EDIT: isize = 3101;
+const CLEAN_CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotsHit {
@@ -39,16 +41,20 @@ pub struct SlotsHitZone {
 
 pub struct SlotsWindowView {
     pub hwnd: HWND,
-    pub search_edit_hwnd: HWND,
+    pub search_edit: ThemedEditControl,
+    pub edit_brush: WindowEditBrush,
     pub visible: bool,
     pub active_tab: &'static str, // "cleanable_sub" | "protected_sub" | "main" | "unknown"
     pub sort_mode: &'static str,  // "time" | "size" | "steps"
     pub search_query: String,
     pub scroll_offset: usize,
+    pub last_max_scroll: usize,
+    pub wheel_accum: i32,
     pub canvas: DibCanvas,
     pub fonts: FontCache,
     pub hit_zones: Vec<SlotsHitZone>,
     pub hover_hit: SlotsHit,
+    pub pressed_hit: SlotsHit,
     pub list_rect: HitRect,
     pub last_width: i32,
     pub last_height: i32,
@@ -56,6 +62,7 @@ pub struct SlotsWindowView {
     pub drag_start_screen: (i32, i32),
     pub drag_win_start: (i32, i32),
     pub cleaning_busy: bool,
+    pub confirm_clean_until: Option<Instant>,
     pub status_banner: String,
 }
 
@@ -63,16 +70,20 @@ impl Default for SlotsWindowView {
     fn default() -> Self {
         Self {
             hwnd: std::ptr::null_mut(),
-            search_edit_hwnd: std::ptr::null_mut(),
+            search_edit: ThemedEditControl::default(),
+            edit_brush: WindowEditBrush::default(),
             visible: false,
             active_tab: "cleanable_sub",
             sort_mode: "time",
             search_query: String::new(),
             scroll_offset: 0,
+            last_max_scroll: 0,
+            wheel_accum: 0,
             canvas: DibCanvas::default(),
             fonts: FontCache::default(),
             hit_zones: Vec::new(),
             hover_hit: SlotsHit::None,
+            pressed_hit: SlotsHit::None,
             list_rect: HitRect::new(0, 0, 0, 0),
             last_width: 0,
             last_height: 0,
@@ -80,6 +91,7 @@ impl Default for SlotsWindowView {
             drag_start_screen: (0, 0),
             drag_win_start: (0, 0),
             cleaning_busy: false,
+            confirm_clean_until: None,
             status_banner: String::new(),
         }
     }
@@ -87,68 +99,61 @@ impl Default for SlotsWindowView {
 
 impl SlotsWindowView {
     pub fn ensure_controls(&mut self, parent: HWND, dpi: DpiScale) {
-        if !self.search_edit_hwnd.is_null() || parent.is_null() {
+        if self.search_edit.is_created() || parent.is_null() {
             return;
         }
-        let cls = to_wide("EDIT");
-        let empty = to_wide("");
-        unsafe {
-            let h = CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                160,
-                22,
-                parent,
-                ID_SLOTS_SEARCH_EDIT as _,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            if !h.is_null() {
-                let hf = self.fonts.get(dpi, false, 84, false);
-                SendMessageW(h, WM_SETFONT, hf as usize, 1);
-                self.search_edit_hwnd = h;
-            }
-        }
+        let hf = self.fonts.get(dpi, false, 84, false);
+        self.search_edit = ThemedEditControl::create(parent, ID_SLOTS_SEARCH_EDIT, hf, Some(120));
     }
 
     pub fn sync_search_text(&mut self) -> bool {
-        if self.search_edit_hwnd.is_null() {
+        if !self.search_edit.is_created() {
             return false;
         }
-        let text = unsafe {
-            let len = GetWindowTextLengthW(self.search_edit_hwnd);
-            if len <= 0 {
-                String::new()
-            } else {
-                let mut buf = vec![0u16; (len as usize) + 1];
-                let n = GetWindowTextW(self.search_edit_hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                String::from_utf16_lossy(&buf[..n.max(0) as usize])
-            }
-        };
-        let trimmed = text.trim().to_ascii_lowercase();
+        let trimmed = self.search_edit.text().trim().to_lowercase();
         if trimmed != self.search_query {
             self.search_query = trimmed;
             self.scroll_offset = 0;
+            self.confirm_clean_until = None;
             return true;
         }
         false
     }
 
+    pub fn has_active_capture(&self) -> bool {
+        self.dragging || self.pressed_hit != SlotsHit::None
+    }
+
+    pub fn cancel_interaction(&mut self) {
+        self.dragging = false;
+        self.pressed_hit = SlotsHit::None;
+    }
+
+    pub fn handle_ctlcolor_edit(&self, hdc: HDC) -> LRESULT {
+        self.edit_brush.handle_ctlcolor(hdc)
+    }
+
+    pub fn is_clean_armed(&self) -> bool {
+        self.confirm_clean_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn release_resources(&mut self) {
         self.canvas.release();
+        self.fonts.clear();
         self.hit_zones.clear();
+        self.edit_brush.release();
         self.visible = false;
         self.dragging = false;
-        if !self.search_edit_hwnd.is_null() {
-            unsafe {
-                DestroyWindow(self.search_edit_hwnd);
-            }
-            self.search_edit_hwnd = std::ptr::null_mut();
-        }
+        self.pressed_hit = SlotsHit::None;
+        self.hover_hit = SlotsHit::None;
+        self.search_query.clear();
+        self.scroll_offset = 0;
+        self.last_max_scroll = 0;
+        self.wheel_accum = 0;
+        self.confirm_clean_until = None;
+        self.status_banner.clear();
+        self.search_edit.destroy();
     }
 
     fn filter_items<'a>(&self, inv: &'a SlotInventorySnapshot) -> Vec<&'a SlotConversationItem> {
@@ -165,10 +170,10 @@ impl SlotsWindowView {
                 if self.search_query.is_empty() {
                     true
                 } else {
-                    it.title.to_ascii_lowercase().contains(&self.search_query)
-                        || it.short_id.to_ascii_lowercase().contains(&self.search_query)
-                        || it.conversation_id.to_ascii_lowercase().contains(&self.search_query)
-                        || it.agent_name.to_ascii_lowercase().contains(&self.search_query)
+                    it.title.to_lowercase().contains(&self.search_query)
+                        || it.short_id.to_lowercase().contains(&self.search_query)
+                        || it.conversation_id.to_lowercase().contains(&self.search_query)
+                        || it.agent_name.to_lowercase().contains(&self.search_query)
                 }
             })
             .collect();
@@ -191,24 +196,45 @@ impl SlotsWindowView {
     }
 
     pub fn on_wheel(&mut self, delta: i32) -> bool {
-        if delta < 0 {
-            self.scroll_offset = self.scroll_offset.saturating_add(2);
-            true
-        } else if self.scroll_offset > 0 {
-            self.scroll_offset = self.scroll_offset.saturating_sub(2);
-            true
-        } else {
-            false
+        if delta == 0 || self.last_max_scroll == 0 {
+            return false;
         }
+        if (self.wheel_accum > 0 && delta < 0) || (self.wheel_accum < 0 && delta > 0) {
+            self.wheel_accum = 0;
+        }
+        self.wheel_accum = self.wheel_accum.saturating_add(delta);
+        let steps = self.wheel_accum / 120;
+        if steps == 0 {
+            return false;
+        }
+        self.wheel_accum %= 120;
+
+        let old = self.scroll_offset;
+        let step_rows = (steps.unsigned_abs() as usize).saturating_mul(2);
+        if steps < 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(step_rows)
+                .min(self.last_max_scroll);
+        } else {
+            self.scroll_offset = self.scroll_offset.saturating_sub(step_rows);
+        }
+        self.scroll_offset != old
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32, screen_x: i32, screen_y: i32) -> bool {
         if self.dragging && !self.hwnd.is_null() {
             let dx = screen_x - self.drag_start_screen.0;
             let dy = screen_y - self.drag_start_screen.1;
-            let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
-            let nx = (self.drag_win_start.0 + dx).clamp(vx0 - self.last_width + 80, vx1 - 80);
-            let ny = (self.drag_win_start.1 + dy).clamp(vy0, vy1 - 60);
+            let dpi = DpiScale::for_hwnd(self.hwnd);
+            let keep_x = dpi.px(140).min(self.last_width.max(80));
+            let keep_y = dpi.px(60).min(self.last_height.max(40));
+            let (vx0, vy0, vx1, vy1) = get_monitor_work_area_for_point(screen_x, screen_y);
+            let min_x = vx0 - self.last_width + keep_x;
+            let max_x = (vx1 - keep_x).max(min_x);
+            let max_y = (vy1 - keep_y).max(vy0);
+            let nx = (self.drag_win_start.0 + dx).clamp(min_x, max_x);
+            let ny = (self.drag_win_start.1 + dy).clamp(vy0, max_y);
             unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -231,7 +257,9 @@ impl SlotsWindowView {
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32, screen_x: i32, screen_y: i32) -> bool {
-        if self.hit_test(x, y) == SlotsHit::HeaderDrag && !self.hwnd.is_null() {
+        let hit = self.hit_test(x, y);
+        self.pressed_hit = hit.clone();
+        if hit == SlotsHit::HeaderDrag && !self.hwnd.is_null() {
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe {
                 GetWindowRect(self.hwnd, &mut rc);
@@ -245,11 +273,19 @@ impl SlotsWindowView {
     }
 
     pub fn on_mouse_up(&mut self, x: i32, y: i32, state: &SharedUiState) -> (Option<UiAction>, bool) {
+        let pressed = std::mem::replace(&mut self.pressed_hit, SlotsHit::None);
         if self.dragging {
             self.dragging = false;
             return (None, false);
         }
-        match self.hit_test(x, y) {
+        let hit = self.hit_test(x, y);
+        if pressed != SlotsHit::None && hit != pressed {
+            return (None, false);
+        }
+        if hit != SlotsHit::BtnCleanNow && self.confirm_clean_until.is_some() {
+            self.confirm_clean_until = None;
+        }
+        match hit {
             SlotsHit::CloseBtn | SlotsHit::BtnCloseBottom => {
                 self.visible = false;
                 (None, true)
@@ -270,18 +306,33 @@ impl SlotsWindowView {
                 if self.cleaning_busy || state.read_only {
                     return (None, false);
                 }
-                let cleanable = state
+                let inv = state
                     .full_slot_inventory
                     .as_ref()
-                    .or_else(|| state.snapshot.as_ref().and_then(|s| s.slot_inventory.as_ref()))
-                    .map(|i| i.cleanable_sub_count)
-                    .unwrap_or(0);
+                    .or_else(|| state.snapshot.as_ref().and_then(|s| s.slot_inventory.as_ref()));
+                let cleanable = inv.map(|i| i.cleanable_sub_count).unwrap_or(0);
                 if cleanable == 0 {
                     return (None, false);
                 }
+                let cfg = &state.config;
+                if !self.is_clean_armed() {
+                    self.confirm_clean_until = Some(Instant::now() + CLEAN_CONFIRM_WINDOW);
+                    let mode_warn = match cfg.slot_clean_mode.as_str() {
+                        "delete" => "【永久直接删除】",
+                        "archive" => "先归档校验再删",
+                        _ => "移入回收站",
+                    };
+                    let scope_note = if self.search_query.is_empty() {
+                        format!("全部 {cleanable} 条可回收子代理")
+                    } else {
+                        format!("按全局策略清理全部 {cleanable} 条可回收子代理（不受当前搜索筛选影响）")
+                    };
+                    self.status_banner = format!("⚠ 请 4 秒内再次点击确认：{mode_warn} {scope_note}");
+                    return (None, true);
+                }
+                self.confirm_clean_until = None;
                 self.cleaning_busy = true;
                 self.status_banner = "正在执行安全清理，请稍候...".to_string();
-                let cfg = &state.config;
                 (
                     Some(UiAction::RunSlotCleanup {
                         protect_min: cfg.slot_protect_age_min.max(30),
@@ -305,6 +356,7 @@ impl SlotsWindowView {
         self.hit_zones.clear();
 
         let t = &state.theme;
+        self.edit_brush.sync(t);
         self.canvas.clear(t.window_bg);
         self.canvas.stroke_rect(0, 0, w, h, t.border);
 
@@ -328,44 +380,53 @@ impl SlotsWindowView {
             hit: SlotsHit::HeaderDrag,
             rect: HitRect::new(pad, y, w - pad * 2, hdr_h),
         });
-        let badge = if inv.is_some_and(|i| i.cap > 0) {
-            format!("{} 槽位守护", inv.map(|i| i.cap).unwrap_or(0))
+        let cap_val = inv.map(|i| i.cap).unwrap_or(0);
+        let badge = if cap_val > 0 {
+            format!("{cap_val} 槽位守护")
         } else {
             "本地会话清理".to_string()
         };
-        let bw = dpi.px(88);
+        let bw = if cap_val >= 1000 { dpi.px(104) } else { dpi.px(90) };
         self.canvas.fill_round_rect(pad, y + dpi.px(3), bw, dpi.px(22), dpi.px(5), t.card_alt_bg, Some(t.cyan));
-        self.canvas.draw_text_single(pad + dpi.px(8), y + dpi.px(3), bw - dpi.px(12), dpi.px(22), &badge, f_small, t.cyan, false);
-        self.canvas.draw_text_single(pad + bw + dpi.px(10), y, dpi.px(240), hdr_h, "本机对话分布与子代理清理", f_title, t.text_primary, false);
+        self.canvas.draw_text_centered(pad, y + dpi.px(3), bw, dpi.px(22), &badge, f_small, t.cyan);
+        self.canvas.draw_text_single(pad + bw + dpi.px(10), y, dpi.px(260), hdr_h, "本机对话分布与子代理清理", f_title, t.text_primary, false);
 
         // Close & Auto-clean buttons
         let close_w = dpi.px(26);
         let close_r = HitRect::new(w - pad - close_w, y + dpi.px(2), close_w, dpi.px(24));
-        self.canvas.fill_round_rect(close_r.x, close_r.y, close_r.w, close_r.h, dpi.px(5), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(close_r.x + dpi.px(7), close_r.y, close_r.w - dpi.px(8), close_r.h, "✕", f_bold, t.text_secondary, false);
+        let close_bg = if self.hover_hit == SlotsHit::CloseBtn { t.red_bg } else { t.btn_bg };
+        let close_fg = if self.hover_hit == SlotsHit::CloseBtn { t.red } else { t.text_secondary };
+        self.canvas.fill_round_rect(close_r.x, close_r.y, close_r.w, close_r.h, dpi.px(5), close_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(close_r.x, close_r.y, close_r.w, close_r.h, "✕", f_bold, close_fg);
         self.hit_zones.push(SlotsHitZone { hit: SlotsHit::CloseBtn, rect: close_r });
 
         let auto_on = state.config.slot_auto_clean_enabled;
         let auto_w = dpi.px(96);
         let auto_r = HitRect::new(close_r.x - dpi.px(8) - auto_w, y + dpi.px(2), auto_w, dpi.px(24));
+        let auto_bg = if auto_on {
+            t.green_bg
+        } else if self.hover_hit == SlotsHit::ToggleAutoClean {
+            t.btn_hover
+        } else {
+            t.btn_bg
+        };
         self.canvas.fill_round_rect(
             auto_r.x,
             auto_r.y,
             auto_r.w,
             auto_r.h,
             dpi.px(5),
-            if auto_on { t.green_bg } else { t.btn_bg },
+            auto_bg,
             Some(if auto_on { t.green } else { t.border_soft }),
         );
-        self.canvas.draw_text_single(
-            auto_r.x + dpi.px(8),
+        self.canvas.draw_text_centered(
+            auto_r.x,
             auto_r.y,
-            auto_r.w - dpi.px(10),
+            auto_r.w,
             auto_r.h,
             if auto_on { "自动清理:开" } else { "自动清理:关" },
             f_small,
             if auto_on { t.green } else { t.text_secondary },
-            false,
         );
         self.hit_zones.push(SlotsHitZone { hit: SlotsHit::ToggleAutoClean, rect: auto_r });
         y += hdr_h + dpi.px(8);
@@ -445,16 +506,18 @@ impl SlotsWindowView {
             let tw = dpi.px(lw);
             let tr = HitRect::new(tx, y, tw, bar_h);
             let act = self.active_tab == k;
+            let hov = self.hover_hit == SlotsHit::Tab(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.btn_bg };
             self.canvas.fill_round_rect(
                 tr.x,
                 tr.y,
                 tr.w,
                 tr.h,
                 dpi.px(5),
-                if act { t.btn_active } else { t.btn_bg },
-                Some(if act { t.cyan } else { t.border_soft }),
+                bg,
+                Some(if act || hov { t.cyan } else { t.border_soft }),
             );
-            self.canvas.draw_text_single(tr.x + dpi.px(6), tr.y, tr.w - dpi.px(8), tr.h, lbl, f_small, if act { t.cyan } else { t.text_secondary }, false);
+            self.canvas.draw_text_centered(tr.x, tr.y, tr.w, tr.h, lbl, f_small, if act { t.cyan } else { t.text_secondary });
             self.hit_zones.push(SlotsHitZone { hit: SlotsHit::Tab(k), rect: tr });
             tx += tw + dpi.px(5);
         }
@@ -470,30 +533,33 @@ impl SlotsWindowView {
             let sw = dpi.px(lw);
             let sr = HitRect::new(tx, y, sw, bar_h);
             let act = self.sort_mode == k;
+            let hov = self.hover_hit == SlotsHit::Sort(k);
+            let bg = if act { t.btn_active } else if hov { t.btn_hover } else { t.card_bg };
             self.canvas.fill_round_rect(
                 sr.x,
                 sr.y,
                 sr.w,
                 sr.h,
                 dpi.px(5),
-                if act { t.btn_active } else { t.card_bg },
-                Some(if act { t.cyan } else { t.border_soft }),
+                bg,
+                Some(if act || hov { t.cyan } else { t.border_soft }),
             );
-            self.canvas.draw_text_single(sr.x + dpi.px(6), sr.y, sr.w - dpi.px(8), sr.h, lbl, f_small, if act { t.cyan } else { t.text_muted }, false);
+            self.canvas.draw_text_centered(sr.x, sr.y, sr.w, sr.h, lbl, f_small, if act { t.cyan } else { t.text_muted });
             self.hit_zones.push(SlotsHitZone { hit: SlotsHit::Sort(k), rect: sr });
             tx += sw + dpi.px(4);
         }
 
-        // Position native search EDIT control on the right
+        // Position borderless themed search EDIT control on the right
         let search_w = (w - pad - tx - dpi.px(48)).max(dpi.px(120));
         self.canvas.draw_text_single(w - pad - search_w - dpi.px(40), y, dpi.px(36), bar_h, "搜索:", f_small, t.text_muted, true);
-        if !self.search_edit_hwnd.is_null() {
-            let hf = self.fonts.get(dpi, false, 84, false);
-            unsafe {
-                SendMessageW(self.search_edit_hwnd, WM_SETFONT, hf as usize, 0);
-                MoveWindow(self.search_edit_hwnd, w - pad - search_w, y + dpi.px(1), search_w, bar_h - dpi.px(2), 1);
-            }
-        }
+        let f_search = self.fonts.get(dpi, false, 84, false);
+        self.search_edit.layout(
+            &mut self.canvas,
+            dpi,
+            HitRect::new(w - pad - search_w, y + dpi.px(1), search_w, bar_h - dpi.px(2)),
+            f_search,
+            t,
+        );
         y += bar_h + dpi.px(8);
 
         // Scrollable Table Container
@@ -505,24 +571,29 @@ impl SlotsWindowView {
         let hdr_row_h = dpi.px(24);
         self.canvas.fill_rect(pad + 1, y + 1, w - pad * 2 - 2, hdr_row_h, t.card_alt_bg);
         self.canvas.draw_text_single(pad + dpi.px(10), y, dpi.px(68), hdr_row_h, "ID", f_small, t.text_muted, false);
-        self.canvas.draw_text_single(pad + dpi.px(82), y, dpi.px(330), hdr_row_h, "标题 / 子代理角色", f_small, t.text_muted, false);
-        self.canvas.draw_text_single(pad + dpi.px(420), y, dpi.px(64), hdr_row_h, "步数", f_small, t.text_muted, true);
-        self.canvas.draw_text_single(pad + dpi.px(492), y, dpi.px(80), hdr_row_h, "距今", f_small, t.text_muted, true);
-        self.canvas.draw_text_single(pad + dpi.px(580), y, dpi.px(80), hdr_row_h, "磁盘占用", f_small, t.text_muted, true);
-        self.canvas.draw_text_single(pad + dpi.px(672), y, w - pad * 2 - dpi.px(682), hdr_row_h, "状态 / 护栏原因", f_small, t.text_muted, false);
+        self.canvas.draw_text_single(pad + dpi.px(82), y, dpi.px(326), hdr_row_h, "标题 / 子代理角色", f_small, t.text_muted, false);
+        self.canvas.draw_text_single(pad + dpi.px(416), y, dpi.px(64), hdr_row_h, "步数", f_small, t.text_muted, true);
+        self.canvas.draw_text_single(pad + dpi.px(488), y, dpi.px(80), hdr_row_h, "距今", f_small, t.text_muted, true);
+        self.canvas.draw_text_single(pad + dpi.px(576), y, dpi.px(80), hdr_row_h, "磁盘占用", f_small, t.text_muted, true);
+        self.canvas.draw_text_single(pad + dpi.px(668), y, w - pad * 2 - dpi.px(688), hdr_row_h, "状态 / 护栏原因", f_small, t.text_muted, false);
 
         let row_h = dpi.px(26);
-        let visible_rows = ((list_h - hdr_row_h - dpi.px(4)) / row_h).max(1) as usize;
+        let body_top = y + hdr_row_h;
+        let body_h = (list_h - hdr_row_h - dpi.px(4)).max(row_h);
+        let visible_rows = (body_h / row_h).max(1) as usize;
+        self.last_max_scroll = 0;
         if let Some(i) = inv {
             let items = self.filter_items(i);
-            let max_off = items.len().saturating_sub(visible_rows);
+            let total_items = items.len();
+            let max_off = total_items.saturating_sub(visible_rows);
+            self.last_max_scroll = max_off;
             if self.scroll_offset > max_off {
                 self.scroll_offset = max_off;
             }
             if items.is_empty() {
                 self.canvas.draw_text_single(
                     pad + dpi.px(16),
-                    y + hdr_row_h + dpi.px(18),
+                    body_top + dpi.px(18),
                     w - pad * 2 - dpi.px(32),
                     dpi.px(22),
                     "当前分类下没有匹配的对话记录",
@@ -531,10 +602,11 @@ impl SlotsWindowView {
                     false,
                 );
             } else {
+                let sb_reserve = if max_off > 0 { dpi.px(10) } else { 0 };
                 for (ri, item) in items.iter().skip(self.scroll_offset).take(visible_rows).enumerate() {
-                    let ry = y + hdr_row_h + (ri as i32) * row_h;
+                    let ry = body_top + (ri as i32) * row_h;
                     if ri % 2 == 1 {
-                        self.canvas.fill_rect(pad + 1, ry, w - pad * 2 - 2, row_h, t.card_alt_bg);
+                        self.canvas.fill_rect(pad + 1, ry, w - pad * 2 - 2 - sb_reserve, row_h, t.card_alt_bg);
                     }
                     let name = if !item.agent_name.is_empty() && !item.title.trim().is_empty() {
                         format!("{} · {}", item.agent_name, item.title)
@@ -547,11 +619,27 @@ impl SlotsWindowView {
                     let status_col = if is_cleanable { t.orange } else if item.category == "main" { t.green } else { t.text_muted };
                     let status_lbl = if is_cleanable { "可安全清理" } else if item.protect_reason.is_empty() { "受保护" } else { item.protect_reason.as_str() };
                     self.canvas.draw_text_single(pad + dpi.px(10), ry, dpi.px(68), row_h, &item.short_id, f_mono, t.cyan, false);
-                    self.canvas.draw_text_single(pad + dpi.px(82), ry, dpi.px(330), row_h, &name, f_reg, t.text_primary, false);
-                    self.canvas.draw_text_single(pad + dpi.px(420), ry, dpi.px(64), row_h, &format!("{}", item.step_count), f_mono, t.text_secondary, true);
-                    self.canvas.draw_text_single(pad + dpi.px(492), ry, dpi.px(80), row_h, &format_relative_age(item.age_min * 60.0), f_small, t.text_secondary, true);
-                    self.canvas.draw_text_single(pad + dpi.px(580), ry, dpi.px(80), row_h, &format_bytes_human(item.disk_bytes), f_mono, t.text_secondary, true);
-                    self.canvas.draw_text_single(pad + dpi.px(672), ry, w - pad * 2 - dpi.px(682), row_h, status_lbl, f_small, status_col, false);
+                    self.canvas.draw_text_single(pad + dpi.px(82), ry, dpi.px(326), row_h, &name, f_reg, t.text_primary, false);
+                    self.canvas.draw_text_single(pad + dpi.px(416), ry, dpi.px(64), row_h, &format!("{}", item.step_count), f_mono, t.text_secondary, true);
+                    self.canvas.draw_text_single(pad + dpi.px(488), ry, dpi.px(80), row_h, &format_relative_age(item.age_min * 60.0), f_small, t.text_secondary, true);
+                    self.canvas.draw_text_single(pad + dpi.px(576), ry, dpi.px(80), row_h, &format_bytes_human(item.disk_bytes), f_mono, t.text_secondary, true);
+                    self.canvas.draw_text_single(pad + dpi.px(668), ry, (w - pad * 2 - dpi.px(678) - sb_reserve).max(dpi.px(40)), row_h, status_lbl, f_small, status_col, false);
+                }
+
+                // Custom themed vertical scrollbar when overflowed
+                if max_off > 0 {
+                    let sb_w = dpi.px(5).max(3);
+                    let sb_x = pad + w - pad * 2 - sb_w - dpi.px(4);
+                    let sb_y = body_top + dpi.px(3);
+                    let sb_h = (body_h - dpi.px(6)).max(dpi.px(24));
+                    self.canvas.fill_round_rect(sb_x, sb_y, sb_w, sb_h, sb_w / 2, t.bar_track, None);
+                    let thumb_h = (((visible_rows as f64) / (total_items.max(1) as f64)) * sb_h as f64)
+                        .round()
+                        .clamp(dpi.px(18) as f64, sb_h as f64) as i32;
+                    let thumb_y = sb_y
+                        + (((self.scroll_offset as f64) / (max_off as f64)) * ((sb_h - thumb_h).max(0) as f64))
+                            .round() as i32;
+                    self.canvas.fill_round_rect(sb_x, thumb_y, sb_w, thumb_h, sb_w / 2, t.border, None);
                 }
             }
         }
@@ -564,8 +652,17 @@ impl SlotsWindowView {
             "delete" => "直接删除",
             _ => "移入回收站",
         };
+        let armed = self.is_clean_armed();
+        if !armed && self.confirm_clean_until.is_some() {
+            self.confirm_clean_until = None;
+            if self.status_banner.starts_with("⚠ 请") {
+                self.status_banner.clear();
+            }
+        }
         let info = if !self.status_banner.is_empty() {
             self.status_banner.clone()
+        } else if state.read_only {
+            "当前为只读模式（--readonly）：仅查看本地会话分布，清理写入已禁用".to_string()
         } else {
             format!(
                 "当前策略: {} · 保护最近 {} 分钟 · 仅清理已确认子代理（主对话与未知类型绝对不删）",
@@ -573,52 +670,62 @@ impl SlotsWindowView {
                 state.config.slot_protect_age_min.max(30)
             )
         };
-        self.canvas.draw_text_single(pad, y, w - pad * 2, dpi.px(18), &info, f_small, t.text_secondary, false);
+        let info_col = if armed {
+            if state.config.slot_clean_mode == "delete" { t.red } else { t.orange }
+        } else {
+            t.text_secondary
+        };
+        self.canvas.draw_text_single(pad, y, w - pad * 2, dpi.px(18), &info, f_small, info_col, false);
         y += dpi.px(22);
 
         let btn_h = dpi.px(28);
         let btn_w = dpi.px(160);
-        let clean_r = HitRect::new(pad, y, dpi.px(210), btn_h);
-        let can_clean = inv.is_some_and(|i| i.cleanable_sub_count > 0) && !self.cleaning_busy;
-        self.canvas.fill_round_rect(
-            clean_r.x,
-            clean_r.y,
-            clean_r.w,
-            clean_r.h,
-            dpi.px(6),
-            if can_clean { t.orange_bg } else { t.btn_bg },
-            Some(if can_clean { t.orange } else { t.border_soft }),
-        );
-        self.canvas.draw_text_single(
-            clean_r.x + dpi.px(12),
-            clean_r.y,
-            clean_r.w - dpi.px(24),
-            clean_r.h,
-            if self.cleaning_busy { "正在安全清理..." } else { "一键清理可回收子代理" },
-            f_bold,
-            if can_clean { t.orange } else { t.text_muted },
-            false,
-        );
+        let clean_r = HitRect::new(pad, y, dpi.px(230), btn_h);
+        let can_clean = !state.read_only && inv.is_some_and(|i| i.cleanable_sub_count > 0) && !self.cleaning_busy;
+        let is_del = state.config.slot_clean_mode == "delete";
+        let (clean_bg, clean_bdr, clean_fg, clean_lbl) = if self.cleaning_busy {
+            (t.btn_bg, t.border_soft, t.text_muted, "正在安全清理...")
+        } else if state.read_only {
+            (t.btn_bg, t.border_soft, t.text_muted, "只读模式（已禁用清理）")
+        } else if armed {
+            if is_del {
+                (t.red_bg, t.red, t.red, "⚠ 再次点击确认永久删除")
+            } else {
+                (t.orange_bg, t.orange, t.orange, "⚠ 再次点击确认清理")
+            }
+        } else if can_clean {
+            let bg = if self.hover_hit == SlotsHit::BtnCleanNow {
+                t.btn_hover
+            } else if is_del {
+                t.red_bg
+            } else {
+                t.orange_bg
+            };
+            let accent = if is_del { t.red } else { t.orange };
+            (bg, accent, accent, "一键清理可回收子代理")
+        } else {
+            (t.btn_bg, t.border_soft, t.text_muted, "暂无可回收子代理")
+        };
+        self.canvas.fill_round_rect(clean_r.x, clean_r.y, clean_r.w, clean_r.h, dpi.px(6), clean_bg, Some(clean_bdr));
+        self.canvas.draw_text_centered(clean_r.x, clean_r.y, clean_r.w, clean_r.h, clean_lbl, f_bold, clean_fg);
         self.hit_zones.push(SlotsHitZone { hit: SlotsHit::BtnCleanNow, rect: clean_r });
 
         let close_b = HitRect::new(w - pad - dpi.px(104), y, dpi.px(104), btn_h);
-        self.canvas.fill_round_rect(close_b.x, close_b.y, close_b.w, close_b.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(close_b.x + dpi.px(12), close_b.y, close_b.w - dpi.px(24), close_b.h, "关闭窗口", f_bold, t.btn_text, false);
+        let close_b_bg = if self.hover_hit == SlotsHit::BtnCloseBottom { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(close_b.x, close_b.y, close_b.w, close_b.h, dpi.px(6), close_b_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(close_b.x, close_b.y, close_b.w, close_b.h, "关闭窗口", f_bold, t.btn_text);
         self.hit_zones.push(SlotsHitZone { hit: SlotsHit::BtnCloseBottom, rect: close_b });
 
         let ref_b = HitRect::new(close_b.x - dpi.px(10) - btn_w, y, btn_w, btn_h);
-        self.canvas.fill_round_rect(ref_b.x, ref_b.y, ref_b.w, ref_b.h, dpi.px(6), t.btn_bg, Some(t.border_soft));
-        self.canvas.draw_text_single(ref_b.x + dpi.px(12), ref_b.y, ref_b.w - dpi.px(24), ref_b.h, "重新扫描本地会话", f_bold, t.btn_text, false);
+        let ref_bg = if self.hover_hit == SlotsHit::BtnRefresh { t.btn_hover } else { t.btn_bg };
+        self.canvas.fill_round_rect(ref_b.x, ref_b.y, ref_b.w, ref_b.h, dpi.px(6), ref_bg, Some(t.border_soft));
+        self.canvas.draw_text_centered(ref_b.x, ref_b.y, ref_b.w, ref_b.h, "重新扫描本地会话", f_bold, t.btn_text);
         self.hit_zones.push(SlotsHitZone { hit: SlotsHit::BtnRefresh, rect: ref_b });
 
         (w, h)
     }
 
     pub fn invalidate_child_edits(&self) {
-        if !self.search_edit_hwnd.is_null() {
-            unsafe {
-                InvalidateRect(self.search_edit_hwnd, std::ptr::null(), 1);
-            }
-        }
+        self.search_edit.invalidate();
     }
 }

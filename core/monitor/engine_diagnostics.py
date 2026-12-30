@@ -741,6 +741,7 @@ class DiagnosticsAndEvaluationMixin:
         for i in range(len(gens) - 1, -1, -1):
             if scanned >= limit:
                 break
+            scanned += 1
             g = gens[i]
             gm = _clean_model_hint(getattr(g, "model_label", "")) if g is not None else ""
             sm = _clean_model_hint(step_models[i]) if has_step_models else ""
@@ -751,14 +752,12 @@ class DiagnosticsAndEvaluationMixin:
                     target_fam = g_fam
                 elif g_fam != target_fam:
                     break
-            elif any_explicit_model and target_fam:
-                # Unlabeled historical step in a mixed/labeled stream must NOT inherit the latest model's family
+            elif any_explicit_model:
+                # Unlabeled step in a mixed/labeled stream must NOT inherit another model's family
                 continue
             if g is None:
-                scanned += 1
                 samples.append((None, None, 0))
                 continue
-            scanned += 1
             model_for_tps = eff_raw or (fb_clean if not any_explicit_model else "")
             eff_tps = resolve_gen_clean_tps(g, model_for_tps, enum_map=enum_map)
             if eff_tps is not None:
@@ -811,9 +810,12 @@ class DiagnosticsAndEvaluationMixin:
                 max_context_tokens=max_ctx,
             )
             th = resolve_model_speed_thresholds(m_str, cfg_tps, cfg_ttft, enum_map=self._model_enum_map)
-            is_low_tps = bool(
+            is_long_stream = bool(
                 g.output_tokens >= 500
                 and (g.streaming_sec is None or g.streaming_sec >= 1.5)
+            )
+            is_low_tps = bool(
+                is_long_stream
                 and eff_tps is not None
                 and eff_tps < th.slow_tps
             )
@@ -833,7 +835,7 @@ class DiagnosticsAndEvaluationMixin:
                     "is_low_tps": is_low_tps,
                     "is_severe_tps": is_severe_tps,
                     "is_extreme_ttft": is_extreme_ttft,
-                    "has_clean_tps": eff_tps is not None,
+                    "is_long_clean_tps": bool(is_long_stream and eff_tps is not None),
                     "has_retry_err": bool((getattr(g, "retry_error", "") or "").strip()),
                 }
             )
@@ -849,11 +851,11 @@ class DiagnosticsAndEvaluationMixin:
         if not measured:
             c.sustained_slow = False
             return
-        # Guard against washing out sustained low-TPS throttling when the latest step had its TPS
-        # filtered out (burst tool call / retry_error / tiny reply) and only passed the TTFT check.
+        # Guard against washing out sustained low-TPS throttling with short burst/tool-call steps:
+        # only a verified long-stream clean TPS (>=500 tok, >=1.5s) can clear sustained low-TPS.
         eff_measured = list(measured)
         trailing_unverified_tps = False
-        while eff_measured and eff_measured[-1]["status"] == "ok" and not eff_measured[-1]["has_clean_tps"]:
+        while eff_measured and eff_measured[-1]["status"] == "ok" and not eff_measured[-1]["is_long_clean_tps"]:
             trailing_unverified_tps = True
             eff_measured.pop()
         if trailing_unverified_tps and eff_measured and eff_measured[-1]["status"] == "slow" and eff_measured[-1]["is_low_tps"]:
@@ -1157,13 +1159,11 @@ class DiagnosticsAndEvaluationMixin:
                     diff = abs(ets - ev.timestamp)
                     if diff > 6.0:
                         continue
-                    # Prefer explicit timeout text (0), then empty content (1, Antigravity timeout norm), then unrelated text (2)
                     if ev.category == "timeout":
                         if "timeout" in etxt or "deadline" in etxt or "timed out" in etxt:
                             rel_rank = 0
-                        elif not etxt.strip():
-                            rel_rank = 1
                         else:
+                            # Empty or unrelated ERROR_MESSAGE must not upgrade an unverified timeout into InferenceServer
                             rel_rank = 2
                     elif ev.category == "503":
                         rel_rank = 0 if ("503" in etxt or "capacity" in etxt or "unavailable" in etxt or "exhausted" in etxt) else 1
@@ -1178,6 +1178,7 @@ class DiagnosticsAndEvaluationMixin:
                         best_snap_ctx = s_ctx
 
             stage1_matched = bool(best_cid and best_key is not None and best_key[0] < 2)
+            stage2_matched = False
             # Stage 2: Fallback USER_INPUT / /compact snapshot match (ev.timestamp - dur_sec ±20s) for long >=60s timeouts.
             # Also allow Stage 2 to override an unrelated non-timeout Stage 1 error (rel_rank == 2).
             if (
@@ -1205,6 +1206,7 @@ class DiagnosticsAndEvaluationMixin:
                             best_snap_mc = int(u_mc)
                             best_snap_mb = int(u_mb)
                             best_snap_ctx = int(u_ctx)
+                            stage2_matched = True
 
             if best_cid:
                 conv_obj = conv_map.get(best_cid)
@@ -1247,9 +1249,10 @@ class DiagnosticsAndEvaluationMixin:
                 if resolved_model == "未知模型":
                     resolved_model = ""
 
-                # Heavy-media upload timeout attribution strictly uses point-in-time snapshot (immune to later /compact!)
+                # Heavy-media upload timeout attribution requires credible binding (Stage 1 keyword match or Stage 2 USER_INPUT start match)
+                credible_media_binding = bool(stage1_matched or stage2_matched)
                 is_heavy_media_to = False
-                if ev.category == "timeout":
+                if ev.category == "timeout" and credible_media_binding:
                     if (
                         best_snap_mb >= 5 * 1024 * 1024
                         or best_snap_mc >= 10
@@ -1262,8 +1265,8 @@ class DiagnosticsAndEvaluationMixin:
                     hm_prefix = f"{hm_match.group(1)} " if hm_match else ""
                     dur_short = self._format_timeout_dur_short(ev.duration_sec)
                     dur_part = f" ({dur_short})" if dur_short else ""
-                    media_part = f" [图{best_snap_mc}({format_media_size(best_snap_mb)})]"
-                    new_summary = f"{hm_prefix}多图上传超时{dur_part} · {tag}{media_part}"
+                    media_part = f" [附件{best_snap_mc}项({format_media_size(best_snap_mb)})]"
+                    new_summary = f"{hm_prefix}多模态上传超时{dur_part} · {tag}{media_part}"
                 else:
                     new_summary = ev.summary if tag in ev.summary else f"{ev.summary} · {tag}"
 
@@ -1836,10 +1839,22 @@ class DiagnosticsAndEvaluationMixin:
                 return True
 
             def _is_same_target_model(ms: ModelPerfStats) -> bool:
-                if ms.model == target_t2_model:
+                if ms.model == target_t2_model and ms.model != "未知模型":
                     return True
+                ms_key = str(getattr(ms, "model_key", "") or "")
+                t_bare = target_t2_key[7:] if target_t2_key.startswith("gemini-") else target_t2_key
+                if target_t2_key and ms_key:
+                    if ms_key == target_t2_key:
+                        return True
+                    m_bare = ms_key[7:] if ms_key.startswith("gemini-") else ms_key
+                    if m_bare and m_bare == t_bare:
+                        return True
                 if target_t2_key:
-                    return normalize_model_compare_key(ms.model, enum_map=self._model_enum_map) == target_t2_key
+                    mk = normalize_model_compare_key(ms.model, enum_map=self._model_enum_map)
+                    if mk == target_t2_key:
+                        return True
+                    m_bare = mk[7:] if mk.startswith("gemini-") else mk
+                    return bool(m_bare and m_bare == t_bare)
                 return False
 
             primary_ms = next((m for m in stats_list if _is_same_target_model(m)), None)

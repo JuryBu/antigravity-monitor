@@ -45,6 +45,23 @@ fn parse_args() -> Result<CliArgs, String> {
         ..Default::default()
     };
     let raw: Vec<String> = env::args().skip(1).collect();
+    let is_option_tok = |tok: &str| -> bool {
+        matches!(
+            tok,
+            "-h" | "--help"
+                | "--version"
+                | "--check-update"
+                | "--cli"
+                | "--json"
+                | "--readonly"
+                | "--clean-subagents"
+                | "--dry-run"
+                | "--conversation-id"
+                | "--account"
+                | "--range"
+                | "--min-age"
+        ) || tok.starts_with("--")
+    };
     let mut i = 0usize;
     let mut has_explicit_mode = false;
     while i < raw.len() {
@@ -78,22 +95,22 @@ fn parse_args() -> Result<CliArgs, String> {
             "--dry-run" => out.dry_run = true,
             "--conversation-id" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("参数 --conversation-id 缺少值".to_string());
+                if i >= raw.len() || is_option_tok(raw[i].as_str()) {
+                    return Err("参数 --conversation-id 缺少有效值".to_string());
                 }
                 out.conversation_id = raw[i].clone();
             }
             "--account" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("参数 --account 缺少值".to_string());
+                if i >= raw.len() || is_option_tok(raw[i].as_str()) {
+                    return Err("参数 --account 缺少有效值".to_string());
                 }
                 out.account = raw[i].clone();
             }
             "--range" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("参数 --range 缺少值".to_string());
+                if i >= raw.len() || is_option_tok(raw[i].as_str()) {
+                    return Err("参数 --range 缺少有效值".to_string());
                 }
                 let v = raw[i].trim().to_ascii_lowercase();
                 if !matches!(v.as_str(), "30m" | "6h" | "today" | "7d") {
@@ -103,8 +120,8 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--min-age" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("参数 --min-age 缺少值".to_string());
+                if i >= raw.len() || is_option_tok(raw[i].as_str()) {
+                    return Err("参数 --min-age 缺少有效值".to_string());
                 }
                 out.min_age = raw[i]
                     .trim()
@@ -112,10 +129,18 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("无效的 --min-age 整数: {}", raw[i]))?;
             }
             other if other.starts_with("--conversation-id=") => {
-                out.conversation_id = other["--conversation-id=".len()..].to_string();
+                let v = &other["--conversation-id=".len()..];
+                if v.trim().is_empty() {
+                    return Err("参数 --conversation-id 缺少有效值".to_string());
+                }
+                out.conversation_id = v.to_string();
             }
             other if other.starts_with("--account=") => {
-                out.account = other["--account=".len()..].to_string();
+                let v = &other["--account=".len()..];
+                if v.trim().is_empty() {
+                    return Err("参数 --account 缺少有效值".to_string());
+                }
+                out.account = v.to_string();
             }
             other if other.starts_with("--range=") => {
                 let v = other["--range=".len()..].trim().to_ascii_lowercase();
@@ -136,6 +161,9 @@ fn parse_args() -> Result<CliArgs, String> {
             }
         }
         i += 1;
+    }
+    if out.clean_subagents && out.readonly && !out.dry_run {
+        return Err("参数冲突: --clean-subagents 与 --readonly 不能同时用于实际清理（请加 --dry-run 仅预览）".to_string());
     }
     if !has_explicit_mode {
         out.cli = true;

@@ -5,7 +5,7 @@ use crate::themes::{Rgb, ThemePalette};
 use monitor_core::constants::{cache_reason_cn, FRESHNESS_RESCUE_WINDOW_SEC, T1_CONSEC_MISS_THRESHOLD};
 use monitor_core::formatting::{
     compute_freshness_zone, epoch_to_local_mdhms, format_bytes_human, format_countdown,
-    format_delta_tokens, format_freshness_card_main, format_media_size, format_relative_age,
+    format_delta_tokens, format_freshness_card_main, format_media_tag,
     format_thousands, format_tokens, resolve_cache_visual_tier,
 };
 use monitor_core::models::{ConversationSummary, MonitorSnapshot};
@@ -135,7 +135,7 @@ pub fn build_speed_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &The
         ));
     }
     if media_ex {
-        out.push(("多图大包上传已自动豁免 TTFT 暗限速误判".to_string(), t.green, false));
+        out.push(("多模态大包上传已自动豁免 TTFT 暗限速误判".to_string(), t.green, false));
     }
     if !snap.model_stats.is_empty() {
         out.push(("分模型（全对话池化·近30样本）：".to_string(), t.text_secondary, true));
@@ -201,7 +201,7 @@ pub fn build_freshness_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: 
         } else {
             format!("{} ({})", fc.title, fc.short_id)
         };
-        let st_full = if fc.freshness_zone == "invalid" && !fc.freshness_invalid_reason.is_empty() {
+        let st_full = if zone_live == "invalid" && !fc.freshness_invalid_reason.is_empty() {
             format!("{st_txt} · {}", fc.freshness_invalid_reason)
         } else {
             st_txt
@@ -231,7 +231,7 @@ pub fn build_account_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLin
             let pw = p.weekly_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".to_string());
             let mut line = format!("• {label}: 5h {p5} / 周 {pw}");
             if let Some(sec) = p.five_hour_reset_in_sec {
-                line.push_str(&format!(" | 5h重置 {}", format_relative_age(-(sec as f64)).replace("前", "后")));
+                line.push_str(&format!(" | 5h重置 {}", format_countdown(Some(sec.max(0)))));
             }
             if let Some(burn) = p.burn_pct_per_hour {
                 if burn > 0.01 {
@@ -239,7 +239,12 @@ pub fn build_account_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLin
                 }
             }
             if let Some(eta) = p.eta_exhaust_sec {
-                line.push_str(&format!(" | 预计耗尽 {}", format_countdown(Some(eta / 60 * 60))));
+                let eta_s = if eta > 0 && eta < 60 {
+                    "<1m".to_string()
+                } else {
+                    format_countdown(Some((eta / 60) * 60))
+                };
+                line.push_str(&format!(" | 预计耗尽 {eta_s}"));
             }
             out.push((line, if p.will_exhaust_before_reset { t.orange } else { t.text_primary }, false));
         }
@@ -292,7 +297,7 @@ pub fn build_steps_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines
             String::new()
         };
         out.push((
-            format!("容量包络: {env}依据 {basis} · 上限 {}", format_thousands(snap.daily_steps_alert as u64)),
+            format!("容量包络: {env}依据 {basis} · 上限 {}", format_thousands(snap.daily_steps_alert.max(0) as u64)),
             t.text_primary,
             false,
         ));
@@ -372,11 +377,15 @@ pub fn build_conversation_tooltip(c: &ConversationSummary, t: &ThemePalette) -> 
         c.cacheable_in_recent10
     );
     if c.active_media_count > 0 {
-        meta.push_str(&format!(
-            " | 多模态 图{}({})",
+        let tag = format_media_tag(
             c.active_media_count,
-            format_media_size(c.active_media_bytes)
-        ));
+            c.active_media_images,
+            c.active_media_videos,
+            c.active_media_audios,
+            c.active_media_docs,
+            c.active_media_bytes,
+        );
+        meta.push_str(&format!(" | 多模态 {tag}"));
     }
     out.push((meta, t.text_primary, false));
     let hit_avg_s = c
@@ -395,40 +404,50 @@ pub fn build_conversation_tooltip(c: &ConversationSummary, t: &ThemePalette) -> 
     if let Some(ref ptitle) = (!c.parent_title.is_empty()).then_some(&c.parent_title) {
         out.push((format!("所属主对话: {ptitle}"), t.text_muted, false));
     }
-    out.push(("最近 10 步逐条明细（新 → 旧）：".to_string(), t.text_secondary, true));
-    for (idx, st) in c.recent_steps.iter().rev().take(10).enumerate() {
-        let tier = resolve_cache_visual_tier(&st.classification, &st.reason, st.is_compact, st.is_revert);
-        let col = match tier {
-            "red" => t.red,
-            "purple" => t.purple,
-            "orange" => t.orange,
-            _ => t.green,
-        };
-        let rev_idx = c.recent_steps.len().saturating_sub(1 + idx);
-        let ttft_s = c
-            .recent_ttfts
-            .get(rev_idx)
-            .and_then(|v| *v)
-            .map(|v| format!("{v:.1}s"))
-            .unwrap_or_else(|| "—".to_string());
-        let tps_s = c
-            .recent_tps_list
-            .get(rev_idx)
-            .and_then(|v| *v)
-            .map(|v| format!("{v:.0}t/s"))
-            .unwrap_or_else(|| "—".to_string());
-        let line = format!(
-            "#{:<4} {} │ {} ({}) │ 缓存 {:5.1}% [{}] │ TTFT {} │ {}",
-            st.step_index,
-            epoch_to_local_mdhms(st.timestamp),
-            format_tokens(st.total_tokens),
-            format_delta_tokens(st.context_delta),
-            st.hit_rate,
-            cache_reason_cn(&st.reason),
-            ttft_s,
-            tps_s
-        );
-        out.push((line, col, false));
+    if c.recent_steps.is_empty() {
+        out.push(("最近 10 步：暂无采样步骤".to_string(), t.text_muted, false));
+    } else {
+        out.push(("最近 10 步逐条明细（新 → 旧）：".to_string(), t.text_secondary, true));
+        for (idx, st) in c.recent_steps.iter().rev().take(10).enumerate() {
+            let tier = resolve_cache_visual_tier(&st.classification, &st.reason, st.is_compact, st.is_revert);
+            let col = match tier {
+                "red" => t.red,
+                "purple" => t.purple,
+                "orange" => t.orange,
+                _ => t.green,
+            };
+            // Tail-align each parallel slice independently so length mismatch never shifts TTFT/TPS across steps
+            let ttft_s = c
+                .recent_ttfts
+                .len()
+                .checked_sub(1 + idx)
+                .and_then(|i| c.recent_ttfts.get(i))
+                .and_then(|v| *v)
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{v:.1}s"))
+                .unwrap_or_else(|| "—".to_string());
+            let tps_s = c
+                .recent_tps_list
+                .len()
+                .checked_sub(1 + idx)
+                .and_then(|i| c.recent_tps_list.get(i))
+                .and_then(|v| *v)
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{v:.0}t/s"))
+                .unwrap_or_else(|| "—".to_string());
+            let line = format!(
+                "#{:<4} {} │ {} ({}) │ 缓存 {:5.1}% [{}] │ TTFT {} │ {}",
+                st.step_index,
+                epoch_to_local_mdhms(st.timestamp),
+                format_tokens(st.total_tokens),
+                format_delta_tokens(st.context_delta),
+                st.hit_rate,
+                cache_reason_cn(&st.reason),
+                ttft_s,
+                tps_s
+            );
+            out.push((line, col, false));
+        }
     }
     out.push(("单击打开长线 3 图体检窗 · 右键可固定聚焦/复制".to_string(), t.text_muted, false));
     out
@@ -462,14 +481,20 @@ pub fn build_log_cell_tooltip(snap: &MonitorSnapshot, category: &str, t: &ThemeP
         "403" => "403 权限/风控明细",
         _ => "网络重试明细",
     };
-    out.push((format!("{title}（单击复制）"), t.cyan, true));
     let evs = snap.recent_events_by_cat.get(category);
+    let has_evs = evs.is_some_and(|l| !l.is_empty());
+    let heading = if has_evs {
+        format!("{title}（单击复制）")
+    } else {
+        title.to_string()
+    };
+    out.push((heading, t.cyan, true));
     if let Some(list) = evs {
         if !list.is_empty() {
             for ev in list.iter().rev().take(8) {
                 let mut tag = String::new();
                 if ev.is_heavy_media_timeout {
-                    tag = "[多图上传豁免] ".to_string();
+                    tag = "[大包媒体豁免] ".to_string();
                 } else if ev.is_proxy_outage_timeout {
                     tag = "[代理断流豁免] ".to_string();
                 }

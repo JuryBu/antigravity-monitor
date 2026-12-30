@@ -171,7 +171,9 @@ impl Drop for WinHttpHandleGuard {
 /// FILETIME process creation timestamp (0 if unavailable). Guarantees `CloseHandle` on every exit path.
 #[cfg(windows)]
 pub fn inspect_windows_pid(pid: u32) -> (bool, String, u64) {
-    use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -183,6 +185,11 @@ pub fn inspect_windows_pid(pid: u32) -> (bool, String, u64) {
 
     let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw_handle.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            // Elevated / protected Hub process is alive; let localhost HTTP probe verify liveness.
+            return (true, String::new(), 0);
+        }
         return (false, String::new(), 0);
     }
     let handle = KernelHandleGuard(raw_handle);
@@ -211,21 +218,32 @@ pub fn inspect_windows_pid(pid: u32) -> (bool, String, u64) {
     };
     let mut creation_ft: u64 = 0;
     if unsafe { GetProcessTimes(handle.0, &mut ct, &mut et, &mut kt, &mut ut) } != 0 {
+        let exit_ft = ((et.dwHighDateTime as u64) << 32) | (et.dwLowDateTime as u64);
+        if exit_ft != 0 {
+            // Process genuinely exited (even if exit code happened to be 259 / STILL_ACTIVE).
+            return (false, String::new(), 0);
+        }
         creation_ft = ((ct.dwHighDateTime as u64) << 32) | (ct.dwLowDateTime as u64);
     }
 
-    let mut buf = vec![0u16; 1024];
-    let mut buf_len: u32 = buf.len() as u32;
     let mut exe_name = String::new();
-    if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut buf_len) } != 0
-        && buf_len > 0
-    {
-        let full = String::from_utf16_lossy(&buf[..(buf_len as usize).min(buf.len())]);
-        let base = full
-            .rsplit(|c| c == '\\' || c == '/')
-            .next()
-            .unwrap_or(&full);
-        exe_name = base.to_lowercase();
+    for cap in [1024usize, 4096usize] {
+        let mut buf = vec![0u16; cap];
+        let mut buf_len: u32 = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut buf_len) } != 0
+            && buf_len > 0
+        {
+            let full = String::from_utf16_lossy(&buf[..(buf_len as usize).min(buf.len())]);
+            let base = full
+                .rsplit(|c| c == '\\' || c == '/')
+                .next()
+                .unwrap_or(&full);
+            exe_name = base.to_lowercase();
+            break;
+        }
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
     }
 
     (true, exe_name, creation_ft)
@@ -289,12 +307,21 @@ fn format_winhttp_error(stage: &str) -> String {
 }
 
 #[cfg(windows)]
-fn read_winhttp_body(h_request: *mut c_void, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_winhttp_body(
+    h_request: *mut c_void,
+    max_bytes: usize,
+    total_timeout_ms: u32,
+) -> Result<Vec<u8>, String> {
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
 
+    let deadline = Instant::now() + Duration::from_millis((total_timeout_ms.max(500) as u64) * 2);
     let mut out = Vec::new();
     let mut chunk = vec![0u8; 16384];
     loop {
+        if Instant::now() > deadline {
+            return Err("TimeoutError(ReadBodyDeadline)".to_string());
+        }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(h_request, &mut avail) } == 0 {
             return Err(format_winhttp_error("QueryDataAvailable"));
@@ -304,6 +331,9 @@ fn read_winhttp_body(h_request: *mut c_void, max_bytes: usize) -> Result<Vec<u8>
         }
         let mut remaining_avail = avail as usize;
         while remaining_avail > 0 {
+            if Instant::now() > deadline {
+                return Err("TimeoutError(ReadBodyDeadline)".to_string());
+            }
             if out.len() >= max_bytes {
                 // Probe 1 more byte to confirm whether response truly exceeds max_bytes
                 let mut probe = [0u8; 1];
@@ -519,7 +549,7 @@ pub fn localhost_rpc_post(
         return Err(format!("HTTPError({status})"));
     }
 
-    let bytes = read_winhttp_body(req.0, MAX_LOCALHOST_RESPONSE_BYTES)?;
+    let bytes = read_winhttp_body(req.0, MAX_LOCALHOST_RESPONSE_BYTES, timeout_ms)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -665,7 +695,7 @@ pub fn https_get_bytes(url: &str, timeout_ms: u32, max_bytes: usize) -> Result<V
             return Err(format!("HTTPError({status})"));
         }
 
-        return read_winhttp_body(req.0, max_bytes);
+        return read_winhttp_body(req.0, max_bytes, timeout_ms);
     }
 
     Err(format!("更新重定向次数超过上限 ({MAX_REDIRECT_HOPS})"))

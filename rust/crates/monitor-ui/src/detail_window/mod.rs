@@ -9,11 +9,11 @@ use crate::app_state::{copy_text_to_clipboard, SharedUiState, UiAction};
 use crate::canvas::{DibCanvas, DpiScale, FontCache, HitRect};
 use crate::detail_window::charts::{draw_three_charts, ChartPlotGeometry};
 use crate::themes::Rgb;
-use crate::topmost::get_virtual_screen_bounds;
+use crate::topmost::{get_monitor_work_area_for_point, get_virtual_screen_bounds};
 use chrono::{Local, TimeZone};
 use monitor_core::constants::{cache_reason_cn, cold_short_badge};
 use monitor_core::formatting::{
-    compute_scope_avg_tps, format_countdown, format_delta_tokens, format_media_size, format_tokens,
+    compute_scope_avg_tps, format_countdown, format_delta_tokens, format_media_tag, format_tokens,
     TpsStepSample,
 };
 use monitor_core::models::{ConversationDetailReport, DetailPoint};
@@ -56,12 +56,13 @@ pub struct DetailWindowView {
     pub last_width: i32,
     pub last_height: i32,
     pub dragging: bool,
+    pub drag_armed: bool,
+    pub pressed_hit: DetailHit,
     pub drag_start_screen: (i32, i32),
     pub drag_win_start: (i32, i32),
     pub copy_feedback_ticks: u8,
-    /// Conversation whose detail report should be released from `SharedUiState` after close
-    /// (drained by the window owner via `take_pending_release`).
-    pub pending_release_cid: Option<String>,
+    /// Queue of conversation IDs whose cached detail reports should be dropped from `SharedUiState`.
+    pub pending_release_cids: Vec<String>,
 }
 
 impl Default for DetailWindowView {
@@ -81,10 +82,12 @@ impl Default for DetailWindowView {
             last_width: 0,
             last_height: 0,
             dragging: false,
+            drag_armed: false,
+            pressed_hit: DetailHit::None,
             drag_start_screen: (0, 0),
             drag_win_start: (0, 0),
             copy_feedback_ticks: 0,
-            pending_release_cid: None,
+            pending_release_cids: Vec::new(),
         }
     }
 }
@@ -92,29 +95,45 @@ impl Default for DetailWindowView {
 impl DetailWindowView {
     pub fn release_resources(&mut self) {
         self.canvas.release();
+        self.fonts.clear();
         self.hit_zones.clear();
         self.hit_zones.shrink_to_fit();
-        if !self.conv_id.is_empty() {
-            self.pending_release_cid = Some(self.conv_id.clone());
+        if !self.conv_id.is_empty() && !self.pending_release_cids.contains(&self.conv_id) {
+            self.pending_release_cids.push(self.conv_id.clone());
         }
         self.visible = false;
         self.dragging = false;
+        self.drag_armed = false;
+        self.pressed_hit = DetailHit::None;
         self.hover_idx = None;
         self.locked_idx = None;
     }
 
-    /// Conversation id whose cached detail report can now be dropped (call after hiding).
+    pub fn has_active_capture(&self) -> bool {
+        self.dragging || self.drag_armed || self.pressed_hit != DetailHit::None
+    }
+
+    pub fn cancel_interaction(&mut self) {
+        self.dragging = false;
+        self.drag_armed = false;
+        self.pressed_hit = DetailHit::None;
+    }
+
+    /// Conversation id whose cached detail report can now be dropped (call after hiding/switching).
     pub fn take_pending_release(&mut self) -> Option<String> {
-        self.pending_release_cid.take()
+        self.pending_release_cids.pop()
     }
 
     pub fn open_for(&mut self, conv_id: &str) {
         if self.conv_id != conv_id {
+            if !self.conv_id.is_empty() && !self.pending_release_cids.contains(&self.conv_id) {
+                self.pending_release_cids.push(self.conv_id.clone());
+            }
             self.conv_id = conv_id.to_string();
             self.hover_idx = None;
             self.locked_idx = None;
         }
-        self.pending_release_cid = None;
+        self.pending_release_cids.retain(|id| id != conv_id);
         self.visible = true;
     }
 
@@ -174,12 +193,26 @@ impl DetailWindowView {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32, screen_x: i32, screen_y: i32) -> bool {
-        if self.dragging && !self.hwnd.is_null() {
+        if (self.dragging || self.drag_armed) && !self.hwnd.is_null() {
             let dx = screen_x - self.drag_start_screen.0;
             let dy = screen_y - self.drag_start_screen.1;
-            let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
-            let nx = (self.drag_win_start.0 + dx).clamp(vx0 - self.last_width + 80, vx1 - 80);
-            let ny = (self.drag_win_start.1 + dy).clamp(vy0, vy1 - 60);
+            let dpi = DpiScale::for_hwnd(self.hwnd);
+            if !self.dragging {
+                let thresh = dpi.px(4).max(3);
+                if dx.abs() < thresh && dy.abs() < thresh {
+                    return false;
+                }
+                self.dragging = true;
+            }
+            let (vx0, vy0, vx1, vy1) = get_monitor_work_area_for_point(screen_x, screen_y);
+            let keep_x = dpi.px(140).max(80);
+            let keep_y = dpi.px(48).max(40);
+            let hi_x = vx1 - keep_x;
+            let lo_x = (vx0 - self.last_width + keep_x).min(hi_x);
+            let hi_y = vy1 - keep_y;
+            let lo_y = vy0.min(hi_y);
+            let nx = (self.drag_win_start.0 + dx).clamp(lo_x, hi_x);
+            let ny = (self.drag_win_start.1 + dy).clamp(lo_y, hi_y);
             unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -209,12 +242,14 @@ impl DetailWindowView {
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32, screen_x: i32, screen_y: i32) -> bool {
         let hit = self.hit_test(x, y);
+        self.pressed_hit = hit.clone();
         if hit == DetailHit::HeaderDrag && !self.hwnd.is_null() {
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe {
                 GetWindowRect(self.hwnd, &mut rc);
             }
-            self.dragging = true;
+            self.drag_armed = true;
+            self.dragging = false;
             self.drag_start_screen = (screen_x, screen_y);
             self.drag_win_start = (rc.left, rc.top);
             return true;
@@ -227,7 +262,7 @@ impl DetailWindowView {
             }
             return true;
         }
-        false
+        hit != DetailHit::None
     }
 
     pub fn on_mouse_up(
@@ -236,17 +271,20 @@ impl DetailWindowView {
         y: i32,
         state: &SharedUiState,
     ) -> (Option<UiAction>, bool) {
-        if self.dragging {
-            self.dragging = false;
+        let was_dragging = self.dragging;
+        self.dragging = false;
+        self.drag_armed = false;
+        let down_hit = std::mem::replace(&mut self.pressed_hit, DetailHit::None);
+        if was_dragging {
             return (None, false);
         }
         let hit = self.hit_test(x, y);
+        if hit == DetailHit::None || hit != down_hit {
+            return (None, false);
+        }
         match hit {
             DetailHit::CloseBtn | DetailHit::BtnCloseBottom => {
-                self.visible = false;
-                if !self.conv_id.is_empty() {
-                    self.pending_release_cid = Some(self.conv_id.clone());
-                }
+                self.release_resources();
                 (None, true)
             }
             DetailHit::RangeTab(mode) => {
@@ -281,8 +319,22 @@ impl DetailWindowView {
     }
 
     pub fn render(&mut self, dpi: DpiScale, state: &SharedUiState) -> (i32, i32) {
-        let w = dpi.px(880);
-        let h = dpi.px(650);
+        // Bound window dimensions to the host monitor's work area so 175%-250% DPI on 1080p
+        // NEVER pushes the inspector strip & bottom 4 buttons off-screen!
+        let (wx0, wy0, wx1, wy1) = if !self.hwnd.is_null() {
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) } != 0 {
+                get_monitor_work_area_for_point((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
+            } else {
+                get_virtual_screen_bounds()
+            }
+        } else {
+            get_virtual_screen_bounds()
+        };
+        let work_w = (wx1 - wx0).max(640);
+        let work_h = (wy1 - wy0).max(480);
+        let w = dpi.px(880).min((work_w - dpi.px(24)).max(dpi.px(580)));
+        let h = dpi.px(650).min((work_h - dpi.px(24)).max(dpi.px(460)));
         self.last_width = w;
         self.last_height = h;
         self.canvas.ensure_size(w, h);
@@ -396,9 +448,10 @@ impl DetailWindowView {
             "abnormal" => "异常步",
             _ => "全部",
         };
-        let last_ctx = pts.last().map(|p| p.total_tokens).unwrap_or(rep.latest_context_tokens);
+        let has_pts = !pts.is_empty();
+        let last_ctx = pts.last().map(|p| p.total_tokens);
         let last_delta = pts.last().map(|p| p.context_delta).unwrap_or(0);
-        let peak_ctx = pts.iter().map(|p| p.total_tokens).max().unwrap_or(rep.max_context_tokens);
+        let peak_ctx = pts.iter().map(|p| p.total_tokens).max();
         let compacts = pts.iter().filter(|p| p.is_compact).count();
 
         let hit_n = pts.iter().filter(|p| p.classification == "hit").count();
@@ -417,15 +470,18 @@ impl DetailWindowView {
             cr_sum = cr_sum.saturating_add(cr);
             tot_sum = tot_sum.saturating_add(tot.max(0));
         }
-        let hit_pct = if tot_sum > 0 {
-            ((cr_sum as f64) / (tot_sum as f64) * 100.0).clamp(0.0, 100.0)
+        let hit_pct_opt: Option<f64> = if tot_sum > 0 {
+            Some(((cr_sum as f64) / (tot_sum as f64) * 100.0).clamp(0.0, 100.0))
         } else if cacheable_n > 0 {
-            (hit_n as f64 / cacheable_n as f64) * 100.0
+            Some((hit_n as f64 / cacheable_n as f64) * 100.0)
         } else {
-            100.0
+            None
         };
 
-        let mut ttfts: Vec<f64> = pts.iter().filter_map(|p| p.ttft_sec).collect();
+        let mut ttfts: Vec<f64> = pts
+            .iter()
+            .filter_map(|p| p.ttft_sec.filter(|v| v.is_finite() && *v >= 0.0))
+            .collect();
         ttfts.sort_by(|a, b| a.total_cmp(b));
         let ttft_avg = if ttfts.is_empty() {
             None
@@ -443,8 +499,8 @@ impl DetailWindowView {
         let tps_samples: Vec<TpsStepSample> = pts
             .iter()
             .map(|p| TpsStepSample {
-                tps: p.tps,
-                streaming_sec: p.streaming_sec,
+                tps: p.tps.filter(|v| v.is_finite() && *v > 0.0),
+                streaming_sec: p.streaming_sec.filter(|v| v.is_finite() && *v >= 0.0),
                 output_tokens: p.output_tokens,
             })
             .collect();
@@ -464,13 +520,33 @@ impl DetailWindowView {
             canvas.draw_text_single(kx + dpi.px(10), y + dpi.px(52), kpi_w - dpi.px(16), dpi.px(16), sub, f_small, sub_col, false);
         };
 
-        let ctx_big = format!("{} ({})", format_tokens(last_ctx), format_delta_tokens(last_delta));
-        let ctx_sub = format!("峰值 {} · 压缩 {}", format_tokens(peak_ctx), compacts);
-        draw_kpi(&mut self.canvas, pad, &format!("请求体规模 ({scope_label})"), &ctx_big, t.cyan, &ctx_sub, t.text_secondary);
+        let (ctx_big, ctx_col, ctx_sub) = if has_pts {
+            (
+                format!("{} ({})", format_tokens(last_ctx.unwrap_or(0)), format_delta_tokens(last_delta)),
+                t.cyan,
+                format!("峰值 {} · 压缩 {}", format_tokens(peak_ctx.unwrap_or(0)), compacts),
+            )
+        } else {
+            ("—".to_string(), t.text_muted, "当前筛选范围无样本".to_string())
+        };
+        draw_kpi(&mut self.canvas, pad, &format!("请求体规模 ({scope_label})"), &ctx_big, ctx_col, &ctx_sub, t.text_secondary);
 
-        let cache_col = if abn_n > 0 && hit_pct < 70.0 { t.red } else if abn_n > 0 { t.orange } else { t.green };
+        let (cache_big, cache_col) = match hit_pct_opt {
+            Some(hp) => (
+                format!("{hp:.1}%"),
+                if abn_n > 0 && hp < 70.0 {
+                    t.red
+                } else if abn_n > 0 {
+                    t.orange
+                } else {
+                    t.green
+                },
+            ),
+            None if cold_n > 0 => ("冷启".to_string(), t.orange),
+            None => ("—".to_string(), t.text_muted),
+        };
         let cache_sub = format!("中{hit_n} 异{abn_n} 冷{cold_n}");
-        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap), &format!("{scope_label}平均命中"), &format!("{hit_pct:.1}%"), cache_col, &cache_sub, if abn_n > 0 { t.red } else { t.text_secondary });
+        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap), &format!("{scope_label}平均命中"), &cache_big, cache_col, &cache_sub, if abn_n > 0 { t.red } else { t.text_secondary });
 
         let ttft_big = ttft_avg.map(|v| format!("均 {v:.1}s")).unwrap_or_else(|| "—".into());
         let ttft_col = match ttft_avg {
@@ -502,7 +578,7 @@ impl DetailWindowView {
         let active_idx = self.active_point_index(pts.len());
         let chart_gap = dpi.px(8);
         let footer_h = dpi.px(92);
-        let avail_chart_h = (h - y - footer_h - dpi.px(12)).max(dpi.px(270));
+        let avail_chart_h = (h - y - footer_h - dpi.px(12)).max(dpi.px(180));
         let h_each = (avail_chart_h - chart_gap * 2) / 3;
         self.chart_geom = draw_three_charts(
             &mut self.canvas,
@@ -525,7 +601,13 @@ impl DetailWindowView {
         let insp_h = dpi.px(44);
         self.canvas.fill_round_rect(pad, y, w - pad * 2, insp_h, dpi.px(6), t.card_bg, Some(t.border_soft));
         if let Some(pt) = active_idx.and_then(|i| pts.get(i).copied()).or_else(|| pts.last().copied()) {
-            let prefix = if self.locked_idx.is_some() { "锁定" } else if self.hover_idx.is_some() { "悬停" } else { "最新" };
+            let prefix = if self.hover_idx.is_some() {
+                "悬停"
+            } else if self.locked_idx.is_some() {
+                "锁定"
+            } else {
+                "最新"
+            };
             let ts_s = Local
                 .timestamp_opt(pt.timestamp as i64, 0)
                 .single()
@@ -556,11 +638,15 @@ impl DetailWindowView {
                 format_tokens(pt.output_tokens)
             );
             if pt.active_media_count > 0 {
-                line2.push_str(&format!(
-                    " · 多模态 {} ({})",
+                let tag = format_media_tag(
                     pt.active_media_count,
-                    format_media_size(pt.active_media_bytes)
-                ));
+                    pt.active_media_images,
+                    pt.active_media_videos,
+                    pt.active_media_audios,
+                    pt.active_media_docs,
+                    pt.active_media_bytes,
+                );
+                line2.push_str(&format!(" · 多模态 {tag}"));
             }
             let c1 = if pt.classification == "abnormal_miss" { t.red } else if pt.classification == "expected_cold" { t.orange } else { t.green };
             self.canvas.draw_text_single(pad + dpi.px(10), y + dpi.px(4), w - pad * 2 - dpi.px(20), dpi.px(18), &line1, f_mono, c1, false);

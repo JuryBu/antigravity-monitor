@@ -265,9 +265,10 @@ def derive_curve(fam: int, hist: FamilyHist) -> FreshnessCurve:
 
     w01 = w[0] + w[1]
     s01 = (s[0] * w[0] + s[1] * w[1]) / w01 if w01 > 0.0 else s[1]
-    eps = max(EPS_FLOOR, 1.0 - s01)
-    th_idle = 1.0 - eps / (1.0 - IDLE_ATTRIB)
-    g_cross = float(T_CAP_SEC) if th_idle <= 0.0 else _first_crossing_below(s, th_idle)
+    eps = max(EPS_FLOOR, min(0.5, 1.0 - s01))
+    # Exact inverse of Gate A posterior P_nat = (1 - S) / ((1 - S) + eps * S) >= IDLE_ATTRIB
+    th_idle = (1.0 - IDLE_ATTRIB) / ((1.0 - IDLE_ATTRIB) + IDLE_ATTRIB * eps)
+    g_cross = _first_crossing_below(s, th_idle)
     g_idle = min(T_CAP_SEC, int(round(max(IDLE_MIN_GAP_SEC, g_cross))))
 
     return FreshnessCurve(
@@ -355,6 +356,24 @@ class FreshnessStatsStore:
             self._curves[f] = derive_curve(f, self.fams[f])
             self._pending[f] = 0
         self.curve_version += 1
+
+    def decay_quiet_families(self, now_ts: float) -> None:
+        """Lazily decay quiet model families up to ``now_ts`` (72h half-life) without double-discounting."""
+        if not math.isfinite(now_ts) or now_ts <= 0.0:
+            return
+        changed = False
+        for f in range(N_FAMILIES):
+            fh = self.fams[f]
+            if fh.last_ts > 0.0 and now_ts - fh.last_ts >= 3600.0:
+                factor = 0.5 ** ((now_ts - fh.last_ts) / DECAY_HALF_LIFE_SEC)
+                fh.hit = [v * factor for v in fh.hit]
+                fh.miss = [v * factor for v in fh.miss]
+                fh.last_ts = now_ts
+                self._curves[f] = derive_curve(f, fh)
+                self._pending[f] = 0
+                changed = True
+        if changed:
+            self.curve_version += 1
 
     def has_measured_data(self) -> bool:
         return any((sum(fh.hit) + sum(fh.miss)) > 0.0 for fh in self.fams)

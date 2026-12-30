@@ -12,6 +12,8 @@ pub enum PbValue<'a> {
 
 pub type PbMap<'a> = HashMap<u32, Vec<PbValue<'a>>>;
 
+pub const MAX_PB_FIELDS: usize = 65_536;
+
 pub fn read_varint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -20,6 +22,9 @@ pub fn read_varint(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
     while i < n {
         let b = buf[i];
         i += 1;
+        if shift == 63 && b > 0x01 {
+            return None;
+        }
         val |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
             return Some((val, i));
@@ -36,16 +41,20 @@ pub fn parse_pb_map<'a>(buf: &'a [u8]) -> PbMap<'a> {
     let mut fields: PbMap<'a> = HashMap::new();
     let mut i = 0usize;
     let n = buf.len();
-    while i < n {
+    let mut total_fields = 0usize;
+    while i < n && total_fields < MAX_PB_FIELDS {
         let Some((tag, next_i)) = read_varint(buf, i) else {
             break;
         };
         i = next_i;
-        let fn_num = (tag >> 3) as u32;
-        let wt = (tag & 0x07) as u8;
-        if fn_num == 0 {
+        let raw_fn = tag >> 3;
+        let Ok(fn_num) = u32::try_from(raw_fn) else {
+            break;
+        };
+        if fn_num == 0 || fn_num > 0x1FFF_FFFF {
             break;
         }
+        let wt = (tag & 0x07) as u8;
         match wt {
             0 => {
                 let Some((v, ni)) = read_varint(buf, i) else {
@@ -53,37 +62,43 @@ pub fn parse_pb_map<'a>(buf: &'a [u8]) -> PbMap<'a> {
                 };
                 i = ni;
                 fields.entry(fn_num).or_default().push(PbValue::Varint(v));
+                total_fields += 1;
             }
             1 => {
-                if i + 8 > n {
+                let Some(end) = i.checked_add(8).filter(|&e| e <= n) else {
                     break;
-                }
-                let v = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                i += 8;
+                };
+                let v = u64::from_le_bytes(buf[i..end].try_into().unwrap());
+                i = end;
                 fields.entry(fn_num).or_default().push(PbValue::Fixed64(v));
+                total_fields += 1;
             }
             2 => {
                 let Some((len, ni)) = read_varint(buf, i) else {
                     break;
                 };
                 i = ni;
-                let len_usize = len as usize;
-                if i.saturating_add(len_usize) > n {
+                let Ok(len_usize) = usize::try_from(len) else {
                     break;
-                }
+                };
+                let Some(end) = i.checked_add(len_usize).filter(|&e| e <= n) else {
+                    break;
+                };
                 fields
                     .entry(fn_num)
                     .or_default()
-                    .push(PbValue::Bytes(&buf[i..i + len_usize]));
-                i += len_usize;
+                    .push(PbValue::Bytes(&buf[i..end]));
+                i = end;
+                total_fields += 1;
             }
             5 => {
-                if i + 4 > n {
+                let Some(end) = i.checked_add(4).filter(|&e| e <= n) else {
                     break;
-                }
-                let v = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-                i += 4;
+                };
+                let v = u32::from_le_bytes(buf[i..end].try_into().unwrap());
+                i = end;
                 fields.entry(fn_num).or_default().push(PbValue::Fixed32(v));
+                total_fields += 1;
             }
             _ => break,
         }
@@ -144,13 +159,16 @@ pub fn parse_pb_duration(raw: &[u8]) -> Option<f64> {
     }
 }
 
-/// Decode standard Base64 (ignoring whitespace & optional missing padding).
+/// Decode standard/URL-safe Base64 (ignoring whitespace & optional missing padding; rejects mid-stream `=`).
 pub fn decode_base64_relaxed(input: &str) -> Option<Vec<u8>> {
     let mut clean = Vec::with_capacity(input.len());
     for b in input.bytes() {
         if !b.is_ascii_whitespace() {
             clean.push(b);
         }
+    }
+    if clean.len() % 4 == 1 {
+        return None;
     }
     while clean.len() % 4 != 0 {
         clean.push(b'=');
@@ -166,14 +184,24 @@ pub fn decode_base64_relaxed(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    for chunk in clean.chunks_exact(4) {
+    let n_chunks = clean.len() / 4;
+    for (ci, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = ci + 1 == n_chunks;
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+        } else {
             let c = val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return None;
+                }
+            } else {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
             }
@@ -211,5 +239,17 @@ mod tests {
         let d = parse_pb_duration(&buf).unwrap();
         assert!((d - 12.5).abs() < 1e-6);
         assert_eq!(decode_base64_relaxed("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn v812_varint_10th_byte_overflow_and_strict_base64_mid_pad() {
+        // 10th byte with bit 1..6 set (0x02) overflows 64-bit unsigned varint and must return None
+        let overflow_10 = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(read_varint(&overflow_10, 0).is_none());
+        // Valid u64::MAX 10-byte varint (10th byte = 0x01) must decode cleanly
+        let max_10 = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert_eq!(read_varint(&max_10, 0), Some((u64::MAX, 10)));
+        // Base64 mid-stream `=` padding must be rejected
+        assert!(decode_base64_relaxed("SGVs=G8=").is_none());
     }
 }

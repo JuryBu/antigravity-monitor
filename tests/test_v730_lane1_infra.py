@@ -543,7 +543,7 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         )
         self.assertFalse(res_no_fp_hi.low_quota_tightened)
 
-        # Real low-quota tightening (weekly <= 10% lowers alert from 2900 -> 950 with isolated weekly cushion) + quota_headroom_steps
+        # Real low-quota tightening (weekly <= 10% lowers alert from 2500 -> 1238 with envelope-scaled weekly cushion) + quota_headroom_steps
         res_tight = compute_adaptive_steps_v2(
             960,
             1200,
@@ -558,8 +558,8 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         )
         self.assertTrue(res_tight.low_quota_tightened)
         self.assertEqual(res_tight.quota_headroom_steps, 600)
-        self.assertEqual(res_tight.alert_limit, 950)
-        self.assertEqual(res_tight.mode, "adaptive_down")
+        self.assertEqual(res_tight.alert_limit, 1238)
+        self.assertEqual(res_tight.adaptive_basis, "quota_tight")
         _assert_plain_chinese(self, res_tight)
 
         # 3) Ample quota + T0 + over limit -> soft_over_limit = True

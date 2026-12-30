@@ -647,7 +647,16 @@ impl ConfigStore {
                 *guard = Some(c.clone());
                 c
             }
-            _ => guard.clone().unwrap_or_default(),
+            Ok(None) => guard.clone().unwrap_or_default(),
+            Err(()) => match guard.clone() {
+                Some(cached) => cached,
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "refusing to overwrite unreadable existing config without cached baseline",
+                    ));
+                }
+            },
         };
         let mut merged = serde_json::to_value(&base_cfg)
             .ok()
@@ -670,11 +679,6 @@ impl ConfigStore {
                 merged.insert("update_mode".to_string(), Value::String("auto_restart".to_string()));
             } else if val_as_str(merged.get("update_mode")) == Some("auto_restart") {
                 merged.insert("update_mode".to_string(), Value::String("download".to_string()));
-            }
-        }
-        if patch.contains_key("freshness_window_sec") && !patch.contains_key("idle_rewarm_sec") {
-            if let Some(fv) = merged.get("freshness_window_sec").cloned() {
-                merged.insert("idle_rewarm_sec".to_string(), fv);
             }
         }
 

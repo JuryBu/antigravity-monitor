@@ -314,10 +314,15 @@ class QuotaAndAccountMixin:
     def _sync_account_active_pool(info: AccountQuotaInfo, active_family: str) -> None:
         info.quota_family = active_family
         info.tier_label, info.tier_short = resolve_tier_display(info.tier)
-        chosen = info.pools.get(active_family)
-        if chosen is None and info.pools:
-            chosen = next(iter(info.pools.values()))
+        chosen = (
+            info.pools.get(active_family)
+            or info.pools.get("gemini")
+            or info.pools.get("3p")
+            or (next(iter(info.pools.values())) if info.pools else None)
+        )
         if chosen is not None:
+            if getattr(chosen, "pool_name", ""):
+                info.quota_family = chosen.pool_name
             info.five_hour_pct = chosen.five_hour_pct
             info.weekly_pct = chosen.weekly_pct
             info.five_hour_reset_at = chosen.five_hour_reset_at
@@ -328,6 +333,17 @@ class QuotaAndAccountMixin:
             info.eta_exhaust_sec = chosen.eta_exhaust_sec
             info.will_exhaust_before_reset = chosen.will_exhaust_before_reset
             info.weekly_pace_ratio = chosen.weekly_pace_ratio
+        else:
+            info.five_hour_pct = None
+            info.weekly_pct = None
+            info.five_hour_reset_at = None
+            info.weekly_reset_at = None
+            info.five_hour_reset_in_sec = None
+            info.weekly_reset_in_sec = None
+            info.burn_pct_per_hour = None
+            info.eta_exhaust_sec = None
+            info.will_exhaust_before_reset = False
+            info.weekly_pace_ratio = None
 
     def _record_and_compute_quota_velocity(
         self,
@@ -343,7 +359,7 @@ class QuotaAndAccountMixin:
                 rkey = (acct_low, pname)
                 ring = self._quota_sample_rings.get(rkey)
                 if ring is None:
-                    ring = deque(maxlen=180)
+                    ring = deque(maxlen=600)
                     self._quota_sample_rings[rkey] = ring
                 self._quota_sample_rings.move_to_end(rkey)
                 while len(self._quota_sample_rings) > 32:
@@ -501,8 +517,9 @@ class QuotaAndAccountMixin:
                             if pool.five_hour_fraction is None or fval < pool.five_hour_fraction:
                                 pool.five_hour_fraction = fval
                                 pool.five_hour_pct = pct_val
-                                if norm_reset:
-                                    pool.five_hour_reset_at = norm_reset
+                                # Always bind the winning (lowest) model's own reset time so another model's
+                                # <6h resetTime never leaks onto a weekly-clamped model.
+                                pool.five_hour_reset_at = norm_reset or None
                             elif fval == pool.five_hour_fraction and norm_reset:
                                 if not pool.five_hour_reset_at:
                                     pool.five_hour_reset_at = norm_reset
@@ -825,9 +842,12 @@ class QuotaAndAccountMixin:
                 frac = bkt.get("remainingFraction")
                 pct_val: Optional[float] = None
                 frac_val: Optional[float] = None
-                if isinstance(frac, (int, float)) and not isinstance(frac, bool):
-                    fval = float(frac)
-                    if math.isfinite(fval):
+                if frac is not None and not isinstance(frac, bool):
+                    try:
+                        fval = float(frac)
+                    except (TypeError, ValueError):
+                        fval = None
+                    if fval is not None and math.isfinite(fval):
                         frac_val = round(max(0.0, min(1.0, fval)), 8)
                         pct_val = round(frac_val * 100.0, 2)
                 reset_iso = _normalize_reset_time(bkt.get("resetTime"))

@@ -1125,10 +1125,10 @@ def _v3_tier_bounds(account_tier: str, base_alert: int) -> Tuple[str, int, int, 
     """Return ``(norm_tier, tier_floor, base_cap, sanity_cap, deg_min)``."""
     norm = normalize_account_tier(account_tier)
     if norm == "pro":
-        return norm, 100, max(2 * base_alert, 3000), 12000, 50
+        return norm, 100, min(12000, max(2 * base_alert, 3000)), 12000, 50
     if norm == "free":
         return norm, 80, min(base_alert, 600), 3000, 30
-    return norm, 600, max(3 * base_alert, 5000), 30000, 400
+    return norm, 600, min(30000, max(3 * base_alert, 5000)), 30000, 400
 
 
 def _v3_source_weight(rec: Dict[str, Any]) -> float:
@@ -1162,6 +1162,25 @@ def _v3_ceil100(v: float) -> int:
 
 def _v3_floor50(v: float) -> int:
     return max(0, int(math.floor((v + 1e-6) / 50.0) * 50))
+
+
+def _v3_round50(v: float) -> int:
+    return max(0, int(math.floor(v / 50.0 + 0.5) * 50))
+
+
+def _v3_estimate_last_1h_steps(
+    hourly_buckets: Optional[Dict[Any, Dict[str, Any]]],
+    now_ts: float,
+) -> int:
+    if not isinstance(hourly_buckets, dict) or not hourly_buckets or not math.isfinite(now_ts):
+        return 0
+    cur_h = int(math.floor(now_ts / 3600.0))
+    frac = max(0.0, min(1.0, (now_ts - float(cur_h) * 3600.0) / 3600.0))
+    cur_rec = hourly_buckets.get(cur_h) or hourly_buckets.get(str(cur_h)) or {}
+    prev_rec = hourly_buckets.get(cur_h - 1) or hourly_buckets.get(str(cur_h - 1)) or {}
+    cur_s = max(0, int(cur_rec.get("steps", 0) or 0)) if isinstance(cur_rec, dict) else 0
+    prev_s = max(0, int(prev_rec.get("steps", 0) or 0)) if isinstance(prev_rec, dict) else 0
+    return max(0, int(math.floor(float(cur_s) + float(prev_s) * (1.0 - frac) + 0.5)))
 
 
 def _v3_local_offset_sec(now_ts: float) -> int:
@@ -1313,15 +1332,30 @@ def _v3_analyze_account(
     for i in range(n):
         ps[i + 1] = ps[i] + x[i]
     lsum = [ps[i + 1] - ps[max(0, i + 1 - 24)] for i in range(n)]
+    event_hours = [False] * n
+    for ev in events:
+        event_hours[ev["idx"]] = True
+    clean_win_max = 0.0
+    ev_in_win = 0
+    for i in range(n):
+        if event_hours[i]:
+            ev_in_win += 1
+        if i >= 24 and event_hours[i - 24]:
+            ev_in_win = max(0, ev_in_win - 1)
+        if ev_in_win == 0 and x[i] > 0.0 and lsum[i] > clean_win_max:
+            clean_win_max = lsum[i]
+    active_lsums = sorted(lsum[i] for i in range(23, n) if x[i] > 0.0 and lsum[i] > 0.0)
+    p75_lsum = active_lsums[(len(active_lsums) * 3) // 4] if len(active_lsums) >= 24 else 0.0
+    eff_prior_cap = max(prior_cap, clean_win_max, p75_lsum * 0.85)
 
     events.sort(key=lambda e: e["idx"])
     for ev in events:
         if ev["load"] <= 0.0:
             ev["load"] = max(1.0, lsum[ev["idx"]])
     if events:
-        wl0, wh0, _nu0 = _v3_run_pass(events, lsum, x, prior_cap, False)
+        wl0, wh0, _nu0 = _v3_run_pass(events, lsum, x, eff_prior_cap, False)
         _v3_mark_refuted(events, wl0, wh0, ps, x)
-    _wl, _wh, nu = _v3_run_pass(events, lsum, x, prior_cap, True)
+    _wl, _wh, nu = _v3_run_pass(events, lsum, x, eff_prior_cap, True)
 
     off = _v3_local_offset_sec(now_f)
     min_end_h = max_settled_h - (_V3_ENVELOPE_WINDOW_ENDS_H - 1)
@@ -1460,39 +1494,72 @@ def compute_adaptive_steps_v2(
     # 2. Own censored envelope, exogeneity-weighted events and throttle belief
     own = _v3_analyze_account(own_hourly_buckets, now_f, eff_base_f)
 
-    # 3. Same-tier peers (strict tier isolation; one stat per label, largest envelope wins)
+    # 3. Same-tier peers (strict tier isolation; normalize labels via _mask_short so own email never acts as peer)
+    from core.account_ledger import _mask_short as _ledger_mask_short
+
+    def _norm_acct_key(raw_lbl: str) -> str:
+        masked = _ledger_mask_short(str(raw_lbl or ""))
+        return (masked or str(raw_lbl or "")).strip().lower()
+
     peers: List[Tuple[float, float]] = []
     if norm_tier in ("ultra", "pro", "free") and isinstance(peer_hourly_by_account, dict) and isinstance(peer_tiers, dict):
-        self_low = (account_label or "").strip().lower()
+        self_low = _norm_acct_key(account_label)
         tiers_by_low: Dict[str, str] = {}
         for k, raw_t in peer_tiers.items():
-            kl = str(k or "").strip().lower()
+            kl = _norm_acct_key(str(k or ""))
             nt = normalize_account_tier(str(raw_t or ""))
             if kl and nt:
                 tiers_by_low[kl] = nt
-        best_by_label: Dict[str, Tuple[float, float]] = {}
+        merged_peer_buckets: Dict[str, Dict[int, Dict[str, Any]]] = {}
         for p_acct, p_buckets in peer_hourly_by_account.items():
-            pl = str(p_acct or "").strip().lower()
+            pl = _norm_acct_key(str(p_acct or ""))
             if not pl or (self_low and pl == self_low):
                 continue
             if tiers_by_low.get(pl) != norm_tier:
                 continue
             if not isinstance(p_buckets, dict) or not p_buckets:
                 continue
+            dst = merged_peer_buckets.setdefault(pl, {})
+            for hk_raw, rec in p_buckets.items():
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    hk = int(hk_raw)
+                except (TypeError, ValueError):
+                    continue
+                prev = dst.get(hk)
+                if prev is None:
+                    dst[hk] = dict(rec)
+                else:
+                    prev["steps"] = max(int(prev.get("steps", 0) or 0), int(rec.get("steps", 0) or 0))
+                    if rec.get("degraded"):
+                        prev["degraded"] = True
+                    if int(rec.get("src", 0) or 0) > int(prev.get("src", 0) or 0):
+                        prev["src"] = int(rec.get("src", 0) or 0)
+        for _pl, p_buckets in merged_peer_buckets.items():
             pa = _v3_analyze_account(p_buckets, now_f, eff_base_f)
             if pa["envelope"] <= 0.0:
                 continue
-            stat = (math.log(pa["envelope"]), float(max(1, pa["saturated_days"])))
-            prev = best_by_label.get(pl)
-            if prev is None or stat[0] > prev[0]:
-                best_by_label[pl] = stat
-        peers = sorted(best_by_label.values(), key=lambda s: s[0])
+            peers.append((math.log(pa["envelope"]), float(max(1, pa["saturated_days"]))))
+        peers.sort(key=lambda s: s[0])
     mu_k, tau_k = _v3_tier_prior(eff_base_f, peers)
 
-    # 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope
+    # 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope (with hour-25 cliff guard)
+    cur_h = int(math.floor(now_f / 3600.0))
+    active_hks: List[int] = []
+    if isinstance(own_hourly_buckets, dict):
+        for raw_h, rec in own_hourly_buckets.items():
+            if isinstance(rec, dict) and int(rec.get("steps", 0) or 0) > 0:
+                try:
+                    active_hks.append(int(raw_h))
+                except (TypeError, ValueError):
+                    pass
+    has_full_settled_day = bool(active_hks and (cur_h - min(active_hks)) >= 48)
+
     basis = "default"
     peer_weight_pct = 0
-    peer_prior_peak = int(round(math.exp(mu_k))) if peers else 0
+    peer_prior_peak = int(math.floor(math.exp(mu_k) + 0.5)) if peers else 0
+    cold_prior_val = math.exp(mu_k - tau_k) if peers else 0.0
     c_hat = eff_base_f
     env = float(own["envelope"])
     n_sat = int(own["saturated_days"])
@@ -1502,14 +1569,17 @@ def compute_adaptive_steps_v2(
         theta = (prec_own * own["top_log_mean"] + prec_pr * mu_k) / (prec_own + prec_pr)
         eb = math.exp(theta)
         if peers:
-            peer_weight_pct = int(round((prec_pr / (prec_own + prec_pr)) * 100.0))
+            peer_weight_pct = int(math.floor((prec_pr / (prec_own + prec_pr)) * 100.0 + 0.5))
         c_hat = max(env, eb, eff_base_f)
-        if c_hat > eff_base_f + 0.5:
+        if peers and (not has_full_settled_day) and cold_prior_val > c_hat:
+            c_hat = cold_prior_val
+            peer_weight_pct = max(peer_weight_pct, 80)
+            basis = "peer_lift"
+        elif c_hat > eff_base_f + 0.5:
             basis = "peer_lift" if eb > env * 1.0001 else "envelope"
     elif peers:
-        cold = math.exp(mu_k - tau_k)
         peer_weight_pct = 100
-        c_hat = max(cold, eff_base_f)
+        c_hat = max(cold_prior_val, eff_base_f)
         if c_hat > eff_base_f + 0.5:
             basis = "cold_prior"
 
@@ -1524,7 +1594,7 @@ def compute_adaptive_steps_v2(
         c_star = math.exp((1.0 - b_thr) * math.log(c_hat) + b_thr * math.log(target))
         if c_star < c_hat - 0.5:
             throttled = True
-            throttle_ref = max(0, int(round(float(u_thr))))
+            throttle_ref = max(0, int(math.floor(float(u_thr) + 0.5)))
             basis = "throttled"
 
     headroom = (
@@ -1549,7 +1619,7 @@ def compute_adaptive_steps_v2(
         dd = 0.0
         if a_prev_ts is not None and math.isfinite(float(a_prev_ts)) and float(a_prev_ts) > 0.0:
             dd = max(0.0, (now_f - float(a_prev_ts)) / 86400.0)
-        floor_v = min(sanity_cap, _v3_floor50(float(p_val) * (_V3_DAILY_DROP_RATIO ** dd)))
+        floor_v = min(sanity_cap, _v3_round50(float(p_val) * (_V3_DAILY_DROP_RATIO ** dd)))
         if own["max_recent_w"] < _V3_STRONG_W and eff_alert <= floor_v and eff_alert < p_val:
             if eff_alert < floor_v:
                 eff_alert = floor_v
@@ -1561,15 +1631,18 @@ def compute_adaptive_steps_v2(
     anchor_alert = eff_alert
 
     # 7. 5h / weekly quota headroom estimation, low-quota tightening & ample-quota soft reminder
+    eff_last_1h = int(last_1h_steps or 0)
+    if eff_last_1h <= 0:
+        eff_last_1h = _v3_estimate_last_1h_steps(own_hourly_buckets, now_f)
     quota_headroom_steps: Optional[int] = None
     headroom_capped_by_weekly = False
     steps_per_pct_5h: Optional[float] = None
     if (
         burn_pct_per_hour is not None
         and float(burn_pct_per_hour) > 0.1
-        and int(last_1h_steps or 0) >= 5
+        and eff_last_1h >= 5
     ):
-        steps_per_pct_5h = float(last_1h_steps) / float(burn_pct_per_hour)
+        steps_per_pct_5h = float(eff_last_1h) / float(burn_pct_per_hour)
         if live_5h_pct is not None:
             est_h5 = int(round(max(0.0, float(live_5h_pct)) * steps_per_pct_5h))
             quota_headroom_steps = max(0, min(50000, est_h5))
@@ -1578,9 +1651,9 @@ def compute_adaptive_steps_v2(
     if (
         weekly_burn_pct_per_hour is not None
         and float(weekly_burn_pct_per_hour) > 0.05
-        and int(last_1h_steps or 0) >= 5
+        and eff_last_1h >= 5
     ):
-        steps_per_pct_wk = float(last_1h_steps) / float(weekly_burn_pct_per_hour)
+        steps_per_pct_wk = float(eff_last_1h) / float(weekly_burn_pct_per_hour)
 
     if live_weekly_pct is not None:
         wk_val = float(live_weekly_pct)
@@ -1598,6 +1671,7 @@ def compute_adaptive_steps_v2(
     low_wk = live_weekly_pct is not None and float(live_weekly_pct) <= 10.0
     low_quota_tightened = False
     if (low_5h or low_wk) and eff_live_24h > 0:
+        hist_ref_day = max(env, c_hat, eff_base_f)
         tight_cands: List[int] = []
         if low_5h and live_5h_pct is not None:
             if steps_per_pct_5h is not None:
@@ -1608,7 +1682,9 @@ def compute_adaptive_steps_v2(
             if steps_per_pct_wk is not None:
                 tight_cands.append(max(0, min(50000, int(round(max(0.0, float(live_weekly_pct)) * steps_per_pct_wk)))))
             elif not low_5h:
-                tight_cands.append(max(100, int(round(max(0.0, float(live_weekly_pct)) * 30.0))))
+                wk_scale = max(hist_ref_day * 3.5, eff_base_f * 3.0)
+                wk_buf = int(round((max(0.0, float(live_weekly_pct)) / 100.0) * wk_scale))
+                tight_cands.append(max(100, min(50000, wk_buf)))
         eff_buf = max(50, min(tight_cands) if tight_cands else 50)
         candidate_alert = max(tier_floor, eff_live_24h + eff_buf)
         if candidate_alert < eff_alert:

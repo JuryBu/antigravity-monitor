@@ -3693,7 +3693,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
             rep = eng.read_conversation_detail(cid)
             self.assertIsNotNone(rep)
             txt = format_detail_text_report(rep)
-            self.assertIn("图3(6K)", txt)
+            self.assertIn("图2·音1(6K)", txt)
 
     def test_v72_speed_classification_short_burst_high_tps_and_multimodal_upload_exemption(self) -> None:
         """v7.2.0: short burst / high-TPS / heavy multimodal upload avoid false slow throttle while true slow stays slow."""
@@ -3788,7 +3788,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
                 dw._update_readout_for_point(pt_max, prefix="选定步")
                 root.update()
                 self.assertEqual((dw.win.winfo_width(), dw.win.winfo_height()), (base_w, base_h))
-                self.assertIn("图99(99.9M)", dw._lbl_readout.cget("text"))
+                self.assertIn("附件99(99.9M)", dw._lbl_readout.cget("text"))
                 self.assertLessEqual(dw._lbl_readout.winfo_reqwidth(), dw._readout_box.winfo_width())
                 dw.close()
             finally:
@@ -4149,7 +4149,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
             self.assertEqual(snap.level, "orange")
             self.assertEqual(snap.last_t2_error_ts, 0.0)
             self.assertEqual(snap.alerts, [])
-            self.assertIn("多图上传超时", snap.sub_headline)
+            self.assertIn("多模态上传超时", snap.sub_headline)
             # Check JSON schema_version="1.0" + new optional fields
             jobj = json.loads(format_json_snapshot(snap))
             self.assertEqual(jobj["schema_version"], "1.0")
@@ -4158,7 +4158,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
             self.assertEqual(len(snap.recent_events), 3)
             self.assertTrue(all(ev.is_heavy_media_timeout for ev in snap.recent_events))
             self.assertTrue(all(ev.culprit_cid != cid_c for ev in snap.recent_events))
-            self.assertTrue(all(re.match(r"^\[\d{2}:\d{2}:\d{2}\] 多图上传超时 \(10m\)", ev.summary) for ev in snap.recent_events))
+            self.assertTrue(all(re.match(r"^\[\d{2}:\d{2}:\d{2}\] 多模态上传超时 \(10m\)", ev.summary) for ev in snap.recent_events))
             # get_counts(max_notable=0) returns empty notable list (not full list!)
             _, _, zero_ev = eng._log_tailer.get_counts(now, 30, max_notable=0)
             self.assertEqual(zero_ev, [])

@@ -109,7 +109,13 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
 }
 
 /// Open native file picker with `OFN_NOCHANGEDIR` so working directory is never mutated.
-pub fn open_file_dialog(owner: HWND, title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
+pub fn open_file_dialog(
+    owner: HWND,
+    title: &str,
+    filter_pairs: &[(&str, &str)],
+    dark: bool,
+) -> Option<PathBuf> {
+    crate::topmost::apply_preferred_app_dark_mode(dark);
     let mut filter_w: Vec<u16> = Vec::new();
     for &(label, pat) in filter_pairs {
         filter_w.extend(OsStr::new(label).encode_wide());
@@ -146,7 +152,9 @@ pub fn save_file_dialog(
     default_name: &str,
     filter_pairs: &[(&str, &str)],
     default_ext: &str,
+    dark: bool,
 ) -> Option<PathBuf> {
+    crate::topmost::apply_preferred_app_dark_mode(dark);
     let mut filter_w: Vec<u16> = Vec::new();
     for &(label, pat) in filter_pairs {
         filter_w.extend(OsStr::new(label).encode_wide());
@@ -183,7 +191,8 @@ pub fn save_file_dialog(
 }
 
 /// Native folder picker via `SHBrowseForFolderW` (zero raw COM vtable risk).
-pub fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
+pub fn browse_folder_dialog(owner: HWND, title: &str, dark: bool) -> Option<PathBuf> {
+    crate::topmost::apply_preferred_app_dark_mode(dark);
     let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
     let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
     bi.hwndOwner = owner;
@@ -242,6 +251,7 @@ pub enum UiAction {
     ExportAppearancePreset,
     ImportAppearancePreset,
     CopySummary,
+    CopyConvSummary(String),
     CopyLogCategory(String),
     OpenLogDir,
     CheckUpdateNow,

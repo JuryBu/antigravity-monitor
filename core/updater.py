@@ -451,9 +451,12 @@ class UpdateManager:
                     HTTP_TIMEOUT_SEC,
                     MAX_VERSION_JSON_BYTES,
                 )
-                payload = json.loads(raw_bytes.decode("utf-8"))
+                payload = json.loads(raw_bytes.decode("utf-8-sig"))
                 if not isinstance(payload, dict):
                     raise ValueError("远端 version.json 格式无效")
+                remote_ver = str(payload.get("version") or "").strip()
+                if not remote_ver:
+                    raise ValueError("远端 version.json 缺少版本号")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
                 res = UpdateCheckResult(
                     checked_at=now,
@@ -468,7 +471,6 @@ class UpdateManager:
                 self._last_result = res
                 return res
 
-            remote_ver = str(payload.get("version") or "").strip()
             summary = str(payload.get("summary") or "").strip()
             released_at = str(payload.get("released_at") or "").strip()
             has_upd = is_newer_version(remote_ver, local_ver)
@@ -476,7 +478,7 @@ class UpdateManager:
             res = UpdateCheckResult(
                 checked_at=now,
                 local_version=local_ver,
-                remote_version=remote_ver or local_ver,
+                remote_version=remote_ver,
                 has_update=has_upd,
                 summary=summary,
                 released_at=released_at,
@@ -526,6 +528,16 @@ class UpdateManager:
             mode = self.detect_install_mode()
             if mode == "git":
                 return self._apply_via_git(local_ver, target_ver)
+            if (self.app_root / ".git").exists():
+                # Never fall back to ZIP overwrite when a .git repository is present (e.g., git timed out or missing)
+                return UpdateApplyResult(
+                    ok=False,
+                    method="git",
+                    from_version=local_ver,
+                    to_version=target_ver,
+                    error="检测到本地 .git 仓库但 git 命令暂不可用或超时，已阻止降级 ZIP 覆盖以保护工作区",
+                    dirty_blocked=True,
+                )
             return self._apply_via_zip(local_ver, target_ver)
         finally:
             self._apply_lock.release()

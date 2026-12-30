@@ -445,10 +445,16 @@ class WallpaperManager:
                     except Exception:
                         pass
                     transposed = ImageOps.exif_transpose(raw_im)
-                    rgb = transposed.convert("RGB")
-                    # Immediately bound source copy so 4K/8K wallpapers stay < 4MB RAM
-                    rgb.thumbnail((_MAX_RENDER_DIM, _MAX_RENDER_DIM))
-                    img = rgb.copy()
+                    try:
+                        # Thumbnail BEFORE converting to RGB so 40MP PNG/WEBP never allocates 160MB full RGB buffers
+                        transposed.thumbnail((_MAX_RENDER_DIM, _MAX_RENDER_DIM))
+                        img = transposed.convert("RGB")
+                    finally:
+                        if transposed is not raw_im:
+                            try:
+                                transposed.close()
+                            except Exception:
+                                pass
             except Exception:
                 self._last_error = "图片解析失败，已回退默认背景"
                 return None

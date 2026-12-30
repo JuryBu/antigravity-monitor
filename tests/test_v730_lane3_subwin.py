@@ -235,7 +235,7 @@ class TestV730Lane3DetailWindow(unittest.TestCase):
             dw._update_readout_for_point(pt_max, prefix="选定步", bucket_count=12, locked=False)
             root.update()
             self.assertEqual((dw.win.winfo_width(), dw.win.winfo_height()), base_size)
-            self.assertIn("图99(99.9M)", dw._lbl_readout.cget("text"))
+            self.assertIn("附件99(99.9M)", dw._lbl_readout.cget("text"))
             self.assertLessEqual(dw._lbl_readout.winfo_reqwidth(), dw._readout_box.winfo_width() + 2)
             close_right = dw._btn_close.winfo_x() + dw._btn_close.winfo_width()
             self.assertLessEqual(close_right, dw._hdr.winfo_width() + 2)

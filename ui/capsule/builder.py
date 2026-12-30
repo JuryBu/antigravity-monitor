@@ -1059,7 +1059,7 @@ class CapsuleBuilderMixin:
         self._ctx_menu.add_command(label="外观与壁纸工作室…", command=self.open_appearance_window)
         self._ctx_menu.add_command(label="参数设置", command=self.open_settings_window)
         self._ctx_theme_menu = tk.Menu(self._ctx_menu, tearoff=False)
-        self._var_ctx_theme = tk.StringVar(value=str(self.config.get("theme", "midnight_blue")))
+        self._var_ctx_theme = tk.StringVar(master=self.root, value=str(self.config.get("theme", "midnight_blue")))
         for tkey in THEME_ORDER:
             self._ctx_theme_menu.add_radiobutton(
                 label=THEMES[tkey]["display_name"],
@@ -1763,8 +1763,16 @@ class CapsuleBuilderMixin:
                 except queue.Empty:
                     pass
                 self._snapshot_queue.put_nowait((gen, snap))
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_worker_error = f"{type(exc).__name__}: {exc}"
+                now_err = time.monotonic()
+                if (now_err - getattr(self, "_last_worker_err_log_ts", 0.0)) >= 30.0:
+                    self._last_worker_err_log_ts = now_err
+                    try:
+                        import sys as _sys
+                        _sys.stderr.write(f"[monitor-worker] poll error: {self._last_worker_error}\n")
+                    except Exception:
+                        pass
             interval = max(1.0, float(self.config.get("poll_interval_ms", 2500)) / 1000.0)
             self._force_poll_event.wait(timeout=interval)
 

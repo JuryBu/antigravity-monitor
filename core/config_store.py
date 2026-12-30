@@ -107,29 +107,31 @@ APPEARANCE_PRESET_KEYS: Tuple[str, ...] = (
 
 
 def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
+    def_clamped = max(low, min(high, default))
     if isinstance(value, bool):
-        return default
+        return def_clamped
     try:
         if isinstance(value, float):
             if not math.isfinite(value):
-                return default
+                return def_clamped
             num = int(value)
         else:
             num = int(value)
     except (TypeError, ValueError, OverflowError):
-        return default
+        return def_clamped
     return max(low, min(high, num))
 
 
 def _clamp_float(value: Any, default: float, low: float, high: float) -> float:
+    def_clamped = max(low, min(high, default))
     if isinstance(value, bool):
-        return default
+        return def_clamped
     try:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
-        return default
+        return def_clamped
     if not math.isfinite(num):
-        return default
+        return def_clamped
     return max(low, min(high, num))
 
 
@@ -248,9 +250,9 @@ def sanitize_config(raw: Dict[str, Any] | None) -> Dict[str, Any]:
     cfg["log_sliding_window_min"] = _clamp_int(raw.get("log_sliding_window_min"), 30, 5, 240)
     cfg["slow_tps_threshold"] = _clamp_float(raw.get("slow_tps_threshold"), 40.0, 5.0, 200.0)
     cfg["slow_ttft_threshold_sec"] = _clamp_float(raw.get("slow_ttft_threshold_sec"), 45.0, 10.0, 300.0)
-    cfg["topmost"] = bool(raw.get("topmost", True))
-    cfg["notifications_enabled"] = bool(raw.get("notifications_enabled", True))
-    cfg["start_minimized"] = bool(raw.get("start_minimized", False))
+    cfg["topmost"] = _as_bool(raw.get("topmost", True), True)
+    cfg["notifications_enabled"] = _as_bool(raw.get("notifications_enabled", True), True)
+    cfg["start_minimized"] = _as_bool(raw.get("start_minimized", False), False)
     cfg["window_alpha"] = _clamp_float(raw.get("window_alpha"), 0.95, 0.72, 1.0)
     conv_filter = raw.get("conv_filter")
     if conv_filter in VALID_CONV_FILTERS:
@@ -291,7 +293,7 @@ def sanitize_config(raw: Dict[str, Any] | None) -> Dict[str, Any]:
             raw.get("slot_alert_threshold"), 450, cfg["slot_warn_threshold"] + 1, 5000
         )
         cfg["slot_auto_trigger_threshold"] = _clamp_int(raw.get("slot_auto_trigger_threshold"), 420, 50, 4990)
-    cfg["slot_auto_clean_enabled"] = bool(raw.get("slot_auto_clean_enabled", False))
+    cfg["slot_auto_clean_enabled"] = _as_bool(raw.get("slot_auto_clean_enabled", False), False)
     # Hard floor: NEVER allow automatic or manual cleanup age protection below 30 minutes
     cfg["slot_protect_age_min"] = _clamp_int(raw.get("slot_protect_age_min"), 120, 30, 10080)
     clean_mode = raw.get("slot_clean_mode")
@@ -300,13 +302,13 @@ def sanitize_config(raw: Dict[str, Any] | None) -> Dict[str, Any]:
     arch_dir = raw.get("slot_archive_dir")
     cfg["slot_archive_dir"] = str(arch_dir).strip() if isinstance(arch_dir, str) else ""
 
-    cfg["update_check_enabled"] = bool(raw.get("update_check_enabled", True))
+    cfg["update_check_enabled"] = _as_bool(raw.get("update_check_enabled", True), True)
     raw_upd_mode = raw.get("update_mode")
     if isinstance(raw_upd_mode, str) and raw_upd_mode in VALID_UPDATE_MODES:
         cfg["update_mode"] = raw_upd_mode
         cfg["auto_update_restart"] = (raw_upd_mode == "auto_restart") and cfg["update_check_enabled"]
     else:
-        legacy_auto = bool(raw.get("auto_update_restart", False))
+        legacy_auto = _as_bool(raw.get("auto_update_restart", False), False)
         cfg["update_mode"] = "auto_restart" if legacy_auto else "download"
         cfg["auto_update_restart"] = legacy_auto and cfg["update_check_enabled"]
     if not cfg["update_check_enabled"] and cfg["update_mode"] == "auto_restart":
@@ -340,7 +342,7 @@ class ConfigStore:
         if not self.path.is_file():
             return None, False
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None, True
         if not isinstance(data, dict):
@@ -354,15 +356,15 @@ class ConfigStore:
             merged[k] = deepcopy(v)
         # Keep update_mode and legacy auto_update_restart consistent when only one is patched
         if "auto_update_restart" in patch and "update_mode" not in patch:
-            if bool(patch["auto_update_restart"]):
+            if _as_bool(patch["auto_update_restart"], False):
                 merged["update_mode"] = "auto_restart"
             elif merged.get("update_mode") == "auto_restart":
                 merged["update_mode"] = "download"
         elif "update_mode" in patch and "auto_update_restart" not in patch:
             upd_mode = patch.get("update_mode")
             if isinstance(upd_mode, str) and upd_mode in VALID_UPDATE_MODES:
-                merged["auto_update_restart"] = (upd_mode == "auto_restart") and bool(
-                    merged.get("update_check_enabled", True)
+                merged["auto_update_restart"] = (upd_mode == "auto_restart") and _as_bool(
+                    merged.get("update_check_enabled", True), True
                 )
         return merged
 
@@ -413,14 +415,17 @@ class ConfigStore:
     def save_patch(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         """Re-read latest disk JSON under lock, overlay explicit patch keys, sanitize and replace atomically."""
         with self._lock:
-            data, _failed = self._read_disk_locked()
+            data, failed = self._read_disk_locked()
             if data is not None:
                 base = sanitize_config(data)
                 self._last_known_config = deepcopy(base)
-            elif self._last_known_config is not None:
-                base = deepcopy(self._last_known_config)
+            elif failed:
+                if self._last_known_config is not None:
+                    base = deepcopy(self._last_known_config)
+                else:
+                    raise OSError(f"Refusing to overwrite unreadable existing config: {self.path}")
             else:
-                base = deepcopy(DEFAULT_CONFIG)
+                base = deepcopy(self._last_known_config) if self._last_known_config is not None else deepcopy(DEFAULT_CONFIG)
             merged = self._apply_patch_dict(base, patch) if isinstance(patch, dict) else base
             clean = sanitize_config(merged)
             return self._write_atomic_locked(clean)

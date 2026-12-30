@@ -150,6 +150,13 @@ class CapsuleActionsMixin:
                         self._details_win.attributes("-topmost", True)
                 except tk.TclError:
                     pass
+            for aux_attr in ("_detail_win", "_slots_win"):
+                aux = getattr(self, aux_attr, None)
+                if aux is not None and not getattr(aux, "_closed", False) and hasattr(aux, "set_topmost"):
+                    try:
+                        aux.set_topmost(True)
+                    except Exception:
+                        pass
             tip_pool = getattr(self, "_tooltip_pool_win", None)
             if tip_pool is not None:
                 try:
@@ -179,6 +186,13 @@ class CapsuleActionsMixin:
                     dwin_vis = self._details_win.state() != "withdrawn"
             except tk.TclError:
                 dwin_vis = False
+        for aux_attr in ("_detail_win", "_slots_win"):
+            aux = getattr(self, aux_attr, None)
+            if aux is not None and not getattr(aux, "_closed", False) and hasattr(aux, "set_topmost"):
+                try:
+                    aux.set_topmost(False)
+                except Exception:
+                    pass
         try:
             if self.root.winfo_exists():
                 self.root.attributes("-topmost", False)
@@ -304,15 +318,16 @@ class CapsuleActionsMixin:
                     blocker_aux = a_blocker
 
         needs_tip = False
+        blocker_tip = 0
         if tip_hwnd:
-            needs_tip, _, _ = facade_attr("_check_win32_topmost_health", _check_win32_topmost_health)(tip_hwnd, own_pid=own_pid)
+            needs_tip, _, blocker_tip = facade_attr("_check_win32_topmost_health", _check_win32_topmost_health)(tip_hwnd, own_pid=own_pid)
 
         if not force and not needs_root and not needs_det and not aux_unhealthy and not needs_tip:
             self._topmost_blocker_hwnd = 0
             self._topmost_blocker_fails = 0
             return False
 
-        blocker_hwnd = blocker_root or blocker_det or blocker_aux
+        blocker_hwnd = blocker_root or blocker_det or blocker_aux or blocker_tip
         has_exstyle_loss = (
             reason_root == "exstyle_lost"
             or reason_det == "exstyle_lost"
@@ -401,7 +416,7 @@ class CapsuleActionsMixin:
             return
         try:
             self.root.after(0, fn)
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             pass
 
     def show_window(self) -> None:
@@ -877,10 +892,12 @@ class CapsuleActionsMixin:
                 "apply_rounding_fn": facade_attr("_apply_win11_rounded_corners", _apply_win11_rounded_corners),
                 "screen_bounds_fn": facade_attr("_get_virtual_screen_bounds", _get_virtual_screen_bounds),
                 "async_refresh": True,
+                "topmost": bool(self._effective_topmost),
             }
             try:
                 self._slots_win = facade_attr("ConversationSlotsWindow", ConversationSlotsWindow)(**sw_kwargs)
             except TypeError:
+                sw_kwargs.pop("topmost", None)
                 sw_kwargs.pop("on_drag_state_changed", None)
                 self._slots_win = facade_attr("ConversationSlotsWindow", ConversationSlotsWindow)(**sw_kwargs)
             self._slots_win.show(place_near_parent=True)
@@ -1076,7 +1093,7 @@ class CapsuleActionsMixin:
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
-            self.root.update()
+            self.root.update_idletasks()
         except tk.TclError:
             return
         if self._expanded_built:

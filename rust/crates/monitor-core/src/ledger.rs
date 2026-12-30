@@ -31,7 +31,7 @@ const MAX_VALID_RULE_TS: f64 = 4_102_444_800.0; // 2100-01-01T00:00:00Z
 const MAX_EVENTS: usize = 120;
 const MAX_ACCOUNTS: usize = 32;
 const MAX_DAILY_DAYS: usize = 30;
-const MAX_HOURLY_BUCKETS: usize = 336;
+const MAX_HOURLY_BUCKETS: usize = 384;
 const MAX_RULE_TIMESTAMPS: usize = 64;
 const MAX_COCKPIT_LOG_FILES: usize = 12;
 
@@ -270,9 +270,11 @@ pub struct AccountSwitchLedger {
     account_tiers: HashMap<String, TierRecord>,
     adaptive_anchors: HashMap<String, (usize, f64)>,
     rule_change_timestamps: Vec<f64>,
+    hist_backfill_until_h: i64,
     cockpit_cache: Mutex<CockpitCacheMap>,
     last_observed_rules_mtime_ns: Option<i128>,
     dirty: bool,
+    load_failed: bool,
 }
 
 impl AccountSwitchLedger {
@@ -293,9 +295,11 @@ impl AccountSwitchLedger {
             account_tiers: HashMap::new(),
             adaptive_anchors: HashMap::new(),
             rule_change_timestamps: Vec::new(),
+            hist_backfill_until_h: 0,
             cockpit_cache: Mutex::new(HashMap::new()),
             last_observed_rules_mtime_ns: None,
             dirty: false,
+            load_failed: false,
         };
         ledger.load_own();
         ledger
@@ -305,11 +309,38 @@ impl AccountSwitchLedger {
         if !self.ledger_path.is_file() {
             return;
         }
-        let Ok(raw_text) = fs::read_to_string(&self.ledger_path) else {
-            return;
-        };
-        let trimmed = raw_text.trim_start_matches('\u{feff}');
-        let Ok(data) = serde_json::from_str::<Value>(trimmed) else {
+        // Retry briefly on transient sharing violations; if a non-empty file still fails to parse,
+        // back it up as `.corrupt.<ts>` and enter load_failed guard so save_own never wipes 14d history.
+        let mut parsed_opt: Option<Value> = None;
+        for attempt in 0..3 {
+            if let Ok(raw_text) = fs::read_to_string(&self.ledger_path) {
+                let trimmed = raw_text.trim_start_matches('\u{feff}');
+                if trimmed.trim().is_empty() {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    if v.is_object() {
+                        parsed_opt = Some(v);
+                        break;
+                    }
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let Some(data) = parsed_opt else {
+            self.load_failed = true;
+            if !self.read_only {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = self
+                    .ledger_path
+                    .with_extension(format!("json.corrupt.{ts}"));
+                let _ = fs::copy(&self.ledger_path, &backup);
+            }
             return;
         };
         let Some(root) = data.as_object() else {
@@ -729,10 +760,21 @@ impl AccountSwitchLedger {
             }
         }
         self.adaptive_anchors = anchors;
+
+        // 7. hist_backfill_until_h (settled UTC hour watermark up to which 15d history is already persisted)
+        if let Some(v) = root.get("hist_backfill_until_h") {
+            if !v.is_boolean() {
+                if let Some(h) = v.as_i64() {
+                    if (MIN_VALID_UTC_HOUR..=MAX_VALID_UTC_HOUR).contains(&h) {
+                        self.hist_backfill_until_h = h;
+                    }
+                }
+            }
+        }
     }
 
     fn save_own(&mut self) {
-        if self.read_only {
+        if self.read_only || self.load_failed {
             return;
         }
         let mut out_obj = Map::new();
@@ -941,6 +983,14 @@ impl AccountSwitchLedger {
             }
         }
 
+        // 7. hist_backfill_until_h
+        if (MIN_VALID_UTC_HOUR..=MAX_VALID_UTC_HOUR).contains(&self.hist_backfill_until_h) {
+            out_obj.insert(
+                "hist_backfill_until_h".to_string(),
+                Value::from(self.hist_backfill_until_h),
+            );
+        }
+
         let mut payload =
             serde_json::to_string_pretty(&Value::Object(out_obj)).unwrap_or_else(|_| "{}".into());
         payload.push('\n');
@@ -975,9 +1025,20 @@ impl AccountSwitchLedger {
 
         let mut changed = false;
 
-        // 1. Account switch timeline observation
+        // 1. Account switch timeline observation (preserve latest pre-cutoff anchor so steady accounts never lose origin)
         let cutoff = now_ts - 10.0 * 86400.0;
+        let last_pre_cutoff = self
+            .own_events
+            .iter()
+            .filter(|(ts, _)| *ts < cutoff)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .cloned();
         self.own_events.retain(|(ts, _)| *ts >= cutoff);
+        if self.own_events.is_empty() {
+            if let Some(anchor_ev) = last_pre_cutoff {
+                self.own_events.push(anchor_ev);
+            }
+        }
         let already_latest = self
             .own_events
             .last()
@@ -1203,12 +1264,24 @@ impl AccountSwitchLedger {
 
     pub fn get_timeline(&self, since_ts: f64) -> Vec<(f64, String)> {
         let lookback = (since_ts - 48.0 * 3600.0).max(0.0);
-        let mut raw: Vec<(f64, String)> = self
+        let mut raw: Vec<(f64, String)> = Vec::new();
+        // Carry-forward anchor: always include the last own event strictly before `lookback`
+        // so switching after >72h of continuous use never attributes the old account's 24h steps to the new one.
+        if let Some(anchor_ev) = self
             .own_events
             .iter()
-            .filter(|(ts, _)| *ts >= lookback)
+            .filter(|(ts, _)| *ts < lookback)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
             .cloned()
-            .collect();
+        {
+            raw.push(anchor_ev);
+        }
+        raw.extend(
+            self.own_events
+                .iter()
+                .filter(|(ts, _)| *ts >= lookback)
+                .cloned(),
+        );
         raw.extend(self.read_cockpit_switches(lookback));
         raw.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -1234,9 +1307,8 @@ impl AccountSwitchLedger {
             let fb = mask_short_account(fallback_label);
             return if fb.is_empty() { None } else { Some(fb) };
         }
-        // Binary search (bisect_right with +2.0s grace for clock jitter)
-        let target = ts + 2.0;
-        let idx = timeline.partition_point(|(t, _)| *t <= target);
+        // Exact timestamp lookup (no +2.0s shift, preventing pre-switch 429/503 from blaming the incoming account)
+        let idx = timeline.partition_point(|(t, _)| *t <= ts);
         if idx > 0 {
             return Some(timeline[idx - 1].1.clone());
         }
@@ -1334,7 +1406,22 @@ impl AccountSwitchLedger {
     }
 
     pub fn upsert_adaptive_anchor(&mut self, masked: &str, anchor_alert: usize, now_ts: f64) {
-        if self.read_only || anchor_alert == 0 || !now_ts.is_finite() || now_ts <= 0.0 {
+        self.upsert_adaptive_anchor_guarded(masked, anchor_alert, now_ts, false);
+    }
+
+    pub fn upsert_adaptive_anchor_guarded(
+        &mut self,
+        masked: &str,
+        anchor_alert: usize,
+        now_ts: f64,
+        rate_limited_hold: bool,
+    ) {
+        if self.read_only
+            || rate_limited_hold
+            || anchor_alert == 0
+            || !now_ts.is_finite()
+            || now_ts <= 0.0
+        {
             return;
         }
         let lbl = mask_short_account(masked);
@@ -1372,6 +1459,7 @@ impl AccountSwitchLedger {
             }
         }
         self.dirty = true;
+        self.save_own();
     }
 
     pub fn hourly_buckets_for(&self, masked: &str) -> HashMap<i64, HourlyBucket> {
@@ -1436,12 +1524,61 @@ impl AccountSwitchLedger {
         out
     }
 
+    pub fn hist_backfill_until_h(&self) -> i64 {
+        self.hist_backfill_until_h
+    }
+
+    pub fn set_hist_backfill_until_h(&mut self, utc_hour: i64) {
+        if self.read_only || !(MIN_VALID_UTC_HOUR..=MAX_VALID_UTC_HOUR).contains(&utc_hour) {
+            return;
+        }
+        if utc_hour > self.hist_backfill_until_h {
+            self.hist_backfill_until_h = utc_hour;
+            self.dirty = true;
+        }
+    }
+
+    /// Batch-merge settled historical hourly buckets across ALL accounts (including peers)
+    /// into the persisted ledger without triggering per-bucket disk writes; caller calls `flush()`.
+    pub fn merge_settled_history_buckets(
+        &mut self,
+        hist_map: &HashMap<String, HashMap<i64, HourlyBucket>>,
+        settled_end_h: i64,
+        now_ts: f64,
+    ) {
+        if self.read_only || !now_ts.is_finite() {
+            return;
+        }
+        for (acct_lbl, hmap) in hist_map {
+            for (&hk, bucket) in hmap {
+                if hk > settled_end_h {
+                    continue;
+                }
+                if bucket.steps == 0 && !bucket.degraded && bucket.deg_kind.is_empty() {
+                    continue;
+                }
+                self.upsert_hourly_bucket_inner(acct_lbl, hk, bucket.clone(), now_ts, false);
+            }
+        }
+    }
+
     pub fn upsert_hourly_bucket(
         &mut self,
         masked: &str,
         utc_hour: i64,
         bucket: HourlyBucket,
         now_ts: f64,
+    ) {
+        self.upsert_hourly_bucket_inner(masked, utc_hour, bucket, now_ts, true);
+    }
+
+    fn upsert_hourly_bucket_inner(
+        &mut self,
+        masked: &str,
+        utc_hour: i64,
+        bucket: HourlyBucket,
+        now_ts: f64,
+        allow_immediate_save: bool,
     ) {
         if self.read_only || !now_ts.is_finite() {
             return;
@@ -1483,7 +1620,7 @@ impl AccountSwitchLedger {
             .cloned()
             .unwrap_or_else(|| lbl.clone());
 
-        let (updated_bucket, dirty) = match self
+        let (updated_bucket, mem_changed, flush_now) = match self
             .hourly_step_buckets
             .get(&canon_key)
             .and_then(|m| m.get(&utc_hour))
@@ -1506,6 +1643,7 @@ impl AccountSwitchLedger {
                         third_party_steps: cur_p3,
                         uncached_k: cur_uc,
                     },
+                    true,
                     true,
                 )
             }
@@ -1549,33 +1687,34 @@ impl AccountSwitchLedger {
                     new_m > 0 || new_sub > 0 || new_lt > 0 || new_p3 > 0 || new_uc > 0;
                 let dk_upgraded = deg_kind_rank(&new_dk) > deg_kind_rank(&prev_dk);
 
+                let candidate = HourlyBucket {
+                    steps: new_steps,
+                    degraded: new_deg,
+                    degraded_at: new_at,
+                    deg_kind: new_dk,
+                    deg_src: new_deg_src,
+                    main_steps: new_m,
+                    sub_steps: new_sub,
+                    light_steps: new_lt,
+                    third_party_steps: new_p3,
+                    uncached_k: new_uc,
+                };
+                let changed = candidate != *prev;
                 let should_write = new_steps.saturating_sub(prev_steps) >= 25
                     || (new_deg && !prev_deg)
                     || new_at != prev_at
                     || new_deg_src != prev.deg_src
                     || dk_upgraded
                     || (new_has_meta && !prev_has_meta)
-                    || new_p3.saturating_sub(prev_p3) >= 25;
+                    || new_p3.saturating_sub(prev_p3) >= 25
+                    || new_lt.saturating_sub(prev_lt) >= 10
+                    || new_uc.saturating_sub(prev_uc) >= 500;
 
-                (
-                    HourlyBucket {
-                        steps: new_steps,
-                        degraded: new_deg,
-                        degraded_at: new_at,
-                        deg_kind: new_dk,
-                        deg_src: new_deg_src,
-                        main_steps: new_m,
-                        sub_steps: new_sub,
-                        light_steps: new_lt,
-                        third_party_steps: new_p3,
-                        uncached_k: new_uc,
-                    },
-                    should_write,
-                )
+                (candidate, changed, should_write)
             }
         };
 
-        if !dirty {
+        if !mem_changed {
             return;
         }
 
@@ -1609,7 +1748,9 @@ impl AccountSwitchLedger {
         }
 
         self.dirty = true;
-        self.save_own();
+        if allow_immediate_save && flush_now {
+            self.save_own();
+        }
     }
 
     pub fn daily_profiles_for(&self, masked: &str) -> BTreeMap<String, DailyStepProfile> {
@@ -1919,6 +2060,81 @@ mod tests {
         );
         ro.flush();
         assert!(!ledger_path.exists());
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v812_carry_forward_anchor_corrupt_backup_and_small_bucket_memory_update() {
+        let td = make_temp_dir("v812_ledger");
+        let ledger_path = td.join("account_ledger.json");
+
+        // 1. Corrupt ledger must be backed up to `.corrupt.<ts>` and refuse blind overwrite
+        fs::write(&ledger_path, "{broken json!!!").unwrap();
+        let mut bad = AccountSwitchLedger::new(
+            ledger_path.clone(),
+            td.join("no_logs"),
+            td.join("GEMINI.md"),
+            false,
+        );
+        bad.record_online_account("al***3", "g1-ultra-tier", 1_760_000_000.0, None);
+        bad.flush();
+        assert_eq!(fs::read_to_string(&ledger_path).unwrap(), "{broken json!!!");
+        let has_backup = fs::read_dir(&td)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "corrupt ledger should leave a .corrupt. backup");
+
+        // 2. Carry-forward pre-cutoff anchor across >10d retention & immediate in-memory small-delta update
+        let good_path = td.join("good_ledger.json");
+        let mut led = AccountSwitchLedger::new(
+            good_path.clone(),
+            td.join("no_logs"),
+            td.join("GEMINI.md"),
+            false,
+        );
+        let t0 = 1_760_000_000.0;
+        led.record_online_account("al***3", "g1-ultra-tier", t0, None);
+        // 15 days later still on same account: anchor from t0 must survive prune!
+        let t_later = t0 + 15.0 * 86_400.0;
+        led.record_online_account("al***3", "g1-ultra-tier", t_later, None);
+        assert_eq!(led.account_for_timestamp(t_later - 86_400.0).as_deref(), Some("al***3"));
+
+        // Small step increments (<25) must immediately reflect in memory even before flush throttle
+        let hk = (t_later / 3600.0).floor() as i64;
+        led.upsert_hourly_bucket("al***3", hk, HourlyBucket { steps: 10, ..Default::default() }, t_later);
+        led.upsert_hourly_bucket("al***3", hk, HourlyBucket { steps: 14, ..Default::default() }, t_later + 2.0);
+        let buckets = led.hourly_buckets_for("al***3");
+        assert_eq!(buckets.get(&hk).map(|b| b.steps), Some(14));
+
+        // 3. Batch-merge settled historical buckets & hist_backfill_until_h persistence
+        let settled_h = hk - 24;
+        let mut hist_map: HashMap<String, HashMap<i64, HourlyBucket>> = HashMap::new();
+        hist_map.entry("pe***1".to_string()).or_default().insert(
+            settled_h - 10,
+            HourlyBucket {
+                steps: 120,
+                main_steps: 100,
+                sub_steps: 20,
+                ..Default::default()
+            },
+        );
+        led.merge_settled_history_buckets(&hist_map, settled_h, t_later);
+        led.set_hist_backfill_until_h(settled_h);
+        led.flush();
+
+        let reloaded = AccountSwitchLedger::new(
+            good_path.clone(),
+            td.join("no_logs"),
+            td.join("GEMINI.md"),
+            true,
+        );
+        assert_eq!(reloaded.hist_backfill_until_h(), settled_h);
+        assert_eq!(
+            reloaded.hourly_buckets_for("pe***1").get(&(settled_h - 10)).map(|b| b.steps),
+            Some(120)
+        );
 
         let _ = fs::remove_dir_all(&td);
     }

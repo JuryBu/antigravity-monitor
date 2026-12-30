@@ -28,7 +28,7 @@ const MAX_HTTP_PROBES: usize = 8;
 const MAX_MODEL_ENUM_CACHE: usize = 256;
 const MAX_HUB_TITLES_CACHE: usize = 512;
 const MAX_RING_KEYS: usize = 32;
-const MAX_RING_SAMPLES: usize = 180;
+const MAX_RING_SAMPLES: usize = 600;
 
 /// Structured result returned by [`QuotaPoller::poll`], preventing positional tuple swaps.
 #[derive(Debug, Clone, Default)]
@@ -339,7 +339,8 @@ pub fn compute_quota_pool_velocity(
             }
         } else if let Some(bw) = burn_wk {
             if bw > 0.0 {
-                wk_pace = Some(round_n((bw * (wk_rem / 3600.0)) / wk_hi.max(0.1), 2));
+                // Consistent dimension with post-30m cumulative ratio: current burn rate / 168h even pace (0.595%/h)
+                wk_pace = Some(round_n(bw / (100.0 / 168.0), 2));
             }
         }
     }
@@ -369,9 +370,14 @@ fn sync_account_active_pool(info: &mut AccountQuotaInfo, active_family: &str) {
     let chosen = info
         .pools
         .get(active_family)
+        .or_else(|| info.pools.get("gemini"))
+        .or_else(|| info.pools.get("3p"))
         .or_else(|| info.pools.values().next())
         .cloned();
     if let Some(p) = chosen {
+        if !p.pool_name.is_empty() {
+            info.quota_family = p.pool_name.clone();
+        }
         info.five_hour_pct = p.five_hour_pct;
         info.weekly_pct = p.weekly_pct;
         info.five_hour_reset_at = p.five_hour_reset_at;
@@ -382,6 +388,17 @@ fn sync_account_active_pool(info: &mut AccountQuotaInfo, active_family: &str) {
         info.eta_exhaust_sec = p.eta_exhaust_sec;
         info.will_exhaust_before_reset = p.will_exhaust_before_reset;
         info.weekly_pace_ratio = p.weekly_pace_ratio;
+    } else {
+        info.five_hour_pct = None;
+        info.weekly_pct = None;
+        info.five_hour_reset_at = None;
+        info.weekly_reset_at = None;
+        info.five_hour_reset_in_sec = None;
+        info.weekly_reset_in_sec = None;
+        info.burn_pct_per_hour = None;
+        info.eta_exhaust_sec = None;
+        info.will_exhaust_before_reset = false;
+        info.weekly_pace_ratio = None;
     }
 }
 
@@ -1031,9 +1048,9 @@ impl QuotaPoller {
                         Some(cur_f) if fval < cur_f => {
                             pool.five_hour_fraction = Some(fval);
                             pool.five_hour_pct = Some(pct_val);
-                            if let Some(nr) = norm_reset {
-                                pool.five_hour_reset_at = Some(nr);
-                            }
+                            // Always replace with the winning (lowest) model's own reset time so another model's
+                            // <6h resetTime never leaks onto a weekly-clamped model and breaks clamping detection.
+                            pool.five_hour_reset_at = norm_reset;
                         }
                         Some(cur_f) if (fval - cur_f).abs() == 0.0 => {
                             if let Some(nr) = norm_reset {
@@ -1067,6 +1084,8 @@ impl QuotaPoller {
         let email_changed = !live_email.eq_ignore_ascii_case(&self.last_weekly_email);
         if email_changed {
             self.last_titles_poll_ts = 0.0;
+            Arc::make_mut(&mut self.hub_titles).clear();
+            self.hub_titles_order.clear();
         }
         true
     }
@@ -1498,7 +1517,10 @@ impl QuotaPoller {
                 let mut pct_val: Option<f64> = None;
                 if let Some(frac) = bkt_obj.get("remainingFraction") {
                     if !frac.is_boolean() {
-                        if let Some(fval) = frac.as_f64().filter(|f| f.is_finite()) {
+                        let parsed = frac.as_f64().or_else(|| {
+                            frac.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+                        });
+                        if let Some(fval) = parsed.filter(|f| f.is_finite()) {
                             let fv = round_n(fval.clamp(0.0, 1.0), 8);
                             frac_val = Some(fv);
                             pct_val = Some(round_n(fv * 100.0, 2));
