@@ -38,6 +38,13 @@ from core.monitor.models import (
     StepRecord,
     _RawStepSlot,
 )
+from core.monitor.freshness_stats import (
+    FREQ_SURVIVAL as _FRESH_FREQ_SURVIVAL,
+    STREAK_HIGH_SURVIVAL as _FRESH_STREAK_HIGH_SURVIVAL,
+    eval_idle_rewarm_streak as _eval_idle_rewarm_streak,
+    fresh_family_index as _fresh_family_index,
+    observation_gap_sec as _observation_gap_sec,
+)
 
 def _get_compute_adaptive_steps_v2() -> Optional[Callable[..., Any]]:
     global _imported_compute_adaptive_steps_v2, AdaptiveStepsResult
@@ -318,7 +325,8 @@ def _freshness_sort_key(c: ConversationSummary) -> Tuple[int, float, int, float]
     if c.freshness_invalid_reason:
         return (0, -float(c.consec_miss), -c.context_tokens, -c.latest_timestamp)
     rem = c.freshness_remaining_sec
-    if rem is None or rem < -FRESHNESS_RESCUE_WINDOW_SEC:
+    rescue_w = int(getattr(c, "freshness_rescue_sec", 0) or 0) or FRESHNESS_RESCUE_WINDOW_SEC
+    if rem is None or rem < -rescue_w:
         return (3, 0.0, -c.context_tokens, -c.latest_timestamp)
     size_bonus = 35.0 if c.context_tokens >= 300_000 else (15.0 if c.context_tokens >= 200_000 else 0.0)
     if rem <= 60:  # rescue (-90..0) 与 warn (1..60) 同属高优先抢救桶
@@ -621,9 +629,20 @@ def classify_steps(
     rule_change_timestamps: Optional[List[float]] = None,
     enum_map: Optional[Dict[str, str]] = None,
     use_model_adaptive_idle: bool = False,
+    freshness_store: Optional[Any] = None,
 ) -> List[StepRecord]:
-    """Classify consecutive PLANNER_RESPONSE steps, filtering normal zero/partial-cache causes."""
+    """Classify consecutive PLANNER_RESPONSE steps, filtering normal zero/partial-cache causes.
+
+    With ``freshness_store`` (a ``FreshnessStatsStore``), idle re-warm is decided from the measured
+    per-family survival curve: single-step gap gate ``g_idle`` plus the joint-likelihood /
+    high-survival streak / recent-10 frequency gates; a rejected streak is flipped to ``abnormal_miss``.
+    """
     classified: List[StepRecord] = []
+    prev_out: int = 0
+    # Current no-hit miss streak: (classified_idx, gap_sec, was_idle_rewarm, prev_total_at_step)
+    miss_streak: List[Tuple[int, float, bool, int]] = []
+    # Earlier idle_rewarm steps with survival >= 0.80: (classified_idx, prev_total_at_step)
+    high_surv_idles: List[Tuple[int, int]] = []
     prev_ts: Optional[float] = None
     prev_model: Optional[str] = None
     prev_model_key: str = ""
@@ -746,6 +765,49 @@ def classify_steps(
             else int(idle_rewarm_sec)
         )
         is_idle_rewarm = prev_ts is not None and ts > 0 and prev_ts > 0 and (ts - prev_ts) >= eff_idle_sec
+        step_gap: Optional[float] = None
+        fresh_curve: Optional[Any] = None
+        idle_verdict: Optional[Any] = None
+        dynamic_flip_streak = False
+        dynamic_flip_freq = False
+        dynamic_high_surv_cur = False
+        if freshness_store is not None:
+            fresh_curve = freshness_store.curve(_fresh_family_index(prev_model or model))
+            if prev_ts is not None and ts > 0 and prev_ts > 0:
+                step_gap = _observation_gap_sec(ts, prev_ts, None, prev_out)
+            is_idle_rewarm = False
+            if is_expected_cold_candidate and step_gap is not None and not is_delayed_ooo:
+                cur_idx_eval = len(classified)
+                min_r10_eval = max(0, cur_idx_eval - 9)
+                prior_high_r10 = sum(
+                    1
+                    for idx_i, _pt_i in high_surv_idles
+                    if idx_i >= min_r10_eval
+                    and idx_i < len(classified)
+                    and classified[idx_i].reason == "idle_rewarm"
+                )
+                cur_streak_gaps = [g for _ci, g, _wi, _pt in miss_streak] + [step_gap]
+                idle_verdict = _eval_idle_rewarm_streak(
+                    fresh_curve,
+                    cur_streak_gaps,
+                    prior_high_r10,
+                )
+                is_idle_rewarm = bool(idle_verdict.idle_ok)
+                if idle_verdict.idle_ok:
+                    dynamic_high_surv_cur = bool(fresh_curve.hit_prob_at(step_gap) >= _FRESH_FREQ_SURVIVAL)
+                elif idle_verdict.gate in ("B1", "B2"):
+                    dynamic_flip_streak = True
+                elif idle_verdict.gate == "C":
+                    dynamic_flip_freq = True
+                elif idle_verdict.gate == "A" and miss_streak:
+                    # 1:1 with Rust: a short-gap abnormal miss right after idle_rewarm can still trip joint B1/B2
+                    all_high = all(
+                        fresh_curve.hit_prob_at(sg) >= _FRESH_STREAK_HIGH_SURVIVAL for sg in cur_streak_gaps
+                    )
+                    if idle_verdict.p_abn >= 0.5 or (len(cur_streak_gaps) >= 2 and all_high):
+                        dynamic_flip_streak = True
+            elif step_gap is not None:
+                is_idle_rewarm = bool(step_gap >= float(fresh_curve.g_idle))
         is_model_switch = bool(prev_model_key and cur_model_key and cur_model_key != prev_model_key)
         is_rule_change_eligible = (
             not is_delayed_ooo
@@ -775,8 +837,6 @@ def classify_steps(
                 cls, reason = "expected_cold", "compact_reset"
             else:
                 cls, reason = "hit", "cached"
-        elif is_expected_cold_candidate and is_idle_rewarm:
-            cls, reason = "expected_cold", "idle_rewarm"
         elif is_expected_cold_candidate and is_model_switch:
             cls, reason = "expected_cold", "model_switch"
         elif cr == 0 and total < min_cacheable_tokens:
@@ -790,6 +850,8 @@ def classify_steps(
         ):
             # First turn crossing >=32K implicit cache threshold (only before any prior cache or compaction)
             cls, reason = "expected_cold", "first_cacheable"
+        elif is_expected_cold_candidate and is_idle_rewarm:
+            cls, reason = "expected_cold", "idle_rewarm"
         elif is_expected_cold_candidate and is_rule_change_eligible:
             # Global GEMINI.md rule edit invalidates prompt prefix once per conversation; monotonic watermark blocks multi-step whitewashing
             cls, reason = "expected_cold", "rule_change"
@@ -829,6 +891,43 @@ def classify_steps(
                 wasted_cold_tokens=step_wasted,
             )
         )
+        if freshness_store is not None and not is_delayed_ooo:
+            cur_ci = len(classified) - 1
+
+            def _flip_to_abn(idx_f: int, pt_before: int) -> None:
+                old = classified[idx_f]
+                if old.reason != "idle_rewarm":
+                    return
+                classified[idx_f] = replace(
+                    old,
+                    classification="abnormal_miss",
+                    reason="abnormal_zero" if old.cache_read_tokens == 0 else "partial_miss",
+                    wasted_cold_tokens=max(0, min(pt_before, old.total_tokens) - old.cache_read_tokens),
+                )
+
+            if reason == "idle_rewarm":
+                g_val = float(step_gap or 0.0)
+                pt_b = int(prev_total or 0)
+                miss_streak.append((cur_ci, g_val, True, pt_b))
+                if dynamic_high_surv_cur:
+                    high_surv_idles.append((cur_ci, pt_b))
+            elif cls == "abnormal_miss":
+                g_val = float(step_gap or 0.0)
+                pt_b = int(prev_total or 0)
+                if dynamic_flip_streak:
+                    for idx_m, _gm, was_idle, pt_m in miss_streak:
+                        if was_idle:
+                            _flip_to_abn(idx_m, pt_m)
+                    miss_streak = [(im, gm, False, ptm) for im, gm, _wi, ptm in miss_streak]
+                if dynamic_flip_freq:
+                    min_r10_idx = max(0, cur_ci - 9)
+                    for idx_h, pt_h in high_surv_idles:
+                        if idx_h >= min_r10_idx:
+                            _flip_to_abn(idx_h, pt_h)
+                    high_surv_idles = [(ih, pth) for ih, pth in high_surv_idles if ih < min_r10_idx]
+                miss_streak.append((cur_ci, g_val, False, pt_b))
+            else:
+                miss_streak = []
         # Do not let an out-of-order delayed historical step clobber the forward cursor or rule watermark
         if not is_delayed_ooo:
             if latest_t_rule is not None and latest_t_rule > consumed_rule_watermark:
@@ -851,6 +950,7 @@ def classify_steps(
                 prev_model = model
                 prev_model_key = cur_model_key
             prev_total = total
+            prev_out = out
             prev_step_idx = step_idx
             prev_cls = cls
             prev_reason = reason

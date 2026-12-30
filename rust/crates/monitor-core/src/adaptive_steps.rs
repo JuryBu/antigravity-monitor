@@ -1,20 +1,53 @@
-//! Next-generation time-decayed sliding-window adaptive 24h step-limit model (v7.3.0 / v8.0).
+//! Adaptive 24h step protection line (v3), 1:1 aligned with `core/adaptive_steps.py`.
 //!
-//! 1:1 aligned with `core/adaptive_steps.py` and `core/monitor/step_classifier.py`:
-//! - Strictly zero-overlap settled 24h sliding windows (`max_settled_h = floor((now - 86400)/3600) - 1`).
-//! - Closing-second local day boundary (`(h + 1) * 3600 - 1`) immune to half-hour timezone leakage.
-//! - 3.5-day exponential half-life weighting (`0.5^(age_days / 3.5)`).
-//! - Tier parameter bounds (Ultra / Pro / Free), same-tier peer prior shrinkage, lightweight 0.75x +
-//!   large uncached-input weighting, quota headroom tightening, and high-load degradation fallback cap.
+//! - Censored high-water envelope `F_a`: max over zero-overlap settled 24h windows (window ends
+//!   `<= max_settled_h`, 14-day horizon, flat for 7 days then half-life 7 days) whose degradation
+//!   validity `nu(h) = prod(1 - w_e) >= 0.75`. Rest days are right-censored and never lower `F_a`.
+//! - Exogeneity weight per account-wide degradation event:
+//!   `w_e = sigmoid((r_e - 0.75) / 0.08) * v_src`, `r_e = L_e / max(E_minus, base_alert)`, where
+//!   `E_minus` is the largest valid window before the event. Events refuted by a valid window that
+//!   reaches `L_e` within the next 48h get `w_e *= 0.1`. Two monotone passes.
+//! - Tier-isolated empirical-Bayes prior on log capacity (`mu_k0 = ln(base_alert)`, `kappa0 = 1`);
+//!   peers can only lift the estimate, never lower the own envelope.
+//! - Throttle belief from events with `w_e >= 0.5`: `b = 1 - prod(1 - w_e * 2^(-dt/24h) * 0.85^clean_h)`,
+//!   `C* = C_hat^(1-b) * min(C_hat, 0.9 U)^b`.
+//! - Asymmetric anti-drop limit against the persisted anchor (`>= anchor * 0.85^days` unless strong
+//!   evidence), live-degradation freeze, and 5h / weekly quota tightening.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
-use chrono::{Local, TimeZone};
+use chrono::{Local, Offset, TimeZone};
 
 use crate::formatting::{mask_short_account, normalize_tier_norm};
 use crate::ledger::{is_major_degraded_kind, normalize_degraded_kind, pick_preferred_deg_at, HourlyBucket};
 
+/// Legacy v2 half-life (kept for API compatibility; v3 uses the flat-then-decay envelope).
 pub const HALF_LIFE_DAYS: f64 = 3.5;
+
+const HORIZON_H: i64 = 360;
+const ENVELOPE_WINDOW_ENDS_H: i64 = 336;
+const ENVELOPE_FLAT_DAYS: f64 = 7.0;
+const ENVELOPE_DECAY_HALF_DAYS: f64 = 7.0;
+const EXO_CENTER: f64 = 0.75;
+const EXO_SCALE: f64 = 0.08;
+const VALID_NU: f64 = 0.75;
+const REFUTE_WINDOW_H: usize = 48;
+const REFUTE_FACTOR: f64 = 0.1;
+const IGNORE_W: f64 = 0.25;
+const THROTTLE_W: f64 = 0.5;
+const STRONG_W: f64 = 0.8;
+const THROTTLE_LOOKBACK_H: i64 = 168;
+const THROTTLE_HALF_H: f64 = 24.0;
+const CLEAN_HOUR_DECAY: f64 = 0.85;
+const THROTTLE_TARGET_RATIO: f64 = 0.9;
+const SIGMA_W: f64 = 0.25;
+const TAU_MIN: f64 = 0.15;
+const TAU_DEFAULT: f64 = 0.35;
+const KAPPA0: f64 = 1.0;
+const SATURATED_RATIO: f64 = 0.5;
+const HEADROOM_MATURE: f64 = 1.05;
+const MATURE_DAYS: usize = 3;
+const DAILY_DROP_RATIO: f64 = 0.85;
 
 #[derive(Debug, Clone, Default)]
 pub struct AdaptiveStepsResult {
@@ -23,6 +56,7 @@ pub struct AdaptiveStepsResult {
     pub base_alert: usize,
     pub mode: String,
     pub note: String,
+    /// Own high-water envelope `F_a` (rounded); same value as `capacity_envelope`.
     pub hist_safe_peak: usize,
     pub peer_prior_peak: usize,
     pub peer_weight_pct: i32,
@@ -30,9 +64,24 @@ pub struct AdaptiveStepsResult {
     pub quota_headroom: Option<usize>,
     pub soft_over_limit: bool,
     pub low_quota_tightened: bool,
+    /// True when a confirmed throttle belief actively lowered the line.
     pub high_deg_capped: bool,
     pub high_deg_ref_steps: usize,
     pub detail_lines: Vec<String>,
+    /// v3: own high-water envelope `F_a`.
+    pub capacity_envelope: usize,
+    /// v3: `envelope` | `peer_lift` | `throttled` | `cold_prior` | `quota_tight` | `default`.
+    pub adaptive_basis: String,
+    /// v3: throttle belief `b` in percent (0..100).
+    pub throttle_belief_pct: i32,
+    /// v3: alert line before transient quota tightening; persist with `now_ts` as the next anchor.
+    pub anchor_alert: usize,
+    /// v3: degradation events judged unrelated to load (`w_e < 0.25`).
+    pub ignored_deg_events: usize,
+    /// v3: degradation events refuted by a later healthy window at the same or higher load.
+    pub refuted_deg_events: usize,
+    /// v3: true when the daily anti-drop limit held the line up.
+    pub rate_limited_hold: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,12 +106,13 @@ pub struct AdaptiveStepsInput {
     pub now_ts: f64,
 }
 
-fn resolve_tier_params(account_tier: &str, base_alert: usize) -> (&'static str, usize, usize, usize, usize) {
+/// Returns `(norm_tier, tier_floor, base_cap, sanity_cap, deg_min)`.
+fn tier_bounds(account_tier: &str, base_alert: usize) -> (&'static str, usize, usize, usize, usize) {
     let norm = normalize_tier_norm(account_tier);
     match norm {
-        "pro" => (norm, 50, 100, (2 * base_alert).max(3000), 40),
-        "free" => (norm, 30, 80, base_alert.min(600), 20),
-        _ => (norm, 400, 600, (3 * base_alert).max(5000), 200),
+        "pro" => (norm, 100, (2 * base_alert).max(3000), 12_000, 50),
+        "free" => (norm, 80, base_alert.min(600), 3_000, 30),
+        _ => (norm, 600, (3 * base_alert).max(5000), 30_000, 400),
     }
 }
 
@@ -75,59 +125,69 @@ fn tier_display_label(norm_tier: &str) -> &'static str {
     }
 }
 
-fn is_major_degradation_rec(rec: &HourlyBucket) -> (bool, bool) {
-    let dk = normalize_degraded_kind(&rec.deg_kind);
-    if rec.degraded {
-        // Explicit account-wide degraded flag MUST NEVER be whitewashed by co-occurring t1_single
-        return (true, false);
+fn is_major_degradation_rec(rec: &HourlyBucket) -> bool {
+    // Explicit account-wide degraded flag is never whitewashed by a co-occurring t1_single label.
+    rec.degraded || is_major_degraded_kind(&normalize_degraded_kind(&rec.deg_kind))
+}
+
+/// Degradation source: `0`=legacy, `1`=verified, `2`=inference timeout, `3`=non-inference.
+fn bucket_deg_src(rec: &HourlyBucket) -> u8 {
+    rec.deg_src
+}
+
+/// Source credibility `v_src` in `w_e = sigmoid(..) * v_src`.
+fn source_weight(rec: &HourlyBucket) -> f64 {
+    match bucket_deg_src(rec) {
+        1 => 1.0,
+        2 => 0.6,
+        3 => 0.0,
+        _ => match normalize_degraded_kind(&rec.deg_kind).as_str() {
+            "t3" => 0.8,
+            "t1_multi" => 0.4,
+            _ => 0.25,
+        },
     }
-    if is_major_degraded_kind(&dk) {
-        return (true, false);
-    }
-    if dk == "t1_single" {
-        return (false, true);
-    }
-    (false, false)
+}
+
+fn sigmoid(z: f64) -> f64 {
+    let zc = z.clamp(-40.0, 40.0);
+    1.0 / (1.0 + (-zc).exp())
+}
+
+fn ceil100(v: f64) -> usize {
+    (((v - 1e-6) / 100.0).ceil() * 100.0).max(0.0) as usize
+}
+
+fn floor50(v: f64) -> usize {
+    (((v + 1e-6) / 50.0).floor() * 50.0).max(0.0) as usize
+}
+
+fn local_offset_sec(now_ts: f64) -> i64 {
+    Local
+        .timestamp_opt(now_ts.floor() as i64, 0)
+        .earliest()
+        .map(|dt| dt.offset().fix().local_minus_utc() as i64)
+        .unwrap_or(0)
 }
 
 fn extract_bucket_counts(rec: &HourlyBucket) -> (usize, usize, usize, usize, usize) {
     let total_s = rec.steps;
     let p3_s = rec.third_party_steps.min(total_s);
     let gem_s = total_s.saturating_sub(p3_s);
-    // Lightweight immune models strictly belong to Gemini pool — never subtracted from 3P
+    // Lightweight immune models strictly belong to Gemini pool, never subtracted from 3P
     let lt_s = rec.light_steps.min(gem_s);
     let uc_k = rec.uncached_k;
     (total_s, gem_s, p3_s, lt_s, uc_k)
 }
 
-fn day_of_hour(h_epoch: i64) -> String {
-    let closing_sec = (h_epoch + 1).saturating_mul(3600).saturating_sub(1);
-    Local
-        .timestamp_opt(closing_sec, 0)
-        .earliest()
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "1970-01-01".to_string())
-}
-
-fn sum_24h_pools(hourly_buckets: &HashMap<i64, HourlyBucket>, now_ts: f64) -> (usize, usize, usize) {
-    if hourly_buckets.is_empty() {
-        return (0, 0, 0);
-    }
+fn sum_24h_total(hourly_buckets: &HashMap<i64, HourlyBucket>, now_ts: f64) -> usize {
     let cur_h = (now_ts / 3600.0).floor() as i64;
     let start_h = cur_h - 23;
-    let mut tot = 0usize;
-    let mut gem = 0usize;
-    let mut p3 = 0usize;
-    for (&hk, rec) in hourly_buckets {
-        if hk < start_h || hk > cur_h {
-            continue;
-        }
-        let (ts, gs, ps, _, _) = extract_bucket_counts(rec);
-        tot += ts;
-        gem += gs;
-        p3 += ps;
-    }
-    (tot, gem, p3)
+    hourly_buckets
+        .iter()
+        .filter(|(&hk, _)| hk >= start_h && hk <= cur_h)
+        .map(|(_, rec)| rec.steps)
+        .sum()
 }
 
 /// Compute `(pool_raw_steps, effective_weighted_steps)` over the latest 24h window.
@@ -215,582 +275,39 @@ fn compute_live_input_weighted_steps(input: &AdaptiveStepsInput) -> usize {
     (weighted_base * cold_mult).round().max(0.0) as usize
 }
 
-#[derive(Debug, Clone)]
-struct DailyPeak {
-    date: String,
-    safe_steps: usize,
-    degraded_at: Option<usize>,
-    post_deg_safe_steps: usize,
-    age_days: f64,
-    weight: f64,
-}
-
-#[derive(Debug, Clone, Default)]
-struct TimeDecayedRecords {
-    daily_peaks: Vec<DailyPeak>,
-    settled_day_count: usize,
-    has_unsettled_major_deg: bool,
-    unsettled_major_degs: Vec<(i64, Option<usize>)>,
-    recov_steps: usize,
-    recov_hours: usize,
-    bridge_steps: usize,
-    bridge_hours: usize,
-    bridge_has_unsettled: bool,
-}
-
-fn best_24h_clean_window(cmap: &HashMap<i64, usize>) -> (usize, usize) {
-    if cmap.is_empty() {
-        return (0, 0);
+/// Estimate sliding last-1h step throughput from hourly buckets (used for quota headroom).
+fn estimate_last_1h_steps(own_buckets: &HashMap<i64, HourlyBucket>, now_ts: f64) -> usize {
+    if own_buckets.is_empty() {
+        return 0;
     }
-    let min_c = *cmap.keys().min().unwrap();
-    let max_c = *cmap.keys().max().unwrap();
-    let mut win_steps = 0usize;
-    let mut win_hours = 0usize;
-    let mut best_3h_steps = 0usize;
-    let mut best_3h_hours = 0usize;
-    let mut max_any_hours = 0usize;
-    let mut max_any_steps = 0usize;
-
-    for end_h in min_c..=max_c {
-        let enter_s = cmap.get(&end_h).copied().unwrap_or(0);
-        if enter_s > 0 {
-            win_steps += enter_s;
-            win_hours += 1;
-        }
-        let leave_h = end_h - 24;
-        if leave_h >= min_c {
-            let leave_s = cmap.get(&leave_h).copied().unwrap_or(0);
-            if leave_s > 0 {
-                win_steps = win_steps.saturating_sub(leave_s);
-                win_hours = win_hours.saturating_sub(1);
-            }
-        }
-        if win_hours > max_any_hours || (win_hours == max_any_hours && win_steps > max_any_steps) {
-            max_any_hours = win_hours;
-            max_any_steps = win_steps;
-        }
-        if win_hours >= 3
-            && (win_steps > best_3h_steps
-                || (win_steps == best_3h_steps && win_hours > best_3h_hours))
-        {
-            best_3h_steps = win_steps;
-            best_3h_hours = win_hours;
-        }
-    }
-    if best_3h_hours >= 3 {
-        (best_3h_steps, best_3h_hours)
-    } else {
-        (max_any_steps, max_any_hours)
-    }
-}
-
-fn compute_account_time_decayed_records(
-    hourly_buckets: &HashMap<i64, HourlyBucket>,
-    now_ts: f64,
-    pool_family: &str,
-    half_life_days: f64,
-    deg_min: usize,
-) -> TimeDecayedRecords {
-    let hl = half_life_days.max(0.5);
-    let eff_deg_min = deg_min.max(1);
-    if hourly_buckets.is_empty() {
-        return TimeDecayedRecords::default();
-    }
-
-    let pf = match pool_family.trim().to_ascii_lowercase().as_str() {
-        "3p" => "3p",
-        "all" => "all",
-        _ => "gemini",
-    };
-
     let cur_h = (now_ts / 3600.0).floor() as i64;
-    let max_settled_h = ((now_ts - 86400.0) / 3600.0).floor() as i64 - 1;
-    let min_horizon_h = max_settled_h - 360;
-
-    let mut settled_map: HashMap<i64, (usize, bool, Option<usize>)> = HashMap::new();
-    let mut all_parsed: HashMap<i64, (usize, bool, Option<usize>)> = HashMap::new();
-    let mut unsettled_degraded_days: HashSet<String> = HashSet::new();
-    let mut unsettled_deg_hours: Vec<i64> = Vec::new();
-    let mut unsettled_major_degs: Vec<(i64, Option<usize>)> = Vec::new();
-    let mut last_major_deg_h: Option<i64> = None;
-
-    for (&hk, rec) in hourly_buckets {
-        if hk < min_horizon_h || hk > cur_h + 1 {
-            continue;
-        }
-        let (total_s, gem_s, p3_s, _, _) = extract_bucket_counts(rec);
-        let steps_v = match pf {
-            "3p" => p3_s,
-            "gemini" => gem_s,
-            _ => total_s,
-        };
-        let (is_major_deg, _is_t1_single) = is_major_degradation_rec(rec);
-        let deg_at_v = if is_major_deg {
-            rec.degraded_at.filter(|&v| v > 0)
-        } else {
-            None
-        };
-
-        if is_major_deg && last_major_deg_h.map_or(true, |prev| hk > prev) {
-            last_major_deg_h = Some(hk);
-        }
-
-        if steps_v > 0 || is_major_deg {
-            all_parsed.insert(hk, (steps_v, is_major_deg, deg_at_v));
-        }
-
-        if hk > max_settled_h {
-            if is_major_deg {
-                unsettled_degraded_days.insert(day_of_hour(hk));
-                unsettled_deg_hours.push(hk);
-                unsettled_major_degs.push((hk, deg_at_v));
-            }
-            continue;
-        }
-
-        if steps_v == 0 && !is_major_deg {
-            continue;
-        }
-        settled_map.insert(hk, (steps_v, is_major_deg, deg_at_v));
-    }
-
-    unsettled_major_degs.sort_by_key(|item| item.0);
-    for (uhk, u_at) in &mut unsettled_major_degs {
-        if u_at.is_none() {
-            let win_sum: usize = (*uhk - 23..=*uhk)
-                .filter_map(|h| all_parsed.get(&h).map(|v| v.0))
-                .sum();
-            if win_sum > 0 {
-                *u_at = Some(win_sum);
-            }
-        }
-    }
-
-    // 1) Refutation recovery window strictly after last_major_deg_h
-    let recov_min_h = match last_major_deg_h {
-        Some(h) => h + 1,
-        None => min_horizon_h.max(cur_h - 48),
-    };
-    let mut clean_map: HashMap<i64, usize> = HashMap::new();
-    for (&hk, &(steps_v, is_major_deg, _)) in &all_parsed {
-        if hk < cur_h && hk >= recov_min_h && !is_major_deg && steps_v > 0 {
-            clean_map.insert(hk, steps_v);
-        }
-    }
-    let (recov_steps, recov_hours) = best_24h_clean_window(&clean_map);
-
-    // 2) Recent cross-midnight bridge window (<=48h and must include unsettled hours)
-    let bridge_min_h = match last_major_deg_h {
-        Some(h) => (cur_h - 48).max(h + 1),
-        None => cur_h - 48,
-    };
-    let mut bridge_map: HashMap<i64, usize> = HashMap::new();
-    for (&hk, &(steps_v, is_major_deg, _)) in &all_parsed {
-        if hk >= bridge_min_h && hk < cur_h && !is_major_deg && steps_v > 0 {
-            bridge_map.insert(hk, steps_v);
-        }
-    }
-    let bridge_has_unsettled = bridge_map
-        .keys()
-        .max()
-        .map_or(false, |&max_bk| max_bk > max_settled_h);
-    let (bridge_steps, bridge_hours) = if bridge_has_unsettled {
-        best_24h_clean_window(&bridge_map)
-    } else {
-        (0, 0)
-    };
-
-    if settled_map.is_empty() {
-        return TimeDecayedRecords {
-            daily_peaks: Vec::new(),
-            settled_day_count: 0,
-            has_unsettled_major_deg: !unsettled_deg_hours.is_empty(),
-            unsettled_major_degs,
-            recov_steps,
-            recov_hours,
-            bridge_steps,
-            bridge_hours,
-            bridge_has_unsettled,
-        };
-    }
-
-    let touches_unsettled_deg = |h_val: i64| -> bool {
-        unsettled_deg_hours
-            .iter()
-            .any(|&u_hk| h_val >= u_hk - 23 && h_val <= u_hk)
-    };
-
-    let mut day_own_steps: HashMap<String, usize> = HashMap::new();
-    let mut day_first_deg_h: HashMap<String, i64> = HashMap::new();
-    let mut day_last_deg_h: HashMap<String, i64> = HashMap::new();
-    let mut day_last_active_h: HashMap<String, i64> = HashMap::new();
-
-    for (&hk, &(steps_v, is_deg, _)) in &settled_map {
-        let d_str = day_of_hour(hk);
-        *day_own_steps.entry(d_str.clone()).or_insert(0) += steps_v;
-        day_last_active_h
-            .entry(d_str.clone())
-            .and_modify(|prev| {
-                if hk > *prev {
-                    *prev = hk;
-                }
-            })
-            .or_insert(hk);
-        if is_deg {
-            day_first_deg_h
-                .entry(d_str.clone())
-                .and_modify(|prev| {
-                    if hk < *prev {
-                        *prev = hk;
-                    }
-                })
-                .or_insert(hk);
-            day_last_deg_h
-                .entry(d_str)
-                .and_modify(|prev| {
-                    if hk > *prev {
-                        *prev = hk;
-                    }
-                })
-                .or_insert(hk);
-        }
-    }
-
-    let mut day_post_deg_hours: HashMap<String, usize> = HashMap::new();
-    let mut day_post_deg_steps: HashMap<String, usize> = HashMap::new();
-    let mut day_post_deg_touched_unsettled: HashSet<String> = HashSet::new();
-
-    for (&hk, &(steps_v, is_deg, _)) in &settled_map {
-        let d_str = day_of_hour(hk);
-        let Some(&last_deg) = day_last_deg_h.get(&d_str) else {
-            continue;
-        };
-        if unsettled_degraded_days.contains(&d_str) {
-            continue;
-        }
-        if hk > last_deg && !is_deg && steps_v > 0 {
-            if touches_unsettled_deg(hk) {
-                day_post_deg_touched_unsettled.insert(d_str.clone());
-            }
-            *day_post_deg_hours.entry(d_str.clone()).or_insert(0) += 1;
-            *day_post_deg_steps.entry(d_str).or_insert(0) += steps_v;
-        }
-    }
-
-    let min_h = *settled_map.keys().min().unwrap();
-    let max_h = *settled_map.keys().max().unwrap();
-    let scan_end = (max_h + 23).min(max_settled_h);
-
-    let mut contaminated_hours: HashSet<i64> = HashSet::new();
-    for h in min_h..=scan_end {
-        let d_str = day_of_hour(h);
-        if let Some(&first_deg) = day_first_deg_h.get(&d_str) {
-            if h >= first_deg {
-                contaminated_hours.insert(h);
-            }
-        }
-    }
-
-    // BTreeMap keeps daily peaks sorted chronologically by date
-    let mut by_day: BTreeMap<String, (usize, Option<usize>)> = BTreeMap::new();
-    let mut win_steps = 0usize;
-    let mut bad_in_win = 0usize;
-
-    for end_h in min_h..=scan_end {
-        let enter_rec = settled_map.get(&end_h).copied();
-        if let Some((s, _, _)) = enter_rec {
-            win_steps += s;
-        }
-        if contaminated_hours.contains(&end_h) || enter_rec.map_or(false, |(_, d, _)| d) {
-            bad_in_win += 1;
-        }
-
-        let leave_h = end_h - 24;
-        if leave_h >= min_h {
-            let leave_rec = settled_map.get(&leave_h).copied();
-            if let Some((s, _, _)) = leave_rec {
-                win_steps = win_steps.saturating_sub(s);
-            }
-            if contaminated_hours.contains(&leave_h) || leave_rec.map_or(false, |(_, d, _)| d) {
-                bad_in_win = bad_in_win.saturating_sub(1);
-            }
-        }
-
-        let d_str = day_of_hour(end_h);
-        if let Some((_, true, deg_at_opt)) = enter_rec {
-            let deg_load = deg_at_opt.unwrap_or(win_steps);
-            if deg_load > 0 {
-                let slot = by_day.entry(d_str).or_insert((0, None));
-                slot.1 = pick_preferred_deg_at(slot.1, Some(deg_load), eff_deg_min);
-            }
-            continue;
-        }
-
-        if win_steps == 0 {
-            continue;
-        }
-
-        if bad_in_win == 0
-            && day_own_steps.get(&d_str).copied().unwrap_or(0) > 0
-            && !unsettled_degraded_days.contains(&d_str)
-            && !touches_unsettled_deg(end_h)
-        {
-            let slot = by_day.entry(d_str).or_insert((0, None));
-            if win_steps > slot.0 {
-                slot.0 = win_steps;
-            }
-        }
-    }
-
-    let post_deg_min_floor = if eff_deg_min < 400 {
-        (eff_deg_min * 3).min(1200)
-    } else {
-        1200
-    };
-
-    let mut daily_peaks = Vec::with_capacity(by_day.len());
-    for (d_str, (mut safe_s, deg_at)) in by_day {
-        if let Some(d) = deg_at {
-            safe_s = safe_s.min(d.saturating_sub(1));
-        }
-        let age_days = match day_last_active_h.get(&d_str) {
-            Some(&last_act_h) => ((now_ts - ((last_act_h + 1) as f64) * 3600.0) / 86400.0).max(0.0),
-            None => 1.0,
-        };
-        let weight = 0.5_f64.powf(age_days / hl);
-        let mut post_deg_safe_steps = 0usize;
-        if let Some(d) = deg_at {
-            if !unsettled_degraded_days.contains(&d_str)
-                && !day_post_deg_touched_unsettled.contains(&d_str)
-            {
-                let post_h_cnt = day_post_deg_hours.get(&d_str).copied().unwrap_or(0);
-                let post_steps = day_post_deg_steps.get(&d_str).copied().unwrap_or(0);
-                let needed = post_deg_min_floor.max(((d as f64) * 1.5) as usize);
-                if post_h_cnt >= 3 && post_steps >= needed {
-                    post_deg_safe_steps = post_steps;
-                }
-            }
-        }
-        daily_peaks.push(DailyPeak {
-            date: d_str,
-            safe_steps: safe_s,
-            degraded_at: deg_at,
-            post_deg_safe_steps,
-            age_days: (age_days * 10000.0).round() / 10000.0,
-            weight,
-        });
-    }
-
-    let settled_day_count = daily_peaks.len();
-    TimeDecayedRecords {
-        daily_peaks,
-        settled_day_count,
-        has_unsettled_major_deg: !unsettled_deg_hours.is_empty(),
-        unsettled_major_degs,
-        recov_steps,
-        recov_hours,
-        bridge_steps,
-        bridge_hours,
-        bridge_has_unsettled,
-    }
+    let cur_s = own_buckets.get(&cur_h).map_or(0, |b| b.steps);
+    let prev_s = own_buckets.get(&(cur_h - 1)).map_or(0, |b| b.steps);
+    let elapsed_frac = ((now_ts - (cur_h as f64) * 3600.0) / 3600.0).clamp(0.0, 1.0);
+    let carry = ((prev_s as f64) * (1.0 - elapsed_frac)).round().max(0.0) as usize;
+    cur_s + carry
 }
 
-fn evaluate_account_history(
-    daily_peaks: &[DailyPeak],
-    b_alert: usize,
-    deg_min: usize,
-    tier_floor: usize,
-    low_load_min: usize,
-    norm_tier: &str,
-) -> (f64, f64, usize, Option<usize>, String) {
-    let mut latest_high_deg_date = String::new();
-    let mut latest_high_deg_steps: Option<usize> = None;
-    let mut valid_safe_days: Vec<(f64, usize)> = Vec::new();
-    let post_ref = if norm_tier.is_empty() || norm_tier == "ultra" {
-        b_alert
+fn label_key(raw: &str) -> String {
+    let masked = mask_short_account(raw);
+    if masked.is_empty() {
+        raw.trim().to_ascii_lowercase()
     } else {
-        b_alert.min(tier_floor.max(deg_min * 3))
-    };
-
-    for rec in daily_peaks {
-        let weight = rec.weight.max(1e-6);
-        match rec.degraded_at {
-            None => {
-                if rec.safe_steps > 0 {
-                    valid_safe_days.push((weight, rec.safe_steps));
-                }
-                if let Some(hd) = latest_high_deg_steps {
-                    if rec.date > latest_high_deg_date && rec.safe_steps >= hd {
-                        latest_high_deg_steps = None;
-                        latest_high_deg_date.clear();
-                    }
-                }
-            }
-            Some(deg_at) => {
-                let d_val = deg_at.max(1);
-                if d_val >= deg_min {
-                    latest_high_deg_date = rec.date.clone();
-                    latest_high_deg_steps = Some(d_val);
-                }
-                if rec.post_deg_safe_steps >= post_ref.max(d_val) {
-                    valid_safe_days.push((weight, rec.post_deg_safe_steps));
-                    if let Some(hd) = latest_high_deg_steps {
-                        if rec.date >= latest_high_deg_date && rec.post_deg_safe_steps >= hd {
-                            latest_high_deg_steps = None;
-                            latest_high_deg_date.clear();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if valid_safe_days.is_empty() {
-        return (0.0, 0.0, 0, latest_high_deg_steps, latest_high_deg_date);
-    }
-
-    let max_wp = valid_safe_days
-        .iter()
-        .map(|&(w, p)| w * (p as f64))
-        .fold(0.0_f64, f64::max);
-    let min_keep = (low_load_min as f64).max(0.25 * max_wp);
-    let filtered: Vec<(f64, usize)> = valid_safe_days
-        .iter()
-        .copied()
-        .filter(|&(_, p)| (p as f64) >= min_keep)
-        .collect();
-    let chosen = if filtered.is_empty() {
-        &valid_safe_days
-    } else {
-        &filtered
-    };
-
-    let w_own: f64 = chosen.iter().map(|&(w, _)| w).sum();
-    if w_own <= 0.0 {
-        return (0.0, 0.0, 0, latest_high_deg_steps, latest_high_deg_date);
-    }
-    let own_est = chosen.iter().map(|&(w, p)| w * (p as f64)).sum::<f64>() / w_own;
-    (
-        own_est,
-        w_own,
-        own_est.round().max(0.0) as usize,
-        latest_high_deg_steps,
-        latest_high_deg_date,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_same_tier_peer_prior(
-    norm_tier: &str,
-    self_low: &str,
-    all_buckets: &HashMap<String, HashMap<i64, HourlyBucket>>,
-    account_tiers: &HashMap<String, String>,
-    now_ts: f64,
-    b_alert: usize,
-    deg_min: usize,
-    tier_floor: usize,
-    low_load_min: usize,
-    half_life_days: f64,
-) -> f64 {
-    if !matches!(norm_tier, "ultra" | "pro" | "free") {
-        return 0.0;
-    }
-
-    let mut tiers_by_low: HashMap<String, &'static str> = HashMap::new();
-    for (k, raw_t) in account_tiers {
-        let masked = mask_short_account(k);
-        let kl = if masked.is_empty() {
-            k.trim().to_ascii_lowercase()
-        } else {
-            masked.to_ascii_lowercase()
-        };
-        let nt = normalize_tier_norm(raw_t);
-        if !kl.is_empty() && !nt.is_empty() {
-            tiers_by_low.insert(kl, nt);
-        }
-    }
-
-    let mut peer_ests = Vec::new();
-    for (p_acct, p_buckets) in all_buckets {
-        let masked_p = mask_short_account(p_acct);
-        let pl = if masked_p.is_empty() {
-            p_acct.trim().to_ascii_lowercase()
-        } else {
-            masked_p.to_ascii_lowercase()
-        };
-        if pl.is_empty() || (!self_low.is_empty() && pl == self_low) {
-            continue;
-        }
-        if tiers_by_low.get(&pl).copied() != Some(norm_tier) {
-            continue;
-        }
-        if p_buckets.is_empty() {
-            continue;
-        }
-        let p_rec = compute_account_time_decayed_records(
-            p_buckets,
-            now_ts,
-            "all",
-            half_life_days,
-            deg_min,
-        );
-        if p_rec.has_unsettled_major_deg {
-            continue;
-        }
-        let (p_est, p_w, _p_pk, p_deg_steps, p_deg_date) = evaluate_account_history(
-            &p_rec.daily_peaks,
-            b_alert,
-            deg_min,
-            tier_floor,
-            low_load_min,
-            norm_tier,
-        );
-        if let Some(pd) = p_deg_steps {
-            if pd < b_alert {
-                let recent_deg = p_rec
-                    .daily_peaks
-                    .iter()
-                    .any(|r| r.date == p_deg_date && r.age_days <= 7.0);
-                if recent_deg {
-                    continue;
-                }
-            }
-        }
-        if p_w > 0.0 && p_est > 0.0 {
-            peer_ests.push(p_est);
-        }
-    }
-
-    if peer_ests.is_empty() {
-        0.0
-    } else {
-        peer_ests.iter().sum::<f64>() / (peer_ests.len() as f64)
+        masked.to_ascii_lowercase()
     }
 }
 
 fn collect_own_hourly_buckets(
-    account_label: &str,
+    target_low: &str,
     all_buckets: &HashMap<String, HashMap<i64, HourlyBucket>>,
     deg_min: usize,
 ) -> HashMap<i64, HourlyBucket> {
-    let masked = mask_short_account(account_label);
-    let target_low = if masked.is_empty() {
-        account_label.trim().to_ascii_lowercase()
-    } else {
-        masked.to_ascii_lowercase()
-    };
     if target_low.is_empty() {
         return HashMap::new();
     }
     let mut merged: HashMap<i64, HourlyBucket> = HashMap::new();
     for (k, hmap) in all_buckets {
-        let mk = mask_short_account(k);
-        let kl = if mk.is_empty() {
-            k.trim().to_ascii_lowercase()
-        } else {
-            mk.to_ascii_lowercase()
-        };
-        if kl != target_low {
+        if label_key(k) != target_low {
             continue;
         }
         for (&hk, rec) in hmap {
@@ -808,11 +325,13 @@ fn collect_own_hourly_buckets(
                     prev.steps = prev.steps.max(rec.steps);
                     prev.degraded = m_deg;
                     prev.degraded_at = m_at;
-                    prev.deg_kind = crate::ledger::merge_degraded_kind(
-                        &prev.deg_kind,
-                        &rec.deg_kind,
-                        m_deg,
-                    );
+                    prev.deg_kind =
+                        crate::ledger::merge_degraded_kind(&prev.deg_kind, &rec.deg_kind, m_deg);
+                    prev.deg_src = if m_deg {
+                        crate::ledger::merge_deg_src(prev.deg_src, rec.deg_src)
+                    } else {
+                        0
+                    };
                     prev.main_steps = prev.main_steps.max(rec.main_steps);
                     prev.sub_steps = prev.sub_steps.max(rec.sub_steps);
                     prev.light_steps = prev.light_steps.max(rec.light_steps);
@@ -825,75 +344,359 @@ fn collect_own_hourly_buckets(
     merged
 }
 
-/// Estimate sliding last-1h step throughput from hourly buckets (used for quota headroom).
-fn estimate_last_1h_steps(own_buckets: &HashMap<i64, HourlyBucket>, now_ts: f64) -> usize {
-    if own_buckets.is_empty() {
-        return 0;
-    }
-    let cur_h = (now_ts / 3600.0).floor() as i64;
-    let cur_s = own_buckets.get(&cur_h).map_or(0, |b| b.steps);
-    let prev_s = own_buckets.get(&(cur_h - 1)).map_or(0, |b| b.steps);
-    let elapsed_frac = ((now_ts - (cur_h as f64) * 3600.0) / 3600.0).clamp(0.0, 1.0);
-    let carry = ((prev_s as f64) * (1.0 - elapsed_frac)).round().max(0.0) as usize;
-    cur_s + carry
+#[derive(Debug, Clone, Copy)]
+struct DegEvent {
+    idx: usize,
+    load: f64,
+    v: f64,
+    w0: f64,
+    w: f64,
+    refuted: bool,
 }
 
-/// Compute six-layer adaptive 24h step protection limits with plain-Chinese explanations.
+#[derive(Debug, Clone, Default)]
+struct AccountAnalysis {
+    envelope: f64,
+    saturated_days: usize,
+    top_log_mean: f64,
+    throttle_b: f64,
+    throttle_u: Option<f64>,
+    max_recent_w: f64,
+    ignored: usize,
+    refuted: usize,
+}
+
+struct PassOut {
+    win_ln: Vec<f64>,
+    win_hard: Vec<u32>,
+    nu: Vec<f64>,
+}
+
+/// One chronological pass: assigns `w` (and `w0` on the first pass) and returns window validity.
+/// `E_minus` of an event only uses windows ending strictly before it, whose validity depends
+/// solely on earlier events, so a single forward sweep is causal and O(H).
+fn run_pass(
+    events: &mut [DegEvent],
+    lsum: &[f64],
+    x: &[f64],
+    prior_cap: f64,
+    apply_refuted: bool,
+) -> PassOut {
+    let n = lsum.len();
+    let mut ln_c = vec![0.0_f64; n];
+    let mut hard_c = vec![0u32; n];
+    let mut win_ln_arr = vec![0.0_f64; n];
+    let mut win_hard_arr = vec![0u32; n];
+    let mut nu = vec![1.0_f64; n];
+    let mut win_ln = 0.0_f64;
+    let mut win_hard = 0u32;
+    let mut run_max = 0.0_f64;
+    let mut k = 0usize;
+    for i in 0..n {
+        while k < events.len() && events[k].idx == i {
+            let denom = run_max.max(prior_cap).max(1.0);
+            let r = events[k].load / denom;
+            let mut w = sigmoid((r - EXO_CENTER) / EXO_SCALE) * events[k].v;
+            if apply_refuted && events[k].refuted {
+                w *= REFUTE_FACTOR;
+            }
+            let w = w.clamp(0.0, 1.0);
+            if !apply_refuted {
+                events[k].w0 = w;
+            }
+            events[k].w = w;
+            if w >= 1.0 - 1e-9 {
+                hard_c[i] += 1;
+            } else if w > 0.0 {
+                ln_c[i] += (1.0 - w).ln();
+            }
+            k += 1;
+        }
+        win_ln += ln_c[i];
+        win_hard += hard_c[i];
+        if i >= 24 {
+            win_ln -= ln_c[i - 24];
+            win_hard -= hard_c[i - 24];
+        }
+        let nu_i = if win_hard > 0 { 0.0 } else { win_ln.exp().min(1.0) };
+        win_ln_arr[i] = win_ln;
+        win_hard_arr[i] = win_hard;
+        nu[i] = nu_i;
+        if nu_i >= VALID_NU && x[i] > 0.0 && lsum[i] > run_max {
+            run_max = lsum[i];
+        }
+    }
+    PassOut {
+        win_ln: win_ln_arr,
+        win_hard: win_hard_arr,
+        nu,
+    }
+}
+
+/// Post-hoc refutation: strictly post-event healthy steps (excluding empty hours and pre-event load)
+/// reaching `L_e` within 48h.
+fn mark_refuted(events: &mut [DegEvent], pass: &PassOut, ps: &[f64], x: &[f64]) {
+    let n = x.len();
+    if n <= 1 {
+        return;
+    }
+    let last_settled = n - 2; // exclude unsettled current hour `cur_h` (n - 1)
+    for e in events.iter_mut() {
+        let i = e.idx;
+        if i >= last_settled {
+            e.refuted = false;
+            continue;
+        }
+        let end = (i + REFUTE_WINDOW_H).min(last_settled);
+        let mut refuted = false;
+        for j in (i + 1)..=end {
+            if x[j] <= 0.0 {
+                continue;
+            }
+            let mut wl = pass.win_ln[j];
+            let mut wh = pass.win_hard[j];
+            if j <= i + 23 {
+                if e.w0 >= 1.0 - 1e-9 {
+                    wh = wh.saturating_sub(1);
+                } else if e.w0 > 0.0 {
+                    wl -= (1.0 - e.w0).ln();
+                }
+            }
+            let nu_ex = if wh > 0 { 0.0 } else { wl.exp().min(1.0) };
+            let post_start = (i + 1).max((j + 1).saturating_sub(24));
+            let post_steps = ps[j + 1] - ps[post_start];
+            if nu_ex >= VALID_NU && post_steps >= e.load {
+                refuted = true;
+                break;
+            }
+        }
+        e.refuted = refuted;
+    }
+}
+
+fn analyze_account(
+    buckets: &HashMap<i64, HourlyBucket>,
+    now_ts: f64,
+    prior_cap: f64,
+) -> AccountAnalysis {
+    let mut out = AccountAnalysis::default();
+    if buckets.is_empty() {
+        return out;
+    }
+    let cur_h = (now_ts / 3600.0).floor() as i64;
+    let max_settled_h = ((now_ts - 86400.0) / 3600.0).floor() as i64 - 1;
+    let start_h = cur_h - HORIZON_H;
+    let n = (cur_h - start_h + 1) as usize;
+
+    let mut x = vec![0.0_f64; n];
+    let mut events: Vec<DegEvent> = Vec::new();
+    for (&hk, rec) in buckets {
+        if hk < start_h || hk > cur_h {
+            continue;
+        }
+        let idx = (hk - start_h) as usize;
+        x[idx] += rec.steps as f64;
+        if is_major_degradation_rec(rec) {
+            events.push(DegEvent {
+                idx,
+                load: rec.degraded_at.filter(|&v| v > 0).map_or(-1.0, |v| v as f64),
+                v: source_weight(rec),
+                w0: 0.0,
+                w: 0.0,
+                refuted: false,
+            });
+        }
+    }
+
+    let mut ps = vec![0.0_f64; n + 1];
+    for i in 0..n {
+        ps[i + 1] = ps[i] + x[i];
+    }
+    let lsum: Vec<f64> = (0..n).map(|i| ps[i + 1] - ps[(i + 1).saturating_sub(24)]).collect();
+
+    events.sort_by_key(|e| e.idx);
+    for e in events.iter_mut() {
+        if e.load <= 0.0 {
+            e.load = lsum[e.idx].max(1.0);
+        }
+    }
+    if !events.is_empty() {
+        let p0 = run_pass(&mut events, &lsum, &x, prior_cap, false);
+        mark_refuted(&mut events, &p0, &ps, &x);
+    }
+    let pass = run_pass(&mut events, &lsum, &x, prior_cap, true);
+
+    // Envelope over zero-overlap settled windows ending at active hours
+    let off = local_offset_sec(now_ts);
+    let min_end_h = max_settled_h - (ENVELOPE_WINDOW_ENDS_H - 1);
+    let mut day_peaks: HashMap<i64, f64> = HashMap::new();
+    let mut env = 0.0_f64;
+    for i in 0..n {
+        let h = start_h + i as i64;
+        if h > max_settled_h || h < min_end_h || x[i] <= 0.0 || pass.nu[i] < VALID_NU {
+            continue;
+        }
+        let l = lsum[i];
+        if l <= 0.0 {
+            continue;
+        }
+        let age_days = ((now_ts - ((h + 1) as f64) * 3600.0) / 86400.0).max(0.0);
+        let g = if age_days <= ENVELOPE_FLAT_DAYS {
+            1.0
+        } else {
+            0.5_f64.powf((age_days - ENVELOPE_FLAT_DAYS) / ENVELOPE_DECAY_HALF_DAYS)
+        };
+        let val = l * g;
+        if val > env {
+            env = val;
+        }
+        let day = ((h + 1) * 3600 - 1 + off).div_euclid(86400);
+        let slot = day_peaks.entry(day).or_insert(0.0);
+        if val > *slot {
+            *slot = val;
+        }
+    }
+    out.envelope = env;
+    if env > 0.0 {
+        let mut sat: Vec<f64> = day_peaks
+            .values()
+            .copied()
+            .filter(|&p| p >= SATURATED_RATIO * env)
+            .collect();
+        sat.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        out.saturated_days = sat.len();
+        let top_n = sat.len().min(3);
+        if top_n > 0 {
+            out.top_log_mean = sat[..top_n].iter().map(|v| v.ln()).sum::<f64>() / (top_n as f64);
+        }
+    }
+
+    // Throttle belief from recent confirmed events
+    let mut maxw_at = vec![0.0_f64; n];
+    for e in &events {
+        if e.w > maxw_at[e.idx] {
+            maxw_at[e.idx] = e.w;
+        }
+    }
+    let mut clean_suffix = vec![0u32; n + 1];
+    for j in (0..n).rev() {
+        let is_clean = j + 1 < n && x[j] > 0.0 && maxw_at[j] < IGNORE_W;
+        clean_suffix[j] = clean_suffix[j + 1] + u32::from(is_clean);
+    }
+    let lookback_h = cur_h - THROTTLE_LOOKBACK_H;
+    let mut prod = 1.0_f64;
+    for e in &events {
+        let h = start_h + e.idx as i64;
+        let refuted_meaningful = e.refuted && e.w0 >= IGNORE_W;
+        if refuted_meaningful {
+            out.refuted += 1;
+        } else if e.w < IGNORE_W {
+            out.ignored += 1;
+        }
+        if h < lookback_h {
+            continue;
+        }
+        let dt_h = ((now_ts - ((h + 1) as f64) * 3600.0) / 3600.0).max(0.0);
+        let clean = clean_suffix[e.idx + 1];
+        let eff_w = (e.w * 0.5_f64.powf(dt_h / THROTTLE_HALF_H) * CLEAN_HOUR_DECAY.powi(clean as i32))
+            .clamp(0.0, 1.0);
+        if eff_w > out.max_recent_w {
+            out.max_recent_w = eff_w;
+        }
+        if e.w < THROTTLE_W {
+            continue;
+        }
+        prod *= 1.0 - eff_w;
+        out.throttle_u = Some(out.throttle_u.map_or(e.load, |u| u.min(e.load)));
+    }
+    out.throttle_b = (1.0 - prod).clamp(0.0, 1.0);
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerStat {
+    z: f64,
+    n: f64,
+}
+
+/// Tier prior `(mu_k, tau_k)` in log space; the configured base alert is the hyper-prior (kappa0 = 1).
+fn tier_prior(base: f64, peers: &[PeerStat]) -> (f64, f64) {
+    let mut num = KAPPA0 * base.max(1.0).ln();
+    let mut den = KAPPA0;
+    for p in peers {
+        num += p.n * p.z;
+        den += p.n;
+    }
+    let mu = num / den;
+    let tau = if peers.len() >= 2 {
+        let sw: f64 = peers.iter().map(|p| p.n).sum();
+        let zbar = peers.iter().map(|p| p.n * p.z).sum::<f64>() / sw;
+        let var = peers.iter().map(|p| p.n * (p.z - zbar).powi(2)).sum::<f64>() / sw;
+        let nbar = sw / (peers.len() as f64);
+        (var - SIGMA_W * SIGMA_W / nbar).max(TAU_MIN * TAU_MIN).sqrt()
+    } else {
+        TAU_DEFAULT
+    };
+    (mu, tau)
+}
+
+/// Legacy entry point (no persisted anchor). Prefer [`compute_adaptive_steps_v3`].
 pub fn compute_adaptive_steps_v2(
     input: &AdaptiveStepsInput,
     all_buckets: &HashMap<String, HashMap<i64, HourlyBucket>>,
     account_tiers: &HashMap<String, String>,
 ) -> AdaptiveStepsResult {
+    compute_adaptive_steps_v3(input, all_buckets, account_tiers, None)
+}
+
+/// Compute the v3 adaptive 24h step protection line.
+///
+/// `prev_anchor = Some((anchor_alert, anchor_ts))` is the previously persisted
+/// `AdaptiveStepsResult::anchor_alert` of this account and the time it was computed.
+pub fn compute_adaptive_steps_v3(
+    input: &AdaptiveStepsInput,
+    all_buckets: &HashMap<String, HashMap<i64, HourlyBucket>>,
+    account_tiers: &HashMap<String, String>,
+    prev_anchor: Option<(usize, f64)>,
+) -> AdaptiveStepsResult {
+    let now_ts = input.now_ts;
     let b_alert = input.base_alert.max(50);
     let b_warn = input.base_warn.clamp(1, b_alert - 1);
     let warn_ratio = ((b_warn as f64) / (b_alert as f64)).clamp(0.50, 0.95);
-    let hl = HALF_LIFE_DAYS;
+    let self_low = label_key(&input.account_label);
 
-    let masked_self = mask_short_account(&input.account_label);
-    let self_low = if masked_self.is_empty() {
-        input.account_label.trim().to_ascii_lowercase()
-    } else {
-        masked_self.to_ascii_lowercase()
-    };
-
-    // Resolve tier (prefer explicit input.account_tier, fallback to account_tiers map)
-    let tier_source = if !normalize_tier_norm(&input.account_tier).is_empty() {
+    let mut tiers_by_low: HashMap<String, &'static str> = HashMap::new();
+    for (k, raw_t) in account_tiers {
+        let kl = label_key(k);
+        let nt = normalize_tier_norm(raw_t);
+        if !kl.is_empty() && !nt.is_empty() {
+            tiers_by_low.insert(kl, nt);
+        }
+    }
+    let tier_source: &str = if !normalize_tier_norm(&input.account_tier).is_empty() {
         input.account_tier.as_str()
     } else {
-        account_tiers
-            .iter()
-            .find(|(k, _)| {
-                let mk = mask_short_account(k);
-                let kl = if mk.is_empty() {
-                    k.trim().to_ascii_lowercase()
-                } else {
-                    mk.to_ascii_lowercase()
-                };
-                !self_low.is_empty() && kl == self_low
-            })
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("")
+        tiers_by_low.get(&self_low).copied().unwrap_or("")
     };
-
-    let (norm_tier, deg_min, tier_floor, tier_cap, low_load_min) =
-        resolve_tier_params(tier_source, b_alert);
+    let (norm_tier, tier_floor, base_cap, sanity_cap, deg_min) = tier_bounds(tier_source, b_alert);
     let tier_label = tier_display_label(norm_tier);
+    let eff_base = b_alert.min(base_cap);
+    let eff_base_f = eff_base as f64;
 
     let calc_warn = |alert_val: usize| -> usize {
         let raw = (((alert_val as f64) * warn_ratio) / 10.0).round() * 10.0;
         (raw.max(1.0) as usize).clamp(1, alert_val.saturating_sub(1).max(1))
     };
 
-    let own_hourly = collect_own_hourly_buckets(&input.account_label, all_buckets, deg_min);
+    let own_hourly = collect_own_hourly_buckets(&self_low, all_buckets, deg_min);
 
-    // 1. 24h raw & effective weighted steps (1:1 Python core/adaptive_steps.py:696 — bucket-based first, live fallback when empty)
-    let (total_24h_bucket, _gem_24h, _p3_24h) = sum_24h_pools(&own_hourly, input.now_ts);
-    let (_, bucket_weighted_24h) = compute_effective_weighted_steps(&own_hourly, input.now_ts, "all");
-    let live_weighted_24h = compute_live_input_weighted_steps(input);
+    // 1. 24h raw & effective weighted steps (bucket-based first, live fallback when empty)
+    let total_24h_bucket = sum_24h_total(&own_hourly, now_ts);
+    let (_, bucket_weighted_24h) = compute_effective_weighted_steps(&own_hourly, now_ts, "all");
     let effective_weighted_24h = if bucket_weighted_24h > 0 {
         bucket_weighted_24h
     } else if input.current_24h_steps > 0 {
-        live_weighted_24h
+        compute_live_input_weighted_steps(input)
     } else {
         0
     };
@@ -903,245 +706,139 @@ pub fn compute_adaptive_steps_v2(
         total_24h_bucket
     };
 
-    // 2. All-account time-decayed history & recovery window
-    let own_rec = compute_account_time_decayed_records(&own_hourly, input.now_ts, "all", hl, deg_min);
-    let settled_day_count = own_rec.settled_day_count;
-    let has_unsettled_major_deg = own_rec.has_unsettled_major_deg;
-    let mut recov_steps = own_rec.recov_steps;
-    let mut recov_hours = own_rec.recov_hours;
-    let mut bridge_steps = own_rec.bridge_steps;
-    let mut bridge_hours = own_rec.bridge_hours;
-    let mut bridge_has_unsettled = own_rec.bridge_has_unsettled;
-
-    // Safety iron rule: active degradation strictly locks out recovery refutation and bridge relaxation
     let live_grade_deg = matches!(input.live_grade.as_str(), "T1" | "T2" | "T3");
     let live_is_degraded = input.current_24h_has_degradation || live_grade_deg;
-    if live_is_degraded {
-        recov_steps = 0;
-        recov_hours = 0;
-        bridge_steps = 0;
-        bridge_hours = 0;
-        bridge_has_unsettled = false;
-    }
 
-    let (own_est, w_own, hist_safe_peak, mut latest_high_deg_steps, latest_deg_date) =
-        evaluate_account_history(
-            &own_rec.daily_peaks,
-            b_alert,
-            deg_min,
-            tier_floor,
-            low_load_min,
-            norm_tier,
-        );
-    let latest_high_deg_age_days = if latest_high_deg_steps.is_some() && !latest_deg_date.is_empty()
-    {
-        own_rec
-            .daily_peaks
-            .iter()
-            .find(|r| r.date == latest_deg_date)
-            .map(|r| r.age_days)
-    } else {
-        None
-    };
+    // 2. Own censored envelope, exogeneity-weighted events and throttle belief
+    let own = analyze_account(&own_hourly, now_ts, eff_base_f);
 
-    let eff_base_alert = b_alert.min(tier_cap);
-    let eff_cap = if w_own < 1.2 && !norm_tier.is_empty() {
-        tier_cap.min(4200)
-    } else {
-        tier_cap
-    };
-
-    // Expire settled high-load degradation (>7 days old) BEFORE merging unsettled degradations
-    if let (Some(hd), Some(age_d)) = (latest_high_deg_steps, latest_high_deg_age_days) {
-        if hd >= eff_base_alert && age_d > 7.0 {
-            latest_high_deg_steps = None;
-        }
-    }
-
-    // Merge unsettled high-load account-wide degradation (>= deg_min)
-    let mut unsettled_high_deg: Option<usize> = None;
-    for &(_uhk, u_at) in &own_rec.unsettled_major_degs {
-        if let Some(u) = u_at {
-            if u >= deg_min {
-                unsettled_high_deg = pick_preferred_deg_at(unsettled_high_deg, Some(u), deg_min);
+    // 3. Same-tier peers (strict tier isolation; one stat per label, the largest envelope wins)
+    let mut peers: Vec<PeerStat> = Vec::new();
+    if matches!(norm_tier, "ultra" | "pro" | "free") {
+        let mut best_by_label: HashMap<String, PeerStat> = HashMap::new();
+        for (p_acct, p_buckets) in all_buckets {
+            let pl = label_key(p_acct);
+            if pl.is_empty() || pl == self_low || p_buckets.is_empty() {
+                continue;
+            }
+            if tiers_by_low.get(&pl).copied() != Some(norm_tier) {
+                continue;
+            }
+            let pa = analyze_account(p_buckets, now_ts, eff_base_f);
+            if pa.envelope <= 0.0 {
+                continue;
+            }
+            let stat = PeerStat {
+                z: pa.envelope.ln(),
+                n: (pa.saturated_days.max(1)) as f64,
+            };
+            match best_by_label.get(&pl) {
+                Some(prev) if prev.z >= stat.z => {}
+                _ => {
+                    best_by_label.insert(pl, stat);
+                }
             }
         }
+        peers = best_by_label.into_values().collect();
+        peers.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
     }
+    let (mu_k, tau_k) = tier_prior(eff_base_f, &peers);
 
-    let mut active_deg_steps = latest_high_deg_steps;
-    let mut refute_deg_steps = latest_high_deg_steps;
-    if let Some(uhd) = unsettled_high_deg {
-        match active_deg_steps {
-            None => {
-                active_deg_steps = Some(uhd);
-                refute_deg_steps = Some(uhd);
-            }
-            Some(prev_ad) => {
-                active_deg_steps = Some(prev_ad.min(uhd));
-                refute_deg_steps = Some(refute_deg_steps.unwrap_or(prev_ad).max(uhd));
-            }
-        }
-    }
-
-    // 3. Hard tightening (< eff_base_alert) or smooth high-load fallback cap (>= eff_base_alert)
-    let mut eff_alert = eff_base_alert;
-    let mut mode = "default".to_string();
-    let mut tightening_lifted = false;
-    let mut high_deg_capped = false;
-    let mut high_deg_lifted = false;
-    let mut high_deg_ref_steps = 0usize;
-    let mut used_bridge = false;
-    let mut used_peer_cold = false;
-    let mut used_peer_blend = false;
-    let mut peer_prior_peak = 0usize;
+    // 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope
+    let mut basis: &'static str = "default";
     let mut peer_weight_pct = 0i32;
-
-    let mut has_active_tightening = false;
-    let mut tight_alert = eff_base_alert;
-    if let Some(ad) = active_deg_steps {
-        if ad < eff_base_alert {
-            let tight_raw = ((((ad as f64) * 0.85) / 50.0).floor() * 50.0).max(0.0) as usize;
-            tight_alert = tight_raw.min(eff_base_alert).max(tier_floor);
-            has_active_tightening = tight_alert < eff_base_alert;
+    let peer_prior_peak = if peers.is_empty() {
+        0
+    } else {
+        mu_k.exp().round().max(0.0) as usize
+    };
+    let mut c_hat = eff_base_f;
+    if own.envelope > 0.0 && own.saturated_days > 0 {
+        let prec_own = (own.saturated_days as f64) / (SIGMA_W * SIGMA_W);
+        let prec_pr = 1.0 / (tau_k * tau_k);
+        let theta = (prec_own * own.top_log_mean + prec_pr * mu_k) / (prec_own + prec_pr);
+        let eb = theta.exp();
+        if !peers.is_empty() {
+            peer_weight_pct = ((prec_pr / (prec_own + prec_pr)) * 100.0).round() as i32;
+        }
+        c_hat = own.envelope.max(eb).max(eff_base_f);
+        if c_hat > eff_base_f + 0.5 {
+            basis = if eb > own.envelope * 1.0001 { "peer_lift" } else { "envelope" };
+        }
+    } else if !peers.is_empty() {
+        let cold = (mu_k - tau_k).exp();
+        peer_weight_pct = 100;
+        c_hat = cold.max(eff_base_f);
+        if c_hat > eff_base_f + 0.5 {
+            basis = "cold_prior";
         }
     }
 
-    if has_active_tightening {
-        let refute_base = refute_deg_steps.or(active_deg_steps).unwrap_or(0);
-        let refute_th = eff_base_alert.max(refute_base.saturating_mul(2));
-        if !live_is_degraded && recov_hours >= 3 && recov_steps >= refute_th {
-            tightening_lifted = true;
-            has_active_tightening = false;
-            mode = "default".to_string();
-            eff_alert = eff_base_alert;
-        } else {
-            mode = "adaptive_down".to_string();
-            eff_alert = tight_alert;
-        }
-    } else if let Some(ad) = active_deg_steps {
-        let refute_high_base = refute_deg_steps.unwrap_or(ad);
-        let refute_high_th = if has_unsettled_major_deg {
-            eff_base_alert.max(((refute_high_base as f64) * 1.15).ceil() as usize)
-        } else {
-            eff_base_alert.max(refute_high_base)
-        };
-        if !live_is_degraded && recov_hours >= 3 && recov_steps >= refute_high_th {
-            high_deg_lifted = true;
-            active_deg_steps = None;
-        } else {
-            high_deg_capped = true;
-            high_deg_ref_steps = ad;
-            let high_deg_raw = ((((ad as f64) * 0.85) / 50.0).floor() * 50.0).max(0.0) as usize;
-            let high_deg_cap = high_deg_raw.min(eff_cap).max(eff_base_alert);
-            let target_hd = if ad >= eff_base_alert && w_own > 0.0 && own_est > (eff_base_alert as f64) {
-                let own_ceil_hd = (((own_est * 1.15) / 100.0).ceil() * 100.0) as usize;
-                eff_cap.min(own_ceil_hd.max(eff_base_alert)).min(high_deg_cap)
-            } else {
-                eff_base_alert
-            };
-            eff_alert = eff_base_alert.max(target_hd);
-            mode = if eff_alert > eff_base_alert {
-                "adaptive_up".to_string()
-            } else {
-                "default".to_string()
-            };
-        }
-    }
-
-    // 4. Same-tier peer weak prior & own time-decayed capacity calibration
-    let can_use_peer = matches!(norm_tier, "ultra" | "pro" | "free")
-        && !has_active_tightening
-        && !tightening_lifted
-        && !high_deg_capped
-        && active_deg_steps.is_none()
-        && !has_unsettled_major_deg
-        && !live_is_degraded;
-    let mut peer_est = 0.0_f64;
-    let mut w_peer = 0.0_f64;
-    if can_use_peer {
-        peer_est = compute_same_tier_peer_prior(
-            norm_tier,
-            &self_low,
-            all_buckets,
-            account_tiers,
-            input.now_ts,
-            eff_base_alert,
-            deg_min,
-            tier_floor,
-            low_load_min,
-            hl,
-        );
-        if peer_est > 0.0 {
-            peer_prior_peak = peer_est.round().max(0.0) as usize;
-            w_peer = 0.25 / (1.0 + (w_own / 0.8));
-            peer_weight_pct = (w_peer * 100.0).round() as i32;
-        }
-    }
-
-    if !has_active_tightening
-        && !tightening_lifted
-        && active_deg_steps.is_none()
-        && eff_cap > eff_base_alert
-    {
-        if w_own > 0.0 {
-            let own_ceil = eff_base_alert.max((((own_est * 1.15) / 100.0).ceil() * 100.0) as usize);
-            if peer_est > 0.0 && w_peer > 0.0 {
-                let blended = own_est * (1.0 - w_peer) + peer_est * w_peer;
-                let mut raw_target = (((blended * 1.15) / 100.0).ceil() * 100.0) as usize;
-                // Hard anti-inflation guard: peer prior NEVER pushes alert above own_ceil
-                raw_target = raw_target.min(own_ceil);
-                if raw_target > eff_base_alert {
-                    eff_alert = eff_cap.min(eff_base_alert.max(raw_target));
-                    if eff_alert > eff_base_alert {
-                        mode = "adaptive_up".to_string();
-                        used_peer_blend = true;
-                    }
-                }
-            } else if own_est > (eff_base_alert as f64) {
-                let raw_target = (((own_est * 1.15) / 100.0).ceil() * 100.0) as usize;
-                eff_alert = eff_cap.min(eff_base_alert.max(raw_target));
-                if eff_alert > eff_base_alert {
-                    mode = "adaptive_up".to_string();
-                }
-            }
-        } else if peer_est > 0.0 && w_peer > 0.0 {
-            let prior_base = (eff_base_alert as f64) * (1.0 - w_peer) + peer_est * w_peer;
-            let cold_target = ((prior_base / 100.0).round() * 100.0).max(0.0) as usize;
-            if cold_target > eff_base_alert {
-                eff_alert = eff_cap.min(cold_target);
-                if eff_alert > eff_base_alert {
-                    mode = "adaptive_up".to_string();
-                    used_peer_cold = true;
-                }
+    // 5. Confirmed throttle belief (geometric blend toward 0.9 * U)
+    let mut c_star = c_hat;
+    let mut throttled = false;
+    let mut throttle_ref = 0usize;
+    if own.throttle_b > 1e-6 {
+        if let Some(u) = own.throttle_u {
+            let target = c_hat.min(THROTTLE_TARGET_RATIO * u).max(1.0);
+            c_star = ((1.0 - own.throttle_b) * c_hat.ln() + own.throttle_b * target.ln()).exp();
+            if c_star < c_hat - 0.5 {
+                throttled = true;
+                throttle_ref = u.round().max(0.0) as usize;
+                basis = "throttled";
             }
         }
     }
 
-    // 5. Cross-midnight conservative smooth bridge
-    let not_brand_new = settled_day_count >= 1 || tightening_lifted;
-    if !live_is_degraded
-        && mode != "adaptive_down"
-        && !has_active_tightening
-        && !high_deg_capped
-        && not_brand_new
-        && bridge_has_unsettled
-        && bridge_hours >= 6
-        && bridge_steps > eff_alert
+    let headroom = if !throttled
+        && own.throttle_b < 0.05
+        && c_hat > eff_base_f + 0.5
+        && own.saturated_days >= MATURE_DAYS
     {
-        let maturity = (((bridge_hours as f64) - 3.0) / 18.0).clamp(0.0, 0.70);
-        let bridge_raw = ((((bridge_steps as f64) * maturity) / 100.0).ceil() * 100.0) as usize;
-        let bridge_val = eff_cap.min(bridge_raw);
-        if bridge_val > eff_alert {
-            eff_alert = bridge_val;
-            mode = "adaptive_up".to_string();
-            used_bridge = true;
+        HEADROOM_MATURE
+    } else {
+        1.0
+    };
+    let raw_alert = c_star * headroom;
+    let mut eff_alert = if raw_alert > eff_base_f + 0.5 {
+        ceil100(raw_alert)
+    } else if raw_alert < eff_base_f - 0.5 {
+        floor50(raw_alert)
+    } else {
+        eff_base
+    };
+    eff_alert = eff_alert.clamp(tier_floor.min(sanity_cap), sanity_cap);
+
+    // 6. Asymmetric anti-drop limit & live-degradation freeze against the persisted anchor
+    let mut rate_limited_hold = false;
+    let mut live_hold = false;
+    if let Some((p, p_ts)) = prev_anchor {
+        if p > 0 {
+            let dd = if p_ts.is_finite() && p_ts > 0.0 {
+                ((now_ts - p_ts) / 86400.0).max(0.0)
+            } else {
+                0.0
+            };
+            let floor_v = floor50((p as f64) * DAILY_DROP_RATIO.powf(dd)).min(sanity_cap);
+            if own.max_recent_w < STRONG_W && eff_alert <= floor_v && eff_alert < p {
+                if eff_alert < floor_v {
+                    eff_alert = floor_v;
+                }
+                rate_limited_hold = true;
+            }
+            if live_is_degraded && eff_alert > p {
+                eff_alert = p;
+                live_hold = true;
+                rate_limited_hold = false;
+            }
         }
     }
+    let anchor_alert = eff_alert;
 
-    // 6. 5h / weekly quota headroom estimation, low-quota tightening & ample-quota soft reminder
+    // 7. 5h / weekly quota headroom estimation, low-quota tightening & ample-quota soft reminder
     let last_1h_steps = input
         .last_1h_steps
-        .unwrap_or_else(|| estimate_last_1h_steps(&own_hourly, input.now_ts));
+        .unwrap_or_else(|| estimate_last_1h_steps(&own_hourly, now_ts));
     let mut quota_headroom: Option<usize> = None;
     let mut headroom_capped_by_weekly = false;
     let mut steps_per_pct_5h: Option<f64> = None;
@@ -1213,20 +910,22 @@ pub fn compute_adaptive_steps_v2(
             }
         }
         let eff_buf = tight_cands.into_iter().min().unwrap_or(50).max(50);
-        let pre_alert = eff_alert;
         let candidate_alert = tier_floor.max(eff_live_24h.saturating_add(eff_buf));
-        let new_alert = pre_alert.min(candidate_alert);
-        if new_alert < pre_alert {
-            eff_alert = new_alert;
+        if candidate_alert < eff_alert {
+            eff_alert = candidate_alert;
             low_quota_tightened = true;
-            if eff_alert < eff_base_alert {
-                mode = "adaptive_down".to_string();
-            } else if eff_alert == eff_base_alert && mode == "adaptive_up" {
-                mode = "default".to_string();
-            }
+            basis = "quota_tight";
         }
     }
 
+    let mode = if eff_alert > eff_base {
+        "adaptive_up"
+    } else if eff_alert < eff_base {
+        "adaptive_down"
+    } else {
+        "default"
+    }
+    .to_string();
     let eff_warn = calc_warn(eff_alert);
 
     let live_grade_is_t0 = input.live_grade.is_empty() || input.live_grade == "T0";
@@ -1234,9 +933,8 @@ pub fn compute_adaptive_steps_v2(
         && !live_is_degraded
         && !input.will_exhaust_before_reset
         && !low_quota_tightened
-        && !has_active_tightening
-        && !high_deg_capped
-        && !has_unsettled_major_deg
+        && !throttled
+        && own.max_recent_w < THROTTLE_W
         && input
             .five_hour_pct
             .map_or(false, |v| v.is_finite() && v >= 50.0)
@@ -1245,53 +943,43 @@ pub fn compute_adaptive_steps_v2(
             .map_or(true, |v| v.is_finite() && v >= 50.0)
         && eff_live_24h >= eff_alert;
 
-    // 7. Plain-Chinese note & detail_lines (zero math jargon, 1:1 with core/adaptive_steps.py)
+    // 8. Plain-Chinese note & detail lines (zero math jargon, 1:1 with core/adaptive_steps.py)
     let tier_text = if tier_label.is_empty() {
         "同档位"
     } else {
         tier_label
     };
-    let relax_tail = if eff_cap > eff_base_alert {
-        "，连续稳跑后会自动放宽"
-    } else {
-        ""
-    };
+    let env_steps = own.envelope.round().max(0.0) as usize;
     let note = if low_quota_tightened {
         "当前 5 小时或本周余量偏低，已主动收紧提醒线保护额度".to_string()
-    } else if high_deg_capped {
-        if eff_alert > eff_base_alert {
-            format!("近期在 {high_deg_ref_steps} 步遇异常，保护线已回落保护至 {eff_alert} 步{relax_tail}")
-        } else {
-            format!("近期在 {high_deg_ref_steps} 步遇异常，保护线暂守默认 {eff_base_alert} 步{relax_tail}")
-        }
-    } else if mode == "adaptive_down" {
-        format!("近期曾出现限流/掉缓存，保护线已自动收紧至 {eff_alert} 步，连续稳跑后会自动放宽")
-    } else if tightening_lifted && mode == "default" {
-        format!("近期已连续健康跑过 {recov_steps} 步，已解除历史旧收紧，恢复默认保护线")
-    } else if high_deg_lifted && mode == "default" {
-        format!("近期已连续健康跑过 {recov_steps} 步，已解除高位异常保护，恢复默认保护线")
-    } else if mode == "adaptive_up" {
-        if used_bridge {
-            format!("近期已连续稳跑 {bridge_hours} 小时（共 {bridge_steps} 步），保护线已平滑放宽至 {eff_alert} 步")
-        } else if used_peer_cold {
-            format!("本号记录尚少，暂按同为 {tier_text} 账号近期表现（{peer_weight_pct}% 参考）温和起步")
-        } else if used_peer_blend {
-            format!("结合本号近期表现与同为 {tier_text} 账号的参考（占 {peer_weight_pct}%）自动调整")
-        } else {
-            format!("按近期稳跑记录（约 {hist_safe_peak} 步）自动放宽，越近的日子权重越高")
-        }
+    } else if live_hold {
+        format!("当前状态异常，保护线暂不放宽，保持 {eff_alert} 步，恢复健康后继续自动校准")
+    } else if throttled {
+        format!("近期在约 {throttle_ref} 步出现经核实的限流，保护线已收紧至 {eff_alert} 步，健康稳跑后会逐步恢复")
+    } else if rate_limited_hold {
+        format!("保护线每天最多回落 15%，当前平稳保持在 {eff_alert} 步")
     } else {
-        "初始建议值，积累近期稳跑记录后会自动校准".to_string()
+        match basis {
+            "envelope" => format!("本号近 14 天已验证可稳跑约 {env_steps} 步，保护线按实测放宽至 {eff_alert} 步"),
+            "peer_lift" => format!(
+                "本号已验证约 {env_steps} 步，结合同为 {tier_text} 账号的实测托高至 {eff_alert} 步"
+            ),
+            "cold_prior" => format!("本号记录尚少，参考同为 {tier_text} 账号的实测起步 {eff_alert} 步"),
+            _ => "初始建议值，积累稳跑记录后会自动校准".to_string(),
+        }
     };
 
     let mut detail_lines = vec![note.clone()];
-    if low_quota_tightened && high_deg_capped && high_deg_ref_steps > 0 {
-        detail_lines.push(format!("近期在 {high_deg_ref_steps} 步遇异常，当前同步回落保护"));
-    }
-    if peer_prior_peak > 0 && peer_weight_pct > 0 && !used_peer_cold {
+    if peer_prior_peak > 0 && peer_weight_pct > 0 {
         detail_lines.push(format!(
-            "同为 {tier_text} 账号近期稳跑约 {peer_prior_peak} 步（当前参考占比 {peer_weight_pct}%）"
+            "同为 {tier_text} 账号实测参考约 {peer_prior_peak} 步（参考占比 {peer_weight_pct}%）"
         ));
+    }
+    if own.ignored > 0 {
+        detail_lines.push(format!("已自动忽略 {} 次与负载无关的偶发异常记录", own.ignored));
+    }
+    if own.refuted > 0 {
+        detail_lines.push(format!("另有 {} 次旧异常已被之后的健康高负载证伪", own.refuted));
     }
     let eff_cmp_denom = if total_24h_bucket > 0 {
         total_24h_bucket
@@ -1308,9 +996,7 @@ pub fn compute_adaptive_steps_v2(
     }
     if let Some(qh) = quota_headroom {
         if headroom_capped_by_weekly {
-            detail_lines.push(format!(
-                "受本周余量封顶，按当前消耗速度预计还可跑约 {qh} 步"
-            ));
+            detail_lines.push(format!("受本周余量封顶，按当前消耗速度预计还可跑约 {qh} 步"));
         } else if let (Some(wk), Some(fh)) = (input.weekly_pct, input.five_hour_pct) {
             if wk.is_finite() && fh.is_finite() && wk + 1.0 < fh {
                 detail_lines.push(format!(
@@ -1334,16 +1020,23 @@ pub fn compute_adaptive_steps_v2(
         base_alert: b_alert,
         mode,
         note,
-        hist_safe_peak,
+        hist_safe_peak: env_steps,
         peer_prior_peak,
         peer_weight_pct,
         effective_weighted_24h,
         quota_headroom,
         soft_over_limit,
         low_quota_tightened,
-        high_deg_capped,
-        high_deg_ref_steps,
+        high_deg_capped: throttled,
+        high_deg_ref_steps: throttle_ref,
         detail_lines,
+        capacity_envelope: env_steps,
+        adaptive_basis: basis.to_string(),
+        throttle_belief_pct: (own.throttle_b * 100.0).round() as i32,
+        anchor_alert,
+        ignored_deg_events: own.ignored,
+        refuted_deg_events: own.refuted,
+        rate_limited_hold,
     }
 }
 
@@ -1351,172 +1044,256 @@ pub fn compute_adaptive_steps_v2(
 mod tests {
     use super::*;
 
-    #[test]
-    fn zero_overlap_settled_window_excludes_live_24h() {
-        let now_ts: f64 = 1_760_000_000.0;
-        let cur_h = (now_ts / 3600.0).floor() as i64;
-        // Put 2500 steps purely inside the unsettled live 24h window -> must NOT chase Day 1 adaptive_up
-        let mut own = HashMap::new();
-        own.insert(
-            cur_h - 2,
-            HourlyBucket {
-                steps: 2500,
-                ..Default::default()
-            },
-        );
-        let mut all = HashMap::new();
-        all.insert("al***3".to_string(), own);
-        let mut tiers = HashMap::new();
-        tiers.insert("al***3".to_string(), "ultra".to_string());
+    const NOW: f64 = 1_760_000_000.0;
 
-        let input = AdaptiveStepsInput {
-            account_label: "al***3".to_string(),
-            account_tier: "ultra".to_string(),
+    fn cur_h() -> i64 {
+        (NOW / 3600.0).floor() as i64
+    }
+
+    fn max_settled_h() -> i64 {
+        ((NOW - 86400.0) / 3600.0).floor() as i64 - 1
+    }
+
+    fn steps(n: usize) -> HourlyBucket {
+        HourlyBucket {
+            steps: n,
+            ..Default::default()
+        }
+    }
+
+    fn deg(n: usize, kind: &str, at: Option<usize>) -> HourlyBucket {
+        HourlyBucket {
+            steps: n,
+            degraded: true,
+            degraded_at: at,
+            deg_kind: kind.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn input_for(label: &str, tier: &str) -> AdaptiveStepsInput {
+        AdaptiveStepsInput {
+            account_label: label.to_string(),
+            account_tier: tier.to_string(),
             base_warn: 960,
             base_alert: 1200,
-            current_24h_steps: 2500,
             quota_family: "gemini".to_string(),
-            now_ts,
+            now_ts: NOW,
             ..Default::default()
-        };
-        let res = compute_adaptive_steps_v2(&input, &all, &tiers);
+        }
+    }
+
+    /// Seven 1000-step hours plus one 1300-step hour inside one settled day: envelope 8300.
+    fn envelope_8300(own: &mut HashMap<i64, HourlyBucket>) {
+        let ms = max_settled_h();
+        for k in 0..7 {
+            own.insert(ms - 10 + k, steps(1000));
+        }
+        own.insert(ms - 3, steps(1300));
+    }
+
+    fn single(label: &str, own: HashMap<i64, HourlyBucket>) -> HashMap<String, HashMap<i64, HourlyBucket>> {
+        let mut all = HashMap::new();
+        all.insert(label.to_string(), own);
+        all
+    }
+
+    #[test]
+    fn cold_start_without_history_or_peers_keeps_base_alert() {
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &HashMap::new(), &HashMap::new(), None);
+        assert_eq!(res.alert_limit, 1200);
+        assert_eq!(res.mode, "default");
+        assert_eq!(res.adaptive_basis, "default");
+    }
+
+    #[test]
+    fn zero_overlap_settled_window_excludes_live_24h() {
+        let mut own = HashMap::new();
+        own.insert(cur_h() - 2, steps(2500));
+        let mut input = input_for("al***3", "ultra");
+        input.current_24h_steps = 2500;
+        let res = compute_adaptive_steps_v2(&input, &single("al***3", own), &HashMap::new());
         assert_eq!(res.mode, "default");
         assert_eq!(res.alert_limit, 1200);
         assert_eq!(res.hist_safe_peak, 0);
     }
 
     #[test]
-    fn half_life_decay_weights_recent_days_higher_than_old_days() {
-        let now_ts: f64 = 1_760_000_000.0;
-        let max_settled_h = ((now_ts - 86400.0) / 3600.0).floor() as i64 - 1;
+    fn envelope_learns_real_capacity_without_4200_cap() {
         let mut own = HashMap::new();
-        // Recent settled day (~2 days old): 1600 steps
-        own.insert(
-            max_settled_h - 12,
-            HourlyBucket {
-                steps: 1600,
-                ..Default::default()
-            },
-        );
-        // Old settled day (~9 days old, ~2 half-lives older): 3200 steps
-        own.insert(
-            max_settled_h - 24 * 7 - 12,
-            HourlyBucket {
-                steps: 3200,
-                ..Default::default()
-            },
-        );
-
-        let mut all = HashMap::new();
-        all.insert("al***3".to_string(), own);
-        let mut tiers = HashMap::new();
-        tiers.insert("al***3".to_string(), "ultra".to_string());
-
-        let input = AdaptiveStepsInput {
-            account_label: "al***3".to_string(),
-            account_tier: "ultra".to_string(),
-            base_warn: 960,
-            base_alert: 1200,
-            now_ts,
-            ..Default::default()
-        };
-        let res = compute_adaptive_steps_v2(&input, &all, &tiers);
+        envelope_8300(&mut own);
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        assert_eq!(res.capacity_envelope, 8300);
+        assert_eq!(res.alert_limit, 8300);
         assert_eq!(res.mode, "adaptive_up");
-        // Weighted average of 1600 (weight ~1.0) and 3200 (weight ~0.25) -> ~1920, much closer to 1600 than 2400
-        assert!(res.hist_safe_peak > 1650 && res.hist_safe_peak < 2200, "peak={}", res.hist_safe_peak);
-        assert!(res.alert_limit >= 2200);
+        assert_eq!(res.adaptive_basis, "envelope");
     }
 
     #[test]
-    fn light_discount_and_cold_input_weighting_and_low_quota_tightening() {
-        let now_ts: f64 = 1_760_000_000.0;
-        let cur_h = (now_ts / 3600.0).floor() as i64;
+    fn older_peak_decays_gently_instead_of_collapsing() {
+        let ms = max_settled_h();
+        let mut own = HashMap::new();
+        own.insert(ms - 12, steps(1600));
+        own.insert(ms - 24 * 7 - 12, steps(3200));
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        // 3200 aged ~8.5 days -> 3200 * 0.5^(1.54/7) ~= 2748 -> ceil100 = 2800
+        assert_eq!(res.alert_limit, 2800);
+        assert_eq!(res.adaptive_basis, "envelope");
+    }
+
+    #[test]
+    fn legacy_low_load_fake_t2_is_ignored_and_never_tightens() {
+        let mut own = HashMap::new();
+        envelope_8300(&mut own);
+        own.insert(max_settled_h() - 2, deg(5, "t2", Some(65)));
+        own.insert(cur_h() - 3, deg(5, "t2", Some(40)));
+        let res = compute_adaptive_steps_v3(&input_for("da***3", "ultra"), &single("da***3", own), &HashMap::new(), None);
+        assert_eq!(res.ignored_deg_events, 2);
+        assert_eq!(res.alert_limit, 8400); // envelope 8305 -> ceil100
+        assert_eq!(res.adaptive_basis, "envelope");
+        assert!(!res.high_deg_capped);
+    }
+
+    #[test]
+    fn t1_single_does_not_tighten_and_low_usage_keeps_base() {
         let mut own = HashMap::new();
         own.insert(
-            cur_h,
-            HourlyBucket {
-                steps: 200,
-                light_steps: 100, // 0.75x => 200 - 25 = 175
-                third_party_steps: 0,
-                uncached_k: 15_000, // avg 75K/step => mult = 1.0 + (75-25)/50 = 2.0x => 350
-                ..Default::default()
-            },
-        );
-        let mut all = HashMap::new();
-        all.insert("al***3".to_string(), own);
-        let tiers = HashMap::new();
-
-        let input = AdaptiveStepsInput {
-            account_label: "al***3".to_string(),
-            account_tier: "ultra".to_string(),
-            base_warn: 960,
-            base_alert: 1200,
-            current_24h_steps: 700,
-            five_hour_pct: Some(10.0), // <= 15% triggers low quota tightening
-            now_ts,
-            ..Default::default()
-        };
-        let res = compute_adaptive_steps_v2(&input, &all, &tiers);
-        assert_eq!(res.effective_weighted_24h, 350);
-        assert!(res.low_quota_tightened);
-        assert!(res.alert_limit < 1200);
-        assert_eq!(res.mode, "adaptive_down");
-    }
-
-    #[test]
-    fn high_deg_caps_relaxed_limit_and_t1_single_does_not_tighten() {
-        let now_ts: f64 = 1_760_000_000.0;
-        let max_settled_h = ((now_ts - 86400.0) / 3600.0).floor() as i64 - 1;
-
-        // 1. t1_single must NOT trigger tightening
-        let mut own_single = HashMap::new();
-        own_single.insert(
-            max_settled_h - 4,
+            max_settled_h() - 4,
             HourlyBucket {
                 steps: 600,
-                degraded: false,
                 deg_kind: "t1_single".to_string(),
                 ..Default::default()
             },
         );
-        let mut all1 = HashMap::new();
-        all1.insert("al***3".to_string(), own_single);
-        let input = AdaptiveStepsInput {
-            account_label: "al***3".to_string(),
-            account_tier: "ultra".to_string(),
-            base_warn: 960,
-            base_alert: 1200,
-            now_ts,
-            ..Default::default()
-        };
-        let res1 = compute_adaptive_steps_v2(&input, &all1, &HashMap::new());
-        assert_eq!(res1.mode, "default");
-        assert_eq!(res1.alert_limit, 1200);
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        assert_eq!(res.mode, "default");
+        assert_eq!(res.alert_limit, 1200);
+    }
 
-        // 2. High-load degradation at 2000 steps caps high historical peak (3000) to floor(2000*0.85/50)*50 = 1700
-        let mut own_hd = HashMap::new();
-        own_hd.insert(
-            max_settled_h - 60,
+    #[test]
+    fn confirmed_high_load_throttle_tightens_then_recovers_with_clean_hours() {
+        let mut own = HashMap::new();
+        envelope_8300(&mut own);
+        // Legacy t3 (v=0.8) at 7000 steps vs envelope 8300 -> r=0.843, w~=0.61
+        own.insert(cur_h() - 5, deg(10, "t3", Some(7000)));
+        let res1 = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own.clone()), &HashMap::new(), None);
+        assert_eq!(res1.adaptive_basis, "throttled");
+        assert!(res1.high_deg_capped);
+        assert_eq!(res1.high_deg_ref_steps, 7000);
+        assert!(res1.alert_limit >= 7000 && res1.alert_limit <= 7400, "a1={}", res1.alert_limit);
+
+        for k in 1..=4 {
+            own.insert(cur_h() - 5 + k, steps(100));
+        }
+        let res2 = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        assert!(res2.alert_limit > res1.alert_limit, "a1={} a2={}", res1.alert_limit, res2.alert_limit);
+        assert!(res2.alert_limit >= 7500, "a2={}", res2.alert_limit);
+    }
+
+    #[test]
+    fn later_healthy_higher_load_refutes_old_degradation() {
+        let ms = max_settled_h();
+        let e = ms - 100;
+        let mut own = HashMap::new();
+        own.insert(e, deg(10, "t3", Some(3000)));
+        for k in 1..=8 {
+            own.insert(e + k, steps(1000));
+        }
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        assert_eq!(res.refuted_deg_events, 1);
+        assert!(res.alert_limit >= 8000, "a={}", res.alert_limit);
+        assert!(!res.high_deg_capped);
+    }
+
+    #[test]
+    fn peers_lift_cold_start_only_within_same_tier() {
+        let ms = max_settled_h();
+        let mut peer = HashMap::new();
+        for k in 0..8 {
+            peer.insert(ms - 10 + k, steps(1500));
+        }
+        let mut all = HashMap::new();
+        all.insert("pe***2".to_string(), peer);
+        let mut tiers = HashMap::new();
+        tiers.insert("pe***2".to_string(), "ultra".to_string());
+        tiers.insert("se***1".to_string(), "ultra".to_string());
+
+        let res_u = compute_adaptive_steps_v3(&input_for("se***1", "ultra"), &all, &tiers, None);
+        assert_eq!(res_u.adaptive_basis, "cold_prior");
+        assert!(res_u.alert_limit > 1200 && res_u.alert_limit < 12_000, "a={}", res_u.alert_limit);
+
+        tiers.insert("se***1".to_string(), "pro".to_string());
+        let res_p = compute_adaptive_steps_v3(&input_for("se***1", "pro"), &all, &tiers, None);
+        assert_eq!(res_p.alert_limit, 1200);
+        assert_eq!(res_p.adaptive_basis, "default");
+        assert_eq!(res_p.peer_prior_peak, 0);
+    }
+
+    #[test]
+    fn anchor_limits_daily_drop_and_live_degradation_freezes_relaxation() {
+        let res = compute_adaptive_steps_v3(
+            &input_for("al***3", "ultra"),
+            &HashMap::new(),
+            &HashMap::new(),
+            Some((9000, NOW - 86400.0)),
+        );
+        assert_eq!(res.alert_limit, 7650);
+        assert!(res.rate_limited_hold);
+
+        let mut own = HashMap::new();
+        envelope_8300(&mut own);
+        let mut input = input_for("al***3", "ultra");
+        input.live_grade = "T2".to_string();
+        let res2 = compute_adaptive_steps_v3(&input, &single("al***3", own), &HashMap::new(), Some((2000, NOW)));
+        assert_eq!(res2.alert_limit, 2000);
+        assert_eq!(res2.anchor_alert, 2000);
+    }
+
+    #[test]
+    fn light_discount_and_cold_input_weighting_and_low_quota_tightening() {
+        let mut own = HashMap::new();
+        own.insert(
+            cur_h(),
             HourlyBucket {
-                steps: 3000,
+                steps: 200,
+                light_steps: 100,   // 0.75x => 200 - 25 = 175
+                uncached_k: 15_000, // avg 75K/step => 2.0x => 350
                 ..Default::default()
             },
         );
-        own_hd.insert(
-            max_settled_h - 4,
+        let mut input = input_for("al***3", "ultra");
+        input.current_24h_steps = 700;
+        input.five_hour_pct = Some(10.0);
+        let res = compute_adaptive_steps_v3(&input, &single("al***3", own), &HashMap::new(), None);
+        assert_eq!(res.effective_weighted_24h, 350);
+        assert!(res.low_quota_tightened);
+        assert_eq!(res.alert_limit, 750);
+        assert_eq!(res.mode, "adaptive_down");
+        assert_eq!(res.adaptive_basis, "quota_tight");
+        assert_eq!(res.anchor_alert, 1200);
+    }
+
+    #[test]
+    fn empty_hours_never_self_refute_confirmed_degradation() {
+        let mut own = HashMap::new();
+        own.insert(cur_h() - 3, steps(900));
+        own.insert(cur_h() - 2, steps(900));
+        own.insert(
+            cur_h() - 1,
             HourlyBucket {
                 steps: 200,
                 degraded: true,
-                degraded_at: Some(2000),
+                degraded_at: None,
                 deg_kind: "t2".to_string(),
+                deg_src: 1,
                 ..Default::default()
             },
         );
-        let mut all2 = HashMap::new();
-        all2.insert("al***3".to_string(), own_hd);
-        let res2 = compute_adaptive_steps_v2(&input, &all2, &HashMap::new());
-        assert!(res2.high_deg_capped);
-        assert_eq!(res2.high_deg_ref_steps, 2000);
-        assert_eq!(res2.alert_limit, 1700);
+        // cur_h() is an empty hour right after the degradation; it must NEVER self-refute via pre-event steps!
+        own.insert(max_settled_h() - 24, steps(2200));
+        let res = compute_adaptive_steps_v3(&input_for("al***3", "ultra"), &single("al***3", own), &HashMap::new(), None);
+        assert_eq!(res.refuted_deg_events, 0);
+        assert!(res.high_deg_capped);
+        assert!(res.alert_limit < 2200, "a={}", res.alert_limit);
     }
 }

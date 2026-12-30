@@ -258,7 +258,7 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                 app.render_snapshot(snap)
                 self.assertEqual(app._lbl_bar_acc.cget("text"), "zm***1[U] G:71%/周92%")
                 self.assertEqual(app._lbl_bar_acc.cget("fg"), t["text_secondary"])
-                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 剩 2:40")
+                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 2:40")
                 self.assertEqual(app._lbl_bar_fresh.cget("fg"), t["green"])
 
                 # 3P Pro + will_exhaust_before_reset -> orange + [P] + 3P:
@@ -272,12 +272,13 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                     observed_at=now,
                 )
                 setattr(acc_p, "will_exhaust_before_reset", True)
-                snap_p = replace(snap, account=acc_p, min_freshness_sec=-15)
+                c_p = replace(snap.active_conversations[0], freshness_remaining_sec=-15)
+                snap_p = replace(snap, account=acc_p, active_conversations=[c_p], large_freshness_list=[c_p], min_freshness_sec=-15)
                 app.render_snapshot(snap_p)
                 self.assertEqual(app._lbl_bar_acc.cget("text"), "ga***3[P] 3P:30%/周85%")
                 self.assertEqual(app._lbl_bar_acc.cget("fg"), t["orange"])
-                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 抢救 1:15")
-                self.assertEqual(app._lbl_bar_fresh.cget("fg"), t["red"])
+                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 抢救")
+                self.assertEqual(app._lbl_bar_fresh.cget("fg"), t["orange"])
 
                 # Free tier + expired (-120s)
                 acc_f = AccountQuotaInfo(
@@ -289,11 +290,12 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                     online=True,
                     observed_at=now,
                 )
-                snap_f = replace(snap, account=acc_f, min_freshness_sec=-120)
+                c_f = replace(snap.active_conversations[0], freshness_remaining_sec=-120)
+                snap_f = replace(snap, account=acc_f, active_conversations=[c_f], large_freshness_list=[c_f], min_freshness_sec=-120)
                 app.render_snapshot(snap_f)
                 self.assertEqual(app._lbl_bar_acc.cget("text"), "fr***1[F] G:50%")
-                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 已冷却")
-                self.assertEqual(app._lbl_bar_fresh.cget("fg"), t["orange"])
+                self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 已冷")
+                self.assertEqual(app._lbl_bar_fresh.cget("fg"), t["red"])
 
                 # plan_status MUST NOT spoof tier when userTier.id (tier) is empty
                 acc_unknown = AccountQuotaInfo(
@@ -306,7 +308,8 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                     online=True,
                     observed_at=now,
                 )
-                snap_unk = replace(snap, account=acc_unknown, min_freshness_sec=None, is_custom_account_view=True, resolved_account="be***2")
+                c_unk = replace(snap.active_conversations[0], freshness_remaining_sec=None, freshness_zone="", freshness_invalid_reason="")
+                snap_unk = replace(snap, account=acc_unknown, active_conversations=[c_unk], large_freshness_list=[], min_freshness_sec=None, is_custom_account_view=True, resolved_account="be***2")
                 app.render_snapshot(snap_unk)
                 self.assertEqual(app._lbl_bar_fresh.cget("text"), "保鲜 —")
                 self.assertEqual(app._resolve_account_tier(snap_unk), ("", ""))
@@ -370,9 +373,12 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
                     latest_timestamp=now - 5,
                     main_large_ctx_calibrated=True,
                 )
+                c_rescue = replace(snap.active_conversations[0], freshness_remaining_sec=-20)
                 snap_rich = replace(
                     snap,
                     model_stats=[ms],
+                    active_conversations=[c_rescue],
+                    large_freshness_list=[c_rescue],
                     min_freshness_sec=-20,
                     daily_steps_limit_mode="adaptive_up",
                     daily_steps_limit_note="按近期稳跑记录自动放宽",
@@ -404,8 +410,8 @@ class TestV730Lane4CapsuleUI(unittest.TestCase):
 
                 # Plain-Chinese speed labels & rescue freshness card
                 self.assertEqual(app._lbl_speed_badge.cget("text"), "速度正常")
-                self.assertEqual(app._lbl_fresh_big.cget("text"), "临界抢救 剩 1:10")
-                self.assertEqual(app._lbl_fresh_big.cget("fg"), app.theme["red"])
+                self.assertEqual(app._lbl_fresh_big.cget("text"), "抢救中 · 再 1:10 转冷")
+                self.assertEqual(app._lbl_fresh_big.cget("fg"), app.theme["orange"])
 
                 # Switch to slow -> 响应偏慢 (zero old jargon)
                 c_slow = replace(snap_rich.active_conversations[0], speed_status="slow", tps=22.0)

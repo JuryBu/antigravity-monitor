@@ -42,6 +42,7 @@ from core.monitor.formatting import (
     compute_weighted_avg_tps,
     format_model_name,
     is_severe_freshness_invalid,
+    is_step_discount_light_model,
     normalize_model_compare_key,
     parse_iso_timestamp,
     parse_pbtxt_title,
@@ -66,6 +67,265 @@ from core.monitor.step_classifier import (
     reconcile_model_switches_from_gens,
 )
 from core.sqlite_reader import ConversationDbSnapshot, parse_pb_map
+
+_SEEK_THRESHOLD_BYTES = 2 * 1024 * 1024
+_SEEK_PREWARM_BYTES = 2 * 1024 * 1024
+_TRANSCRIPT_CACHE_CAP = 64
+_HEADER_ROLE_PROBE_BYTES = 64 * 1024
+_HEADER_ROLE_PROBE_MAX_BYTES = 256 * 1024
+_COMM_CORE_ENVELOPE_MARKERS: Tuple[bytes, ...] = (
+    "由交流核心转送".encode("utf-8"),
+    b"[COMMUNICATION_CORE ",
+    "这条消息来自「".encode("utf-8"),
+    "这条提醒来自外部".encode("utf-8"),
+    b"<SYSTEM_MESSAGE>",
+    b"[Message] timestamp=",
+)
+
+
+def _is_real_human_user_input(raw_line: bytes) -> bool:
+    """Strictly distinguish real human USER_INPUT from communication-core / external event envelopes."""
+    head = raw_line[:640]
+    for marker in (b'"content"', b'"thinking"', b'"tool_calls"', b'"media"'):
+        pos = head.find(marker)
+        if pos != -1:
+            head = head[:pos]
+    if b'"USER_EXPLICIT"' not in head:
+        return False
+    cpos = raw_line.find(b'"content"')
+    if cpos != -1:
+        i = cpos + 9
+        limit = min(len(raw_line), i + 32)
+        while i < limit and raw_line[i] in (32, 9, 58, 34):
+            i += 1
+        probe = raw_line[i : i + 320]
+    else:
+        probe = raw_line[:640]
+    return not any(m in probe for m in _COMM_CORE_ENVELOPE_MARKERS)
+
+
+def _extract_json_str_bytes_fast(buf: bytes, key_quoted: bytes) -> Optional[str]:
+    pos = buf.find(key_quoted)
+    if pos == -1:
+        return None
+    i = pos + len(key_quoted)
+    blen = len(buf)
+    while i < blen and buf[i] in (32, 9):
+        i += 1
+    if i >= blen or buf[i] != 58:  # ':'
+        return None
+    i += 1
+    while i < blen and buf[i] in (32, 9):
+        i += 1
+    if i >= blen or buf[i] != 34:  # '"'
+        return None
+    i += 1
+    start = i
+    while i < blen and buf[i] not in (34, 92):  # '"' or '\\'
+        i += 1
+    if i >= blen or buf[i] != 34:
+        return None
+    try:
+        return buf[start:i].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _find_next_line_start(fh: Any, pos: int, file_size: int) -> Optional[int]:
+    if pos <= 0:
+        return 0
+    if pos >= file_size:
+        return None
+    cur = pos
+    step_sz = 64 * 1024
+    scanned = 0
+    while cur < file_size and scanned < 16 * 1024 * 1024:
+        fh.seek(cur)
+        chunk = fh.read(min(step_sz, file_size - cur))
+        if not chunk:
+            return None
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            nxt = cur + nl + 1
+            return nxt if nxt < file_size else None
+        cur += len(chunk)
+        scanned += len(chunk)
+        if step_sz < 1024 * 1024:
+            step_sz *= 4
+    return None
+
+
+def _probe_line_timestamp(fh: Any, line_start: int, file_size: int) -> Optional[Tuple[int, float]]:
+    scanned_lines = 0
+    origin = line_start
+    while line_start < file_size and scanned_lines < 16 and (line_start - origin) < 2 * 1024 * 1024:
+        fh.seek(line_start)
+        head = fh.read(min(1024, file_size - line_start))
+        if not head:
+            return None
+        nl = head.find(b"\n")
+        if nl != -1:
+            line_end = line_start + nl + 1
+            slice_b = head[:nl]
+            ended_in_head = True
+        else:
+            nxt = _find_next_line_start(fh, line_start + len(head), file_size)
+            line_end = nxt if nxt is not None else file_size
+            slice_b = head
+            ended_in_head = False
+        ts_s = _extract_json_str_bytes_fast(slice_b, b'"created_at"')
+        if ts_s:
+            ts_v = parse_iso_timestamp(ts_s)
+            if ts_v is not None:
+                return line_end, ts_v
+        if not ended_in_head and line_end > line_start + len(head):
+            t_pos = max(line_start, line_end - 1024)
+            fh.seek(t_pos)
+            tail_b = fh.read(line_end - t_pos)
+            ts_s2 = _extract_json_str_bytes_fast(tail_b, b'"created_at"')
+            if ts_s2:
+                ts_v2 = parse_iso_timestamp(ts_s2)
+                if ts_v2 is not None:
+                    return line_end, ts_v2
+        line_start = line_end
+        scanned_lines += 1
+    return None
+
+
+def _binary_seek_cutoff_offset(fh: Any, file_size: int, target_cutoff_ts: float) -> int:
+    if file_size <= _SEEK_THRESHOLD_BYTES or target_cutoff_ts <= 0.0 or not math.isfinite(target_cutoff_ts):
+        return 0
+    lo = 0
+    hi = file_size
+    iters = 0
+    while (hi - lo) > 256 * 1024 and iters < 24:
+        iters += 1
+        mid = lo + (hi - lo) // 2
+        ls = _find_next_line_start(fh, mid, file_size)
+        if ls is None:
+            hi = mid
+            continue
+        probed = _probe_line_timestamp(fh, ls, file_size)
+        if probed is None:
+            hi = mid
+            continue
+        next_ls, ts_v = probed
+        if ts_v < target_cutoff_ts:
+            lo = min(next_ls, file_size)
+        else:
+            hi = mid
+    start = max(0, lo - _SEEK_PREWARM_BYTES)
+    if start == 0:
+        return 0
+    aligned = _find_next_line_start(fh, start, file_size)
+    start = aligned if aligned is not None else 0
+    if start > 0:
+        probed_s = _probe_line_timestamp(fh, start, file_size)
+        if probed_s is not None and probed_s[1] >= target_cutoff_ts:
+            back2 = max(0, start - _SEEK_PREWARM_BYTES)
+            if back2 == 0:
+                start = 0
+            else:
+                aligned2 = _find_next_line_start(fh, back2, file_size)
+                start = aligned2 if aligned2 is not None else 0
+    return start
+
+
+def _probe_header_role_markers(fh: Any, file_size: int) -> Tuple[bool, bool]:
+    has_ue = False
+    has_sm = False
+    probe_len = min(file_size, _HEADER_ROLE_PROBE_MAX_BYTES)
+    fh.seek(0)
+    data = fh.read(min(probe_len, _HEADER_ROLE_PROBE_BYTES))
+    if b'"USER_EXPLICIT"' in data:
+        has_ue = True
+    if (
+        b'"SUBAGENT"' in data
+        or b'"SWARM"' in data
+        or b"[swarm]" in data
+        or b'"source":"AGENT"' in data
+        or b'"source": "AGENT"' in data
+        or b"[Message] timestamp=" in data
+    ):
+        has_sm = True
+    if not has_ue and not has_sm and probe_len > _HEADER_ROLE_PROBE_BYTES:
+        data2 = fh.read(probe_len - _HEADER_ROLE_PROBE_BYTES)
+        if b'"USER_EXPLICIT"' in data2:
+            has_ue = True
+        if (
+            b'"SUBAGENT"' in data2
+            or b'"SWARM"' in data2
+            or b"[swarm]" in data2
+            or b'"source":"AGENT"' in data2
+            or b'"source": "AGENT"' in data2
+            or b"[Message] timestamp=" in data2
+        ):
+            has_sm = True
+    return has_ue, has_sm
+
+
+def _probe_first_planner_ts(fh: Any, file_size: int) -> Optional[float]:
+    fh.seek(0)
+    scanned = 0
+    limit = min(file_size, 256 * 1024)
+    while scanned < limit:
+        raw_line = fh.readline(65536)
+        if not raw_line:
+            break
+        scanned += len(raw_line)
+        if b'"PLANNER_RESPONSE"' in raw_line[:640]:
+            ts_s = _extract_json_str_bytes_fast(raw_line[:640], b'"created_at"')
+            if ts_s:
+                ts_v = parse_iso_timestamp(ts_s)
+                if ts_v is not None:
+                    return ts_v
+    return None
+
+
+def extract_pure_freshness_obs(
+    raw_steps: List[Any],
+    min_cacheable_tokens: int = 32000,
+    since_ts: float = 0.0,
+) -> List[Tuple[str, float, bool, float]]:
+    """Extract pure physical cache-TTL observations `(model, gap_sec, is_hit, ts)` without SQLite I/O."""
+    out: List[Tuple[str, float, bool, float]] = []
+    prev_ts = 0.0
+    prev_tot = 0
+    prev_out = 0
+    prev_model = ""
+    for s in raw_steps:
+        inp = max(0, int((getattr(s, "input_tokens", 0) or 0) if isinstance(s, _RawStepSlot) else (s.get("input_tokens", 0) or 0)))
+        cr = max(0, int((getattr(s, "cache_read_tokens", 0) or 0) if isinstance(s, _RawStepSlot) else (s.get("cache_read_tokens", 0) or 0)))
+        out_tok = max(0, int((getattr(s, "output_tokens", 0) or 0) if isinstance(s, _RawStepSlot) else (s.get("output_tokens", 0) or 0)))
+        ts = float((getattr(s, "timestamp", 0.0) or 0.0) if isinstance(s, _RawStepSlot) else (s.get("timestamp", 0.0) or 0.0))
+        mod = str(getattr(s, "model", "") if isinstance(s, _RawStepSlot) else (s.get("model", "") or ""))
+        aft_cp = bool(getattr(s, "after_checkpoint", False) if isinstance(s, _RawStepSlot) else s.get("after_checkpoint", False))
+        aft_rev = bool(getattr(s, "after_revert", False) if isinstance(s, _RawStepSlot) else s.get("after_revert", False))
+        tot = inp + cr
+        if tot <= 0 or ts <= 0.0:
+            continue
+        if (
+            prev_ts > 0.0
+            and ts >= prev_ts
+            and not aft_cp
+            and not aft_rev
+            and prev_tot >= min_cacheable_tokens
+            and tot >= min_cacheable_tokens
+            and prev_model
+            and (not mod or mod == prev_model)
+        ):
+            if tot >= prev_tot * 0.75 and ts >= since_ts:
+                approx_strm = min(30.0, prev_out / 150.0)
+                gap = max(0.0, ts - (prev_ts + approx_strm))
+                is_hit = cr > 0 and cr >= prev_tot * 0.50
+                out.append((prev_model, gap, is_hit, ts))
+        if ts >= prev_ts - 5.0:
+            prev_ts = ts
+            prev_tot = tot
+            prev_out = out_tok
+            if mod:
+                prev_model = mod
+    return out
 
 
 class TranscriptAndHistoryMixin:
@@ -591,12 +851,16 @@ class TranscriptAndHistoryMixin:
                 c.streaming_sec = latest_gen.streaming_sec
                 # Display stream-weighted TPS over up to 5 recent clean steps of the same model family
                 # (resists sub-second tool bursts & single-step jitter; NEVER passed into _classify_speed!)
-                c.tps = self._compute_smoothed_conv_tps(
+                _tps_stats, _tps_fb = self._compute_robust_conv_tps_stats(
                     aligned_recent,
                     fallback_model=(c.model_raw or c.model),
                     enum_map=self._model_enum_map,
                     step_models=aligned_step_models,
                 )
+                c.tps = _tps_stats.value if _tps_stats.value is not None else _tps_fb
+                c.tps_avg10_n = int(_tps_stats.samples)
+                c.tps_spread_pct = _tps_stats.spread_pct
+                c.tps_regime_shift = bool(_tps_stats.regime_shift)
                 c.shard_tag = latest_gen.shard_tag
                 speed_pairs: List[Tuple[Optional[StepRecord], Any]] = []
                 for idx_r, st_r in enumerate(c.recent_steps):
@@ -644,11 +908,15 @@ class TranscriptAndHistoryMixin:
             smooth_gens = list(valid_gens) if valid_gens else [gen]
             if smooth_gens[-1] is not gen:
                 smooth_gens = smooth_gens[-9:] + [gen]
-            c.tps = self._compute_smoothed_conv_tps(
+            _tps_stats, _tps_fb = self._compute_robust_conv_tps_stats(
                 smooth_gens,
                 fallback_model=fb_m,
                 enum_map=self._model_enum_map,
             )
+            c.tps = _tps_stats.value if _tps_stats.value is not None else _tps_fb
+            c.tps_avg10_n = int(_tps_stats.samples)
+            c.tps_spread_pct = _tps_stats.spread_pct
+            c.tps_regime_shift = bool(_tps_stats.regime_shift)
             c.shard_tag = gen.shard_tag
             fb_gens = smooth_gens[-5:]
             self._evaluate_conv_speed_window(c, [(None, g) for g in fb_gens])
@@ -752,6 +1020,16 @@ class TranscriptAndHistoryMixin:
                 pending_cp = False
                 try:
                     with tp.open("rb") as fh:
+                        fsize = os.fstat(fh.fileno()).st_size
+                        seek_start = 0
+                        if fsize > _SEEK_THRESHOLD_BYTES:
+                            first_ts = _probe_first_planner_ts(fh, fsize)
+                            if first_ts is not None and first_ts >= upper_hist_ts:
+                                continue
+                            seek_start = _binary_seek_cutoff_offset(fh, fsize, max(1.0, hist_cutoff - 3600.0))
+                        if seek_start > 0:
+                            has_ue_h, has_sm_h = _probe_header_role_markers(fh, fsize)
+                        fh.seek(seek_start)
                         for raw_line in fh:
                             if not has_ue_h and b'"USER_EXPLICIT"' in raw_line:
                                 has_ue_h = True
@@ -793,6 +1071,8 @@ class TranscriptAndHistoryMixin:
                                 if ts_v is None or ts_v < hist_cutoff:
                                     pending_cp = False
                                     continue
+                                if ts_v >= upper_hist_ts + 60.0:
+                                    break
                                 raw_steps.append(
                                     _RawStepSlot(
                                         step_index=int(m_si.group(1)) if m_si else len(raw_steps),
@@ -817,6 +1097,8 @@ class TranscriptAndHistoryMixin:
                                 if ts_v is None or ts_v < hist_cutoff:
                                     pending_cp = False
                                     continue
+                                if ts_v >= upper_hist_ts + 60.0:
+                                    break
                                 raw_steps.append(
                                     _RawStepSlot(
                                         step_index=obj.get("step_index", len(raw_steps)),
@@ -887,7 +1169,7 @@ class TranscriptAndHistoryMixin:
                 if not acct_low:
                     continue
                 res_m = resolve_model_label(st_rec.model, enum_map=self._model_enum_map) if st_rec.model else ""
-                is_lt = _is_light_immune_model(res_m) if res_m else False
+                is_lt = is_step_discount_light_model(res_m) if res_m else False
                 is_p3 = (self._classify_model_pool(res_m, st_rec.model) == "3p") if res_m else False
                 acct_all_events.setdefault(acct_low, []).append(
                     (
@@ -1126,11 +1408,22 @@ class TranscriptAndHistoryMixin:
             self._media_size_cache.popitem(last=False)
         return size_bytes
 
+    def get_last_user_input_ts(self, conv_id: str) -> float:
+        """Return latest real human USER_INPUT timestamp (excluding communication-core envelopes)."""
+        st = self._transcript_inc_state.get(conv_id)
+        if not st:
+            return 0.0
+        try:
+            return float(st.get("last_user_input_ts", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def _read_transcript_cached(
         self,
         conv_id: str,
         tp: Path,
         prefetched_stamp: Optional[Tuple[int, int]] = None,
+        lookback_cutoff: float = 0.0,
     ) -> Tuple[List[Any], bool, bool]:
         if prefetched_stamp is not None:
             stamp = prefetched_stamp
@@ -1148,7 +1441,13 @@ class TranscriptAndHistoryMixin:
             fallback_mtime = st.st_mtime
 
         cached = self._transcript_cache.get(conv_id)
-        if cached is not None and cached[0] == stamp:
+        prev_inc_meta = self._transcript_inc_state.get(conv_id)
+        prev_truncated = bool(prev_inc_meta.get("truncated_head", False)) if isinstance(prev_inc_meta, dict) else False
+        prev_covered_from = float(prev_inc_meta.get("covered_from_ts", 0.0) or 0.0) if isinstance(prev_inc_meta, dict) else 0.0
+        cache_covers = (not prev_truncated) or (
+            lookback_cutoff > 0.0 and prev_covered_from > 0.0 and prev_covered_from <= lookback_cutoff
+        )
+        if cached is not None and cached[0] == stamp and cache_covers:
             self._transcript_cache.move_to_end(conv_id)
             if conv_id in self._transcript_inc_state:
                 self._transcript_inc_state.move_to_end(conv_id)
@@ -1179,6 +1478,8 @@ class TranscriptAndHistoryMixin:
             act_media_bytes: int = state["active_media_bytes_total"]
             last_err_ts: float = state["last_error_ts"]
             last_u_si: Optional[int] = state["last_user_si"]
+            last_human_u_ts: float = float(state.get("last_user_input_ts", 0.0) or 0.0)
+            media_stat_floor: float = float(state.get("media_stat_floor", 0.0) or 0.0)
             did_revert = False
 
             def _append_media_items(m_step_idx: int, media_list: Any) -> None:
@@ -1305,10 +1606,13 @@ class TranscriptAndHistoryMixin:
                             last_err_ts = 0.0
                         if isinstance(u_si, int) and not is_ooo_user_entry:
                             last_u_si = u_si
-                        if u_obj.get("media") and not is_ooo_user_entry:
+                        allow_m_stat = (media_stat_floor <= 0.0) or (u_ts is None) or (u_ts >= media_stat_floor)
+                        if u_obj.get("media") and not is_ooo_user_entry and allow_m_stat:
                             _append_media_items(int(u_si) if isinstance(u_si, int) else (seen_pi or 0), u_obj.get("media"))
                         if u_ts is not None and not is_ooo_user_entry:
                             u_snaps_l.append((u_ts, len(act_media), act_media_bytes, last_ctx))
+                            if _is_real_human_user_input(raw_line) and u_ts > last_human_u_ts:
+                                last_human_u_ts = u_ts
                         continue
 
                 if not has_pr:
@@ -1328,7 +1632,9 @@ class TranscriptAndHistoryMixin:
                                 and max_ts > 0.0
                                 and m_ts < max_ts - 5.0
                             )
-                            if not is_ooo_media:
+                            if not is_ooo_media and (
+                                media_stat_floor <= 0.0 or m_ts is None or m_ts >= media_stat_floor
+                            ):
                                 _append_media_items(int(m_si) if isinstance(m_si, int) else (seen_pi or 0), m_obj.get("media"))
                     continue
 
@@ -1474,6 +1780,7 @@ class TranscriptAndHistoryMixin:
             state["active_media_bytes_total"] = act_media_bytes
             state["last_error_ts"] = last_err_ts
             state["last_user_si"] = last_u_si
+            state["last_user_input_ts"] = last_human_u_ts
             return did_revert
 
         inc_state: Optional[Dict[str, Any]] = None
@@ -1492,6 +1799,7 @@ class TranscriptAndHistoryMixin:
                 if (
                     cached is not None
                     and prev_inc is not None
+                    and cache_covers
                     and old_offset > 0
                     and prev_tail_sig
                     and stamp[1] > old_offset
@@ -1516,6 +1824,8 @@ class TranscriptAndHistoryMixin:
                         consumed = chunk[: last_nl + 1]
                         temp_state: Dict[str, Any] = {
                             "parsed": list(cached[1]),
+                            "truncated_head": prev_truncated,
+                            "covered_from_ts": prev_covered_from,
                             "error_ts_list": list(prev_inc["error_ts_list"]),
                             "user_input_snaps": list(prev_inc["user_input_snaps"]),
                             "has_user_explicit": bool(cached[2]),
@@ -1532,6 +1842,8 @@ class TranscriptAndHistoryMixin:
                             "active_media_bytes_total": int(prev_inc["active_media_bytes_total"]),
                             "last_error_ts": float(prev_inc["last_error_ts"]),
                             "last_user_si": prev_inc["last_user_si"],
+                            "last_user_input_ts": float(prev_inc.get("last_user_input_ts", 0.0) or 0.0),
+                            "media_stat_floor": max(0.0, lookback_cutoff - 600.0) if lookback_cutoff > 0.0 else 0.0,
                         }
                         try:
                             did_rev = _parse_lines_into(consumed.splitlines(), temp_state)
@@ -1544,34 +1856,21 @@ class TranscriptAndHistoryMixin:
                             inc_done = True
 
                 if not inc_done:
-                    fh.seek(0)
-                    raw_bytes = fh.read()
-                    last_nl = raw_bytes.rfind(b"\n")
-                    if last_nl != -1:
-                        consumed = raw_bytes[: last_nl + 1]
-                        trailing = raw_bytes[last_nl + 1 :]
-                        new_offset = last_nl + 1
-                        new_tail_sig = consumed[-64:]
-                    else:
-                        consumed = b""
-                        trailing = raw_bytes
-                        new_offset = 0
-                        new_tail_sig = b""
-                    lines_to_parse = consumed.splitlines() if consumed else []
-                    if trailing:
-                        tr_strip = trailing.strip()
-                        # Only accept a complete trailing JSON object (legacy static files lacking final '\n');
-                        # never advance incremental offset past an unterminated line.
-                        if tr_strip.startswith(b"{") and tr_strip.endswith(b"}"):
-                            lines_to_parse.append(tr_strip)
-                            new_offset = 0
-                            new_tail_sig = b""
+                    seek_start = 0
+                    if lookback_cutoff > 0.0 and stamp[1] > _SEEK_THRESHOLD_BYTES:
+                        seek_start = _binary_seek_cutoff_offset(fh, stamp[1], max(1.0, lookback_cutoff - 3600.0))
+                    hdr_ue, hdr_sm = _probe_header_role_markers(fh, stamp[1]) if seek_start > 0 else (False, False)
+                    fh.seek(seek_start)
+                    tail_ring = bytearray()
+                    consumed_offset = seek_start
                     full_state: Dict[str, Any] = {
                         "parsed": [],
+                        "truncated_head": seek_start > 0,
+                        "covered_from_ts": max(1.0, lookback_cutoff - 3600.0) if seek_start > 0 else 0.0,
                         "error_ts_list": [],
                         "user_input_snaps": [],
-                        "has_user_explicit": False,
-                        "has_subagent_marker": False,
+                        "has_user_explicit": hdr_ue,
+                        "has_subagent_marker": hdr_sm,
                         "pending_checkpoint": False,
                         "pending_cp_si": None,
                         "pending_revert": False,
@@ -1584,8 +1883,28 @@ class TranscriptAndHistoryMixin:
                         "active_media_bytes_total": 0,
                         "last_error_ts": 0.0,
                         "last_user_si": None,
+                        "last_user_input_ts": 0.0,
+                        "media_stat_floor": max(0.0, lookback_cutoff - 600.0) if lookback_cutoff > 0.0 else 0.0,
                     }
-                    _parse_lines_into(lines_to_parse, full_state)
+                    # Stream line-by-line instead of loading 190MB files into RAM at once.
+                    for raw_line in fh:
+                        if raw_line.endswith(b"\n"):
+                            consumed_offset += len(raw_line)
+                            if len(raw_line) >= 64:
+                                tail_ring = bytearray(raw_line[-64:])
+                            else:
+                                tail_ring.extend(raw_line)
+                                if len(tail_ring) > 64:
+                                    del tail_ring[:-64]
+                            _parse_lines_into([raw_line.rstrip(b"\r\n")], full_state)
+                        else:
+                            tr_strip = raw_line.strip()
+                            if tr_strip.startswith(b"{") and tr_strip.endswith(b"}"):
+                                _parse_lines_into([tr_strip], full_state)
+                                consumed_offset = 0
+                                tail_ring.clear()
+                    new_offset = consumed_offset
+                    new_tail_sig = bytes(tail_ring)
                     inc_state = full_state
         except OSError:
             return (cached[1], cached[2], cached[3]) if cached is not None else ([], False, False)
@@ -1602,10 +1921,16 @@ class TranscriptAndHistoryMixin:
 
         self._transcript_cache[conv_id] = (stamp, parsed, has_user_explicit, has_subagent_marker)
         self._transcript_cache.move_to_end(conv_id)
+        is_trunc_head = bool(inc_state.get("truncated_head", False))
+        cov_from = float(inc_state.get("covered_from_ts", 0.0) or 0.0)
+        if is_trunc_head and cov_from <= 0.0 and parsed:
+            cov_from = float(parsed[0].timestamp if isinstance(parsed[0], _RawStepSlot) else (parsed[0].get("timestamp", 0.0) or 0.0))
         self._transcript_inc_state[conv_id] = {
             "size": stamp[1],
             "parsed_offset": new_offset,
             "tail_sig": new_tail_sig,
+            "truncated_head": is_trunc_head,
+            "covered_from_ts": cov_from if is_trunc_head else 0.0,
             "error_ts_list": error_ts_list[-16:],
             "user_input_snaps": user_input_snaps[-16:],
             "pending_checkpoint": inc_state["pending_checkpoint"],
@@ -1620,9 +1945,10 @@ class TranscriptAndHistoryMixin:
             "active_media_bytes_total": active_media_bytes_total,
             "last_error_ts": inc_state["last_error_ts"],
             "last_user_si": inc_state["last_user_si"],
+            "last_user_input_ts": float(inc_state.get("last_user_input_ts", 0.0) or 0.0),
         }
         self._transcript_inc_state.move_to_end(conv_id)
-        while len(self._transcript_cache) > 320:
+        while len(self._transcript_cache) > _TRANSCRIPT_CACHE_CAP:
             # Evict strictly by oldest file mtime_ns (prevents descending-order scan LRU inversion from dropping the hottest conv!)
             evicted_cid = min(
                 self._transcript_cache.keys(),
@@ -1632,12 +1958,12 @@ class TranscriptAndHistoryMixin:
             self._transcript_inc_state.pop(evicted_cid, None)
             self._transcript_error_ts.pop(evicted_cid, None)
             self._transcript_tail_meta.pop(evicted_cid, None)
-        while len(self._transcript_inc_state) > 320:
+        while len(self._transcript_inc_state) > _TRANSCRIPT_CACHE_CAP:
             self._transcript_inc_state.popitem(last=False)
         if error_ts_list:
             self._transcript_error_ts[conv_id] = error_ts_list[-16:]
             self._transcript_error_ts.move_to_end(conv_id)
-            while len(self._transcript_error_ts) > 320:
+            while len(self._transcript_error_ts) > _TRANSCRIPT_CACHE_CAP:
                 # Evict by oldest latest error timestamp rather than insertion order (prevents descending-scan LRU inversion)
                 oldest_ecid = min(
                     self._transcript_error_ts.keys(),
@@ -1654,7 +1980,7 @@ class TranscriptAndHistoryMixin:
                 last_known_ctx,
             )
             self._transcript_tail_meta.move_to_end(conv_id)
-            while len(self._transcript_tail_meta) > 320:
+            while len(self._transcript_tail_meta) > _TRANSCRIPT_CACHE_CAP:
                 oldest_tcid = min(
                     self._transcript_tail_meta.keys(),
                     key=lambda k: self._transcript_tail_meta[k][0][-1][0] if self._transcript_tail_meta[k][0] else 0.0,

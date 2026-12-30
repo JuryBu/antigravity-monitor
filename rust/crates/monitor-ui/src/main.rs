@@ -1,4 +1,4 @@
-//! Antigravity Monitor v8.0.0 — Native Rust Win32 Zero-GPU Desktop Application.
+//! Antigravity Monitor v8.1.0 — Native Rust Win32 Zero-GPU Desktop Application.
 //!
 //! Architecture:
 //! - `#![windows_subsystem = "windows"]` (zero console flash) + transparent CLI proxy when invoked
@@ -23,6 +23,7 @@ mod canvas;
 mod capsule_bar;
 mod detail_window;
 mod expanded_panel;
+mod focus;
 mod settings_window;
 mod slots_window;
 mod test_hooks;
@@ -116,6 +117,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_PRINTCLIENT: u32 = 0x0318;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 
 unsafe fn present_userdata_canvas(hwnd: HWND, hdc: HDC) -> bool {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DibCanvas;
@@ -159,6 +161,14 @@ extern "system" {
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const TIMER_TICK_ID: usize = 1;
 const TIMER_TICK_MS: u32 = 350;
+/// Relaxed tick while nothing is hovered / animated (saves wakeups at steady state).
+const TIMER_IDLE_TICK_MS: u32 = 1000;
+/// No interaction for this long switches the UI tick to the relaxed interval.
+const INTERACTION_IDLE_MS: u64 = 4000;
+const WATCHDOG_ACTIVE_MS: u64 = 700;
+const WATCHDOG_IDLE_MS: u64 = 1800;
+
+static TIMER_INTERVAL_MS: AtomicU32 = AtomicU32::new(TIMER_TICK_MS);
 
 const CLS_CAPSULE: &str = "AgyMonitorCapsuleV8";
 const CLS_PANEL: &str = "AgyMonitorPanelV8";
@@ -373,6 +383,72 @@ fn create_popup(class_name: &str, title: &str, ex_style: u32, extra_style: u32) 
 }
 
 impl AppRuntime {
+    /// Hide-side cleanup of the detail window plus its cached report.
+    fn release_detail_window(&mut self) {
+        self.detail.release_resources();
+        if let Some(cid) = self.detail.take_pending_release() {
+            self.state.release_detail_report(&cid);
+        }
+    }
+
+    /// Switch the UI timer interval only when it actually changes.
+    fn set_timer_interval(&self, ms: u32) {
+        if TIMER_INTERVAL_MS.load(Ordering::Relaxed) != ms {
+            TIMER_INTERVAL_MS.store(ms, Ordering::Relaxed);
+            unsafe {
+                SetTimer(self.capsule_hwnd, TIMER_TICK_ID, ms, None);
+            }
+        }
+    }
+
+    /// Record user interaction and restore the responsive tick immediately.
+    fn note_ui_interaction(&mut self) {
+        self.state.note_interaction();
+        self.set_timer_interval(TIMER_TICK_MS);
+    }
+
+    fn ui_is_idle(&self) -> bool {
+        self.hover_start.is_none()
+            && !self.hover_shown
+            && self.state.toast_banner.is_none()
+            && self.detail.copy_feedback_ticks == 0
+            && !self.state.dragging_any
+            && !self.state.pending_snapshot_redraw
+            && self.state.is_interaction_idle(INTERACTION_IDLE_MS)
+    }
+
+    /// Repaint only the expanded panel (for hover/scroll changes that do not touch the capsule bar).
+    fn repaint_panel_only(&mut self) {
+        if !self.state.expanded || !self.state.visible {
+            return;
+        }
+        let prev_w = self.panel.last_width;
+        let prev_h = self.panel.last_height;
+        let dpi = DpiScale::for_hwnd(self.panel_hwnd);
+        let min_w = prev_w.max(self.capsule.last_width).max(dpi.px(650));
+        let (pw, ph) = self.panel.render(dpi, &mut self.state, min_w);
+        if pw != prev_w || ph != prev_h {
+            self.dock_and_render_panel();
+        } else {
+            present_immediate(self.panel_hwnd, &self.panel.canvas);
+        }
+    }
+
+    /// Repaint once with the latest snapshot that arrived during a drag.
+    fn flush_pending_snapshot_redraw(&mut self) {
+        if !self.state.pending_snapshot_redraw || self.state.dragging_any {
+            return;
+        }
+        self.state.pending_snapshot_redraw = false;
+        if self.state.visible {
+            if self.state.expanded {
+                self.dock_and_render_panel();
+            } else {
+                self.render_and_size_capsule();
+            }
+        }
+    }
+
     fn all_topmost_hwnds(&self) -> Vec<HWND> {
         let mut v = vec![self.capsule_hwnd];
         if self.state.expanded {
@@ -443,22 +519,13 @@ impl AppRuntime {
         let dpi = DpiScale::for_hwnd(self.capsule_hwnd);
         // Compute exact shared target width = max(capsule_natural_w, panel_base_w) so top bar and
         // expanded dashboard align flush edge-to-edge with 1px shared border (1:1 Python Tk parity).
-        let (nat_cw, ch) = self.capsule.render(dpi, &self.state, 0);
+        let (nat_cw, _ch) = self.capsule.measure_width(dpi, &self.state);
         let (vx0, vy0, vx1, vy1) = get_virtual_screen_bounds();
         let max_screen_w = (vx1 - vx0 - 8).max(dpi.px(320));
         let target_w = nat_cw.max(dpi.px(650)).min(max_screen_w);
-        let (cw, ch) = if nat_cw < target_w {
-            self.capsule.render(dpi, &self.state, target_w)
-        } else {
-            (nat_cw, ch)
-        };
-        let (pw, ph) = self.panel.render(dpi, &mut self.state, cw);
-        // Re-stretch capsule if panel still ended up wider
-        let (cw, ch) = if pw > cw {
-            self.capsule.render(dpi, &self.state, pw)
-        } else {
-            (cw, ch)
-        };
+        let (pw, ph) = self.panel.render(dpi, &mut self.state, target_w);
+        // Paint the capsule bar only once at the final shared width.
+        let (cw, ch) = self.capsule.render_at_width(dpi, &self.state, pw.max(target_w));
         let mut crc: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetWindowRect(self.capsule_hwnd, &mut crc);
@@ -998,7 +1065,7 @@ impl AppRuntime {
                 }
                 EngineEvt::Detail(rep) => {
                     let cid = rep.conversation_id.clone();
-                    self.state.detail_reports.insert(cid, rep);
+                    self.state.insert_detail_report(cid, rep);
                     if self.detail.visible {
                         let dpi = DpiScale::for_hwnd(self.detail_hwnd);
                         let _ = self.detail.render(dpi, &self.state);
@@ -1043,10 +1110,15 @@ impl AppRuntime {
             }
         }
         if got_snap {
-            if self.state.visible {
-                self.render_and_size_capsule();
+            if self.state.dragging_any {
+                // Keep dragging 100% smooth: defer the repaint until the mouse is released.
+                self.state.pending_snapshot_redraw = true;
+            } else if self.state.visible {
+                self.state.pending_snapshot_redraw = false;
                 if self.state.expanded {
                     self.dock_and_render_panel();
+                } else {
+                    self.render_and_size_capsule();
                 }
             }
             if self.slots.visible {
@@ -1058,6 +1130,9 @@ impl AppRuntime {
     }
 
     fn on_timer_tick(&mut self) {
+        self.flush_pending_snapshot_redraw();
+        let idle = self.ui_is_idle();
+        self.set_timer_interval(if idle { TIMER_IDLE_TICK_MS } else { TIMER_TICK_MS });
         if self.detail.copy_feedback_ticks > 0 {
             self.detail.copy_feedback_ticks -= 1;
             if self.detail.visible && self.detail.copy_feedback_ticks == 0 {
@@ -1083,10 +1158,11 @@ impl AppRuntime {
         {
             self.request_poll(false);
         }
-        // Topmost watchdog (every ~700ms)
+        // Topmost watchdog (~700ms while interacting, relaxed when idle)
+        let watchdog_ms = if idle { WATCHDOG_IDLE_MS } else { WATCHDOG_ACTIVE_MS };
         if !self.state.dragging_any
             && self.state.visible
-            && self.last_watchdog.elapsed() >= Duration::from_millis(700)
+            && self.last_watchdog.elapsed() >= Duration::from_millis(watchdog_ms)
         {
             self.last_watchdog = Instant::now();
             let hwnds = self.all_topmost_hwnds();
@@ -1323,9 +1399,10 @@ unsafe extern "system" fn capsule_wnd_proc(
         }
         WM_DPICHANGED => {
             with_app(|app| {
-                app.render_and_size_capsule();
                 if app.state.expanded {
                     app.dock_and_render_panel();
+                } else {
+                    app.render_and_size_capsule();
                 }
             });
             0
@@ -1335,6 +1412,7 @@ unsafe extern "system" fn capsule_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
+                app.note_ui_interaction();
                 if !app.mouse_tracking_capsule {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1405,12 +1483,26 @@ unsafe extern "system" fn capsule_wnd_proc(
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
                 app.state.dragging_any = false;
-                app.capsule.finish_mouse_up(cx, cy)
+                let act = app.capsule.finish_mouse_up(cx, cy);
+                app.note_ui_interaction();
+                app.flush_pending_snapshot_redraw();
+                act
             })
             .flatten();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.capsule.drag.mouse_down || app.capsule.drag.dragging || app.state.dragging_any {
+                    app.capsule.drag.mouse_down = false;
+                    app.capsule.drag.dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
             0
         }
         WM_RBUTTONUP => {
@@ -1509,6 +1601,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let cy = hiword_i16(lparam);
             let (sx, sy) = get_cursor_screen();
             with_app(|app| {
+                app.note_ui_interaction();
                 if !app.mouse_tracking_panel {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1539,7 +1632,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     app.hover_source = if hit == PanelHit::None { 0 } else { 2 };
                     app.hover_start = if hit == PanelHit::None { None } else { Some(Instant::now()) };
                     app.hover_cursor = (sx, sy);
-                    app.dock_and_render_panel();
+                    app.repaint_panel_only();
                 } else {
                     app.hover_cursor = (sx, sy);
                 }
@@ -1551,7 +1644,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 app.mouse_tracking_panel = false;
                 if app.panel.hover != PanelHit::None {
                     app.panel.hover = PanelHit::None;
-                    app.dock_and_render_panel();
+                    app.repaint_panel_only();
                 }
                 if app.hover_source == 2 {
                     app.hover_source = 0;
@@ -1583,10 +1676,12 @@ unsafe extern "system" fn panel_wnd_proc(
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
+                app.note_ui_interaction();
                 if app.panel.resize_dragging {
                     ReleaseCapture();
                     app.panel.resize_dragging = false;
                     app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
                     return Some(UiAction::SetConvListRows(app.state.config.conv_list_rows));
                 }
                 app.panel.on_click(hwnd, cx, cy, &app.state)
@@ -1595,6 +1690,16 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.panel.resize_dragging {
+                    app.panel.resize_dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
             0
         }
         WM_RBUTTONUP => {
@@ -1613,8 +1718,9 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) as i32;
             with_app(|app| {
+                app.note_ui_interaction();
                 if app.panel.on_wheel(delta, &mut app.state) {
-                    app.dock_and_render_panel();
+                    app.repaint_panel_only();
                 }
             });
             0
@@ -1691,18 +1797,23 @@ unsafe extern "system" fn detail_wnd_proc(
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
-                if app.detail.dragging {
+                app.note_ui_interaction();
+                let was_dragging = app.detail.dragging;
+                if was_dragging {
                     ReleaseCapture();
                     app.state.dragging_any = false;
                 }
                 let (act, redraw) = app.detail.on_mouse_up(cx, cy, &app.state);
                 if !app.detail.visible {
                     ShowWindow(hwnd, SW_HIDE);
-                    app.detail.release_resources();
+                    app.release_detail_window();
                 } else if redraw {
                     let dpi = DpiScale::for_hwnd(hwnd);
                     let _ = app.detail.render(dpi, &app.state);
                     present_immediate(hwnd, &app.detail.canvas);
+                }
+                if was_dragging {
+                    app.flush_pending_snapshot_redraw();
                 }
                 act
             })
@@ -1712,12 +1823,22 @@ unsafe extern "system" fn detail_wnd_proc(
             }
             0
         }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.detail.dragging {
+                    app.detail.dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
+            0
+        }
         WM_KEYDOWN => {
             let vk = wparam as u16;
             with_app(|app| {
                 if vk == VK_ESCAPE {
                     ShowWindow(hwnd, SW_HIDE);
-                    app.detail.release_resources();
+                    app.release_detail_window();
                 } else if vk == VK_LEFT || vk == VK_RIGHT {
                     let rep = app.state.detail_reports.get(&app.detail.conv_id);
                     if app.detail.step_selection(if vk == VK_LEFT { -1 } else { 1 }, rep) {
@@ -1732,7 +1853,7 @@ unsafe extern "system" fn detail_wnd_proc(
         WM_CLOSE => {
             with_app(|app| {
                 ShowWindow(hwnd, SW_HIDE);
-                app.detail.release_resources();
+                app.release_detail_window();
             });
             0
         }
@@ -1815,7 +1936,9 @@ unsafe extern "system" fn slots_wnd_proc(
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
-                if app.slots.dragging {
+                app.note_ui_interaction();
+                let was_dragging = app.slots.dragging;
+                if was_dragging {
                     ReleaseCapture();
                     app.state.dragging_any = false;
                 }
@@ -1829,12 +1952,25 @@ unsafe extern "system" fn slots_wnd_proc(
                     let _ = app.slots.render(dpi, &app.state);
                     present_immediate(hwnd, &app.slots.canvas);
                 }
+                if was_dragging {
+                    app.flush_pending_snapshot_redraw();
+                }
                 act
             })
             .flatten();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.slots.dragging {
+                    app.slots.dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
             0
         }
         WM_MOUSEWHEEL => {
@@ -1948,7 +2084,9 @@ unsafe extern "system" fn settings_wnd_proc(
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
-                if app.settings.dragging || app.settings.slider_dragging {
+                app.note_ui_interaction();
+                let was_dragging = app.settings.dragging || app.settings.slider_dragging;
+                if was_dragging {
                     ReleaseCapture();
                     app.state.dragging_any = false;
                 }
@@ -1961,12 +2099,26 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = app.settings.render(dpi, &app.state);
                     present_immediate(hwnd, &app.settings.canvas);
                 }
+                if was_dragging {
+                    app.flush_pending_snapshot_redraw();
+                }
                 act
             })
             .flatten();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.settings.dragging || app.settings.slider_dragging {
+                    app.settings.dragging = false;
+                    app.settings.slider_dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
             0
         }
         WM_KEYDOWN if (wparam as u16) == VK_ESCAPE => {
@@ -2078,6 +2230,7 @@ unsafe extern "system" fn appearance_wnd_proc(
             let cx = loword_i16(lparam);
             let cy = hiword_i16(lparam);
             let action = with_app(|app| {
+                app.note_ui_interaction();
                 ReleaseCapture();
                 app.state.dragging_any = false;
                 let (act, redraw) = app.appearance.on_mouse_up(cx, cy);
@@ -2089,12 +2242,23 @@ unsafe extern "system" fn appearance_wnd_proc(
                     let _ = app.appearance.render(dpi, &app.state);
                     present_immediate(hwnd, &app.appearance.canvas);
                 }
+                app.flush_pending_snapshot_redraw();
                 act
             })
             .flatten();
             if let Some(act) = action {
                 dispatch_ui_action(act);
             }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if app.appearance.dragging || app.state.dragging_any {
+                    app.appearance.dragging = false;
+                    app.state.dragging_any = false;
+                    app.flush_pending_snapshot_redraw();
+                }
+            });
             0
         }
         WM_KEYDOWN if (wparam as u16) == VK_ESCAPE => {

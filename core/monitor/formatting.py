@@ -11,7 +11,7 @@ import re
 import unicodedata
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 try:
     from core.account_ledger import normalize_account_tier as _ledger_normalize_account_tier
@@ -69,6 +69,249 @@ def compute_weighted_avg_tps(samples: List[Tuple[Optional[float], Optional[float
         if math.isfinite(res) and res > 0.0:
             return res
     return (sum(valid_tpss) / len(valid_tpss)) if valid_tpss else None
+
+
+# ---------------------------------------------------------------------------
+# Robust recent-window average speed (single source of truth for "平均速度").
+# 1:1 with rust/crates/monitor-core/src/formatting.rs::compute_robust_avg_tps;
+# golden vectors in tests/fixtures/tps_robust_golden.json.
+# ---------------------------------------------------------------------------
+
+ROBUST_TPS_WINDOW_STEPS = 10
+ROBUST_TPS_LOOKBACK_STEPS = 20
+_ROBUST_TPS_MIN_STRONG = 3
+_RT_CAP = 32
+_RT_STRONG_MIN_OUT = 64
+_RT_STRONG_MIN_STRM = 1.0
+_RT_WEAK_MIN_OUT = 30
+_RT_WEAK_MIN_STRM = 0.5
+_RT_BURST_RATIO = 1.6
+_RT_BURST_MAX_STRM = 2.5
+_RT_STALL_RATIO = 0.4
+_RT_STALL_MAX_OUT = 200
+_RT_SHIFT_LOW = 0.75
+_RT_SHIFT_HIGH = 1.33
+_RT_WEIGHT_CAP_RATIO = 3.0
+
+
+class RobustTpsStats(NamedTuple):
+    """Result of the robust speed estimators (mirrors Rust `RobustTpsStats`)."""
+
+    value: Optional[float] = None
+    samples: int = 0
+    spread_pct: Optional[float] = None
+    regime_shift: bool = False
+    weak: bool = False
+
+
+def _rt_max_tps(family_max_tps: Optional[float]) -> float:
+    try:
+        fm = float(family_max_tps or 0.0)
+    except (TypeError, ValueError):
+        fm = 0.0
+    return fm if (math.isfinite(fm) and fm > 0.0) else math.inf
+
+
+def _rt_eligible(sample: Any, max_tps: float, min_out: int, min_strm: float) -> Optional[Tuple[float, float, int]]:
+    """Accept `(tps, streaming_sec, output_tokens)` tuples or objects exposing those attributes."""
+    if isinstance(sample, (tuple, list)):
+        if len(sample) < 3:
+            return None
+        tps, strm, out = sample[0], sample[1], sample[2]
+    else:
+        tps = getattr(sample, "tps", None)
+        strm = getattr(sample, "streaming_sec", None)
+        out = getattr(sample, "output_tokens", 0)
+    if tps is None or strm is None or isinstance(tps, bool) or isinstance(strm, bool) or isinstance(out, bool):
+        return None
+    try:
+        tf = float(tps)
+        sf = float(strm)
+        oi = int(out or 0)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not math.isfinite(tf)
+        or tf <= 0.0
+        or tf > max_tps
+        or not math.isfinite(sf)
+        or sf < min_strm
+        or oi < min_out
+    ):
+        return None
+    return (tf, sf, oi)
+
+
+def _rt_median(vals: List[float]) -> float:
+    v = sorted(vals)
+    n = len(v)
+    if n == 0:
+        return 0.0
+    if n % 2 == 1:
+        return v[n // 2]
+    return (v[n // 2 - 1] + v[n // 2]) * 0.5
+
+
+def _rt_is_outlier(slot: Tuple[float, float, int], median_tps: float) -> bool:
+    tps, strm, out = slot
+    burst = tps > _RT_BURST_RATIO * median_tps and strm < _RT_BURST_MAX_STRM
+    stall = tps < _RT_STALL_RATIO * median_tps and out < _RT_STALL_MAX_OUT
+    return burst or stall
+
+
+def _rt_collect_tail(
+    samples: Sequence[Any],
+    span: int,
+    limit: int,
+    max_tps: float,
+    min_out: int,
+    min_strm: float,
+) -> List[Tuple[float, float, int]]:
+    start = max(0, len(samples) - span)
+    limit = min(limit, _RT_CAP)
+    picked: List[Tuple[float, float, int]] = []
+    for s in reversed(samples[start:]):
+        if len(picked) >= limit:
+            break
+        slot = _rt_eligible(s, max_tps, min_out, min_strm)
+        if slot is not None:
+            picked.append(slot)
+    picked.reverse()
+    return picked
+
+
+def _rt_estimate(slots: List[Tuple[float, float, int]], allow_regime: bool, weak: bool) -> RobustTpsStats:
+    if not slots:
+        return RobustTpsStats()
+    cur = list(slots)
+
+    # 1. Regime shift (checked BEFORE outlier pruning so a genuine 3-step fast/slow regime is not
+    # misclassified as 3 independent bursts): latest 3 samples sit on one side of the older median
+    # AND are internally consistent (max/min <= 2.0).
+    regime_shift = False
+    n = len(cur)
+    if allow_regime and n >= 6:
+        m_old = _rt_median([s[0] for s in cur[: n - 3]])
+        lo = _RT_SHIFT_LOW * m_old
+        hi = _RT_SHIFT_HIGH * m_old
+        tail = cur[n - 3 :]
+        all_low = all(s[0] < lo for s in tail)
+        all_high = all(s[0] > hi for s in tail)
+        t_min = min(s[0] for s in tail)
+        t_max = max(s[0] for s in tail)
+        tail_consistent = t_min > 0.0 and (t_max / t_min) <= 2.0
+        if (all_low or all_high) and tail_consistent:
+            start = n - 3
+            while start > 0:
+                t = cur[start - 1][0]
+                if (all_low and t < lo) or (all_high and t > hi):
+                    start -= 1
+                else:
+                    break
+            cur = cur[start:]
+            regime_shift = True
+
+    # 2. Relative burst / stall guard.
+    if len(cur) >= 4:
+        m = _rt_median([s[0] for s in cur])
+        kept = [s for s in cur if not _rt_is_outlier(s, m)]
+        if len(kept) >= 2:
+            cur = kept
+
+    # 3. Trim one fastest (latest on ties) and one slowest (earliest on ties).
+    n = len(cur)
+    if n >= 6:
+        imin = 0
+        imax = 0
+        for i in range(1, n):
+            if cur[i][0] < cur[imin][0]:
+                imin = i
+            if cur[i][0] >= cur[imax][0]:
+                imax = i
+        cur = [s for i, s in enumerate(cur) if i != imin and i != imax]
+
+    # 4. Duration-weighted mean with weight capped at 3x the median duration.
+    n = len(cur)
+    med_strm = _rt_median([s[1] for s in cur])
+    cap = _RT_WEIGHT_CAP_RATIO * med_strm
+    sw = 0.0
+    swt = 0.0
+    for tps, strm, _out in cur:
+        w = min(strm, cap)
+        sw += w
+        swt += w * tps
+    value: Optional[float] = None
+    if sw > 0.0:
+        v = swt / sw
+        if math.isfinite(v) and v > 0.0:
+            value = v
+
+    spread_pct: Optional[float] = None
+    if n >= 3:
+        med_t = _rt_median([s[0] for s in cur])
+        mad = _rt_median([abs(s[0] - med_t) for s in cur])
+        if med_t > 0.0:
+            spread_pct = mad / med_t * 100.0
+
+    return RobustTpsStats(value=value, samples=n, spread_pct=spread_pct, regime_shift=regime_shift, weak=weak)
+
+
+def compute_robust_avg_tps(samples: Sequence[Any], family_max_tps: Optional[float] = 0.0) -> RobustTpsStats:
+    """Low-variance recent average speed over the trailing 10 steps (chronological, one entry per step).
+
+    Strong samples need >= 64 output tokens and >= 1.0s streaming; the window extends to 20 steps only
+    when fewer than 3 strong samples exist; weak 30 tok / 0.5s samples are a last resort (weak=True).
+    """
+    max_tps = _rt_max_tps(family_max_tps)
+    win = ROBUST_TPS_WINDOW_STEPS
+    seq = list(samples or [])
+    slots = _rt_collect_tail(seq, win, win, max_tps, _RT_STRONG_MIN_OUT, _RT_STRONG_MIN_STRM)
+    if len(slots) < _ROBUST_TPS_MIN_STRONG:
+        ext = _rt_collect_tail(seq, ROBUST_TPS_LOOKBACK_STEPS, win, max_tps, _RT_STRONG_MIN_OUT, _RT_STRONG_MIN_STRM)
+        if len(ext) > len(slots):
+            slots = ext
+    weak = False
+    if not slots:
+        slots = _rt_collect_tail(seq, ROBUST_TPS_LOOKBACK_STEPS, win, max_tps, _RT_WEAK_MIN_OUT, _RT_WEAK_MIN_STRM)
+        weak = bool(slots)
+    return _rt_estimate(slots, True, weak)
+
+
+def compute_scope_avg_tps(samples: Sequence[Any], family_max_tps: Optional[float] = 0.0) -> RobustTpsStats:
+    """Scope-wide average speed (detail ranges, pooled per-model rows) without regime truncation."""
+    max_tps = _rt_max_tps(family_max_tps)
+    seq = list(samples or [])
+    slots = [x for x in (_rt_eligible(s, max_tps, _RT_STRONG_MIN_OUT, _RT_STRONG_MIN_STRM) for s in seq) if x is not None]
+    weak = False
+    if not slots:
+        slots = [x for x in (_rt_eligible(s, max_tps, _RT_WEAK_MIN_OUT, _RT_WEAK_MIN_STRM) for s in seq) if x is not None]
+        weak = bool(slots)
+    return _rt_estimate(slots, False, weak)
+
+
+def compute_cacheable_hit_avg(steps: Sequence[Any]) -> Tuple[Optional[float], int]:
+    """Token-weighted hit % over cacheable steps only (hit + abnormal_miss); expected-cold steps excluded.
+
+    Returns (pct, cacheable_step_count); pct is None when no cacheable step exists.
+    """
+    cr_sum = 0
+    tot_sum = 0
+    n = 0
+    for s in steps or []:
+        cls = getattr(s, "classification", "")
+        if cls not in ("hit", "abnormal_miss"):
+            continue
+        n += 1
+        cr = max(0, int(getattr(s, "cache_read_tokens", 0) or 0))
+        tot = int(getattr(s, "total_tokens", 0) or 0)
+        if tot <= 0:
+            tot = cr + max(0, int(getattr(s, "input_tokens", 0) or 0))
+        cr_sum += cr
+        tot_sum += max(0, tot)
+    if n == 0 or tot_sum <= 0:
+        return (None, n)
+    pct = max(0.0, min(100.0, float(cr_sum) / float(tot_sum) * 100.0))
+    return (pct, n)
 
 
 def resolve_gen_clean_tps(
@@ -169,9 +412,18 @@ def _parse_duration_to_sec(raw: str) -> Optional[float]:
 
 
 def _is_light_immune_model(model_name: str) -> bool:
-    """Lightweight models (Hydrogen / Flash) are largely immune to flagship T1/T2 throttling and must not whitewash flagship T2."""
+    """Lightweight models (Hydrogen / Flash / Helium) are largely immune to flagship T1/T2 throttling and must not whitewash flagship T2."""
+    low = (model_name or "").lower()
+    return ("hydrogen" in low) or ("flash" in low) or ("helium" in low)
+
+
+def is_step_discount_light_model(model_name: str) -> bool:
+    """Models counted at the discounted 0.75x weight in the adaptive step limit (Helium stays 1.0x)."""
     low = (model_name or "").lower()
     return ("hydrogen" in low) or ("flash" in low)
+
+
+_is_step_discount_light_model = is_step_discount_light_model
 
 
 def compute_large_ctx_ttft_allowance(context_tokens: int, max_context_tokens: int = 512000) -> float:
@@ -322,8 +574,15 @@ def normalize_model_compare_key(
     if not resolved:
         return ""
     norm = _NORM_MODEL_RE.sub("-", resolved.strip().lower()).strip("-")
+    # Canonical form drops the `4-` generation tag (GetUserStatus labels omit it).
+    for fam in ("neon", "carbon", "hydrogen", "helium", "argon"):
+        src = f"gemini-4-{fam}"
+        if src in norm:
+            norm = norm.replace(src, f"gemini-{fam}")
     if "hydrogen-tiered-" in norm:
         norm = norm.replace("hydrogen-tiered-", "hydrogen-")
+    if "gemini-pro-orchestrator" in norm:
+        norm = norm.replace("gemini-pro-orchestrator", "orchestrator")
     return norm
 
 
@@ -338,6 +597,8 @@ def classify_speed_model_family(
         return "carbon"
     if "neon" in low or "argon" in low:
         return "neon"
+    if "helium" in low or any(k in low for k in ("m556", "m557", "m558", "m559")):
+        return "helium"
     if "hydrogen" in low or "flash" in low:
         return "light"
     if any(k in low for k in ("claude", "opus", "sonnet", "fable", "gpt")):
@@ -364,6 +625,11 @@ def resolve_model_speed_thresholds(
         s_ttft = min(c_ttft, max(25.0, round(c_ttft * (35.0 / 45.0), 2)))
         fs_tps = max(120.0, round(s_tps * 1.8, 2))
         base_deg, base_ok, base_spk, base_ext = 35.0, 25.0, 50.0, 120.0
+    elif fam == "helium":
+        s_tps = max(45.0, round(c_tps * 1.25, 2))
+        s_ttft = min(c_ttft, max(30.0, round(c_ttft * (40.0 / 45.0), 2)))
+        fs_tps = max(100.0, round(s_tps * 2.0, 2))
+        base_deg, base_ok, base_spk, base_ext = 40.0, 28.0, 55.0, 135.0
     elif fam == "3p":
         s_tps = max(20.0, round(c_tps * 0.625, 2))
         s_ttft = c_ttft
@@ -423,6 +689,8 @@ def resolve_model_freshness_window_sec(
         val = int(round(base * (180.0 / 210.0)))
     elif fam in ("neon", "3p"):
         val = int(round(base * (240.0 / 210.0)))
+    elif fam == "helium":
+        val = int(round(base * (150.0 / 210.0)))
     else:
         val = base
     return max(60, min(900, val))
@@ -467,13 +735,67 @@ def format_model_name(raw: str, enum_map: Optional[Dict[str, str]] = None) -> st
     if not resolved:
         return "未知模型"
     low = resolved.strip().lower()
-    norm = _NORM_MODEL_RE.sub("-", low).strip("-")
+    norm = normalize_model_compare_key(resolved)
+    # Longest matching prefix wins, so "...-xhigh" never collapses into the bare family entry.
+    best_prefix = ""
+    best_short = ""
     for prefix, short in MODEL_SHORT_MAP:
-        if prefix in low or prefix in norm:
-            return short
+        if (prefix in low or prefix in norm) and len(prefix) > len(best_prefix):
+            best_prefix, best_short = prefix, short
+    if best_prefix:
+        return best_short
+    generic = format_model_short(norm)
+    if generic:
+        return generic
     if len(resolved) > 18:
         return resolved[:17] + "…"
     return resolved
+
+
+_EFFORT_SHORT = {"xhigh": "XHigh", "high": "High", "medium": "Med", "med": "Med", "low": "Low"}
+
+
+def _title_ascii_word(word: str) -> str:
+    return (word[:1].upper() + word[1:].lower()) if word else ""
+
+
+def format_model_short(norm_key: str) -> Optional[str]:
+    """Regex-free generic short name: gemini-<name>-<effort> -> 'Name Effort', orchestrator-<name> -> 'Orch Name'."""
+    key = (norm_key or "").strip().strip("-")
+    if key.startswith("orchestrator"):
+        rest = key[len("orchestrator"):].lstrip("-")
+        if not rest:
+            return "Orchestrator"
+        name = rest.split("-")[0]
+        if not name or not (name.isascii() and name.isalpha()):
+            return None
+        return f"Orch {_title_ascii_word(name)}"
+    if not key.startswith("gemini-"):
+        return None
+    rest = key[len("gemini-"):]
+    if rest.startswith("4-"):
+        rest = rest[2:]
+    parts = [p for p in rest.split("-") if p]
+    if not parts:
+        return None
+    name = parts[0]
+    if not (name.isascii() and name.isalpha()):
+        return None
+    effort: Optional[str] = None
+    unknown = False
+    for p in parts[1:]:
+        if p == "tiered":
+            continue
+        e = _EFFORT_SHORT.get(p)
+        if e is None:
+            unknown = True
+        elif effort is None:
+            effort = e
+    if effort is not None:
+        return f"{_title_ascii_word(name)} {effort}"
+    if not unknown:
+        return _title_ascii_word(name)
+    return None
 
 
 def format_tokens(count: int) -> str:
@@ -562,6 +884,108 @@ def format_freshness_status(
             "red",
         )
     return ("已冷却", "orange")
+
+
+FRESHNESS_BAR_PREFIX = "保鲜 "
+
+
+def format_freshness_bar_value(
+    zone: str,
+    remaining_sec: Optional[int] = None,
+    hit_prob_pct: Optional[int] = None,
+    consec_miss: int = 0,
+    invalid_reason: str = "",
+) -> Tuple[str, str]:
+    """Capsule freshness value (without the grey '保鲜 ' prefix) and semantic color key."""
+    if zone == "invalid":
+        cm = int(consec_miss or 0)
+        if cm > 0 or invalid_reason:
+            col = "red" if is_severe_freshness_invalid(invalid_reason, cm) else "orange"
+        else:
+            col = "red"
+        return ("失效", col)
+    if zone in ("safe", "warn"):
+        if remaining_sec is not None and int(remaining_sec) > 0:
+            rem = int(remaining_sec)
+            return (format_countdown(rem), "green" if (zone == "safe" and rem > 60) else "orange")
+        return ("—", "muted")
+    if zone == "rescue":
+        return ((f"抢救{int(hit_prob_pct)}%" if hit_prob_pct is not None else "抢救"), "orange")
+    if zone == "expired":
+        return ("已冷", "red")
+    return ("—", "muted")
+
+
+def format_freshness_card_main(
+    zone: str,
+    remaining_sec: Optional[int] = None,
+    expire_remaining_sec: Optional[int] = None,
+    hit_prob_pct: Optional[int] = None,
+    consec_miss: int = 0,
+    invalid_reason: str = "",
+) -> Tuple[str, str]:
+    """Freshness card main value and color key (expire_remaining_sec = T_expired - elapsed)."""
+    prob = f" · 命中 {int(hit_prob_pct)}%" if hit_prob_pct is not None else ""
+    if zone == "invalid":
+        cm = int(consec_miss or 0)
+        txt = f"缓存失效（连掉 {cm} 步）" if cm >= 2 else "缓存失效"
+        is_sev = is_severe_freshness_invalid(invalid_reason, cm) if (cm > 0 or invalid_reason) else False
+        return (txt, "red" if is_sev else "orange")
+    if zone in ("safe", "warn"):
+        if remaining_sec is not None:
+            rem = int(remaining_sec)
+            if rem > 60 and zone == "safe":
+                return (f"剩 {format_countdown(rem)}{prob}", "green")
+            if rem > 0:
+                return (f"即将转抢救 {format_countdown(rem)}{prob}", "orange")
+        return ("闲置", "muted")
+    if zone == "rescue":
+        txt = f"抢救中{prob}"
+        if expire_remaining_sec is not None and int(expire_remaining_sec) > 0:
+            txt += f" · 再 {format_countdown(int(expire_remaining_sec))} 转冷"
+        return (txt, "orange")
+    if zone == "expired":
+        if hit_prob_pct is not None and int(hit_prob_pct) >= 40:
+            return (f"超观测窗 · 估命中 {int(hit_prob_pct)}%", "orange")
+        return ("已冷 · 命中 <40%", "red")
+    return ("闲置", "muted")
+
+
+def format_window_short(sec: int) -> str:
+    """Compact window length: 45s / 3m / 2m45s."""
+    s = max(0, int(sec or 0))
+    if s < 60:
+        return f"{s}s"
+    if s % 60 == 0:
+        return f"{s // 60}m"
+    return f"{s // 60}m{s % 60:02d}s"
+
+
+def format_freshness_card_header(t_safe_sec: int, t_expire_sec: Optional[int] = None, basis: str = "") -> str:
+    """Card header '大上下文缓存保鲜 · 安全 10m / 过期 30m' (or '长效 ≥30m'), plus '(先验)' until measured."""
+    ts = int(t_safe_sec or 0)
+    if ts >= 1800:
+        s = "大上下文缓存保鲜 · 长效 ≥30m"
+    else:
+        s = f"大上下文缓存保鲜 · 安全 {format_window_short(ts)}"
+        if t_expire_sec is not None and int(t_expire_sec) > ts:
+            s += f" / 过期 {format_window_short(int(t_expire_sec))}"
+    b = (basis or "").strip()
+    if b and b != "measured":
+        s += " (先验)"
+    return s
+
+
+def format_thousands(n: int) -> str:
+    return f"{max(0, int(n or 0)):,}"
+
+
+def format_freshness_survival_line(family_label: str, points: Sequence[Tuple[int, float]], n_eff: int) -> str:
+    """Tooltip line 'Neon 实测：3m 92%｜5m 89%｜10m 82% · 近3天加权 n=68,969'."""
+    body = "｜".join(
+        f"{format_window_short(int(gap))} {max(0.0, min(100.0, float(p) * 100.0)):.0f}%" for gap, p in points
+    )
+    return f"{family_label} 实测：{body} · 近3天加权 n={format_thousands(n_eff)}"
 
 
 def truncate_display_width(text: str, max_cols: int = 18) -> str:

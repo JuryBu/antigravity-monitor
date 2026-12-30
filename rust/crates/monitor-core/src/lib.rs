@@ -8,6 +8,7 @@ pub mod constants;
 pub mod diagnostics;
 pub mod engine;
 pub mod formatting;
+pub mod freshness_stats;
 pub mod ledger;
 pub mod log_tailer;
 pub mod models;

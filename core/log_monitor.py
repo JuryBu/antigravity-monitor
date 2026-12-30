@@ -177,6 +177,13 @@ from core.monitor.engine_diagnostics import DiagnosticsAndEvaluationMixin
 from core.monitor.engine_poll import PollPipelineMixin
 from core.monitor.engine_quota import QuotaAndAccountMixin
 from core.monitor.engine_transcripts import TranscriptAndHistoryMixin
+from core.monitor.freshness_stats import (
+    FRESH_STATS_FILE_NAME,
+    FreshnessCurve,
+    FreshnessStatsStore,
+    eval_idle_rewarm_streak,
+    fresh_family_index,
+)
 
 
 class AntigravityMonitorEngine(
@@ -216,6 +223,9 @@ class AntigravityMonitorEngine(
         vscdb_path = base_paths.get("vscdb_path")
         annotations_dir = base_paths.get("annotations_dir")
         global_rules_path = base_paths.get("global_rules_path")
+        freshness_stats_path = base_paths.get("freshness_stats_path")
+        if freshness_stats_path is None and not paths:
+            freshness_stats_path = Path(APP_ROOT) / FRESH_STATS_FILE_NAME
         # In isolated test harnesses where daemon_dir is overridden without explicit ledger_path/cockpit_logs_dir/vscdb_path/annotations_dir/global_rules_path/diag_log_path,
         # avoid reading the host's real Cockpit logs, VSCode state DB, annotations, GEMINI.md, or polluting the real local ledger/diag files.
         if paths and "ledger_path" not in paths:
@@ -314,6 +324,16 @@ class AntigravityMonitorEngine(
         self._model_enum_map: "OrderedDict[str, str]" = OrderedDict()
         self._model_enum_map_version: int = 0
         self._quota_sample_rings: "OrderedDict[Tuple[str, str], Deque[Tuple[float, Optional[float], Optional[float], str, str]]]" = OrderedDict()
+        # Dynamic cache freshness statistics (sidecar fresh_stats_v1.json; never written in read_only mode)
+        self.freshness_stats_path: Optional[Path] = Path(freshness_stats_path) if freshness_stats_path is not None else None
+        loaded_store: Optional[FreshnessStatsStore] = None
+        if self.freshness_stats_path is not None and self.freshness_stats_path.is_file():
+            loaded_store = FreshnessStatsStore.load_from_path(str(self.freshness_stats_path))
+        self._freshness_store: FreshnessStatsStore = loaded_store if loaded_store is not None else FreshnessStatsStore()
+        self._freshness_needs_backfill: bool = not self._freshness_store.has_measured_data()
+        self._fresh_fed_ts: "OrderedDict[str, float]" = OrderedDict()
+        self._fresh_last_save_ts: float = 0.0
+        self._last_primary_cid: str = ""
 
 
 def main() -> None:

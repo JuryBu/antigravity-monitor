@@ -100,6 +100,27 @@ def _merge_degraded_kind(a: str, b: str, is_major_degraded: bool) -> str:
     return ka if _DEGRADED_KIND_SEVERITY.get(ka, 0) >= _DEGRADED_KIND_SEVERITY.get(kb, 0) else kb
 
 
+# Degradation source (``src``): 0=legacy, 1=verified (503>=2 / t3), 2=inference timeout, 3=non-inference
+_DEG_SRC_RANK: Dict[int, int] = {3: 0, 0: 1, 2: 2, 1: 3}
+
+
+def _normalize_deg_src(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return val if val in (0, 1, 2, 3) else 0
+
+
+def _merge_deg_src(a: Any, b: Any) -> int:
+    """Keep the most credible source when merging two records of the same hour."""
+    sa = _normalize_deg_src(a)
+    sb = _normalize_deg_src(b)
+    return sa if _DEG_SRC_RANK.get(sa, 1) >= _DEG_SRC_RANK.get(sb, 1) else sb
+
+
 def _is_invalid_label(raw: str) -> bool:
     clean = (raw or "").strip().lower()
     return clean in _INVALID_ACCOUNT_LABELS or clean.startswith("离*")
@@ -141,6 +162,8 @@ class AccountSwitchLedger:
         self._hourly_step_buckets: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._account_tiers: Dict[str, Dict[str, Any]] = {}
         self._rule_change_timestamps: List[float] = []
+        self._adaptive_anchors: Dict[str, Tuple[int, float]] = {}
+        self._anchor_saved: Dict[str, Tuple[int, float]] = {}
         self._cockpit_cache: Dict[str, Tuple[Tuple[int, int], List[Tuple[float, str]]]] = {}
         self._load_own()
 
@@ -371,6 +394,7 @@ class AccountSwitchLedger:
                     lt_cnt = 0
                     p3_cnt = 0
                     uc_k = 0
+                    src = 0
                     if isinstance(val, int) and not isinstance(val, bool):
                         if not (0 <= val <= 500_000):
                             continue
@@ -411,6 +435,7 @@ class AccountSwitchLedger:
                         lt_cnt = self._parse_optional_bucket_int(val, "lt", "light_steps", 500_000)
                         p3_cnt = self._parse_optional_bucket_int(val, "p3", "third_party_steps", 500_000)
                         uc_k = self._parse_optional_bucket_int(val, "uc", "uncached_k", 500_000_000)
+                        src = _normalize_deg_src(val.get("src", 0))
                     else:
                         continue
                     if steps == 0 and not degraded and not dk:
@@ -427,6 +452,7 @@ class AccountSwitchLedger:
                             "lt": lt_cnt,
                             "p3": p3_cnt,
                             "uc": uc_k,
+                            "src": src,
                         }
                     else:
                         merged_deg = bool(prev["degraded"]) or degraded
@@ -449,6 +475,7 @@ class AccountSwitchLedger:
                             "lt": max(int(prev.get("lt", 0)), lt_cnt),
                             "p3": max(int(prev.get("p3", 0)), p3_cnt),
                             "uc": max(int(prev.get("uc", 0)), uc_k),
+                            "src": _merge_deg_src(prev.get("src", 0), src),
                         }
         trimmed_hourly: Dict[str, Dict[int, Dict[str, Any]]] = {}
         active_hourly_accts = [
@@ -462,6 +489,28 @@ class AccountSwitchLedger:
             trimmed_hourly[lbl] = {hk: hmap[hk] for hk in sorted(hmap.keys())[-336:]}
         self._hourly_step_buckets = trimmed_hourly
 
+        anchors: Dict[str, Tuple[int, float]] = {}
+        raw_anchors = data.get("adaptive_anchors")
+        if isinstance(raw_anchors, dict):
+            for raw_acct, rec in raw_anchors.items():
+                lbl = _mask_short(str(raw_acct))
+                if not lbl or _is_invalid_label(lbl) or not isinstance(rec, dict):
+                    continue
+                a_val = self._parse_strict_int(rec.get("a"))
+                raw_ts = rec.get("ts")
+                if a_val is None or not (1 <= a_val <= 500_000) or isinstance(raw_ts, bool):
+                    continue
+                try:
+                    ts_val = float(raw_ts)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(ts_val) or ts_val <= 0.0:
+                    continue
+                anchors[lbl.lower()] = (a_val, ts_val)
+        if len(anchors) > 32:
+            anchors = dict(sorted(anchors.items(), key=lambda kv: kv[1][1])[-32:])
+        self._adaptive_anchors = anchors
+        self._anchor_saved = dict(anchors)
     def _save_own(self) -> None:
         if self.read_only or self.ledger_path is None:
             return
@@ -519,7 +568,8 @@ class AccountSwitchLedger:
                         lt_cnt = max(0, min(500_000, int(rec.get("lt", 0) or 0)))
                         p3_cnt = max(0, min(500_000, int(rec.get("p3", 0) or 0)))
                         uc_k = max(0, min(500_000_000, int(rec.get("uc", 0) or 0)))
-                        has_extra = bool(dk) or (m_cnt > 0) or (sub_cnt > 0) or (lt_cnt > 0) or (p3_cnt > 0) or (uc_k > 0)
+                        src = _normalize_deg_src(rec.get("src", 0))
+                        has_extra = bool(dk) or (m_cnt > 0) or (sub_cnt > 0) or (lt_cnt > 0) or (p3_cnt > 0) or (uc_k > 0) or (src > 0)
                         if degraded or has_extra:
                             item: Dict[str, Any] = {"s": steps}
                             if degraded:
@@ -541,6 +591,8 @@ class AccountSwitchLedger:
                                 item["p3"] = p3_cnt
                             if uc_k > 0:
                                 item["uc"] = uc_k
+                            if src > 0:
+                                item["src"] = src
                             acct_out[str(hk)] = item
                         elif steps > 0:
                             # Compact legacy format: bare int for pure step counts without degradation/metadata
@@ -551,6 +603,12 @@ class AccountSwitchLedger:
                     out_obj["hourly_step_buckets"] = trimmed_hourly_out
             if self._rule_change_timestamps:
                 out_obj["rule_change_timestamps"] = [round(ts, 3) for ts in self._rule_change_timestamps[-64:]]
+            if self._adaptive_anchors:
+                keep_anchors = sorted(self._adaptive_anchors.items(), key=lambda kv: kv[1][1])[-32:]
+                out_obj["adaptive_anchors"] = {
+                    lbl: {"a": int(a_val), "ts": round(float(ts_val), 3)} for lbl, (a_val, ts_val) in keep_anchors
+                }
+                self._anchor_saved = dict(keep_anchors)
             payload = json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n"
             tmp = self.ledger_path.with_name(f"{self.ledger_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
             tmp.write_text(payload, encoding="utf-8")
@@ -796,6 +854,7 @@ class AccountSwitchLedger:
                         "lt": int(rec.get("lt", 0) or 0),
                         "p3": int(rec.get("p3", 0) or 0),
                         "uc": int(rec.get("uc", 0) or 0),
+                        "src": _normalize_deg_src(rec.get("src", 0)),
                     }
                 else:
                     m_deg = bool(prev.get("degraded", False)) or bool(rec.get("degraded", False))
@@ -818,6 +877,7 @@ class AccountSwitchLedger:
                         "lt": max(int(prev.get("lt", 0) or 0), int(rec.get("lt", 0) or 0)),
                         "p3": max(int(prev.get("p3", 0) or 0), int(rec.get("p3", 0) or 0)),
                         "uc": max(int(prev.get("uc", 0) or 0), int(rec.get("uc", 0) or 0)),
+                        "src": _merge_deg_src(prev.get("src", 0), rec.get("src", 0)),
                     }
         return merged
 
@@ -830,6 +890,7 @@ class AccountSwitchLedger:
         hour_meta: Optional[Dict[int, Dict[str, Any]]] = None,
         degraded_kinds: Optional[Dict[int, str]] = None,
         deg_min: Optional[int] = None,
+        degraded_srcs: Optional[Dict[int, int]] = None,
     ) -> bool:
         """Throttled privacy-safe persistence of per-account UTC hourly step, degradation & pool metadata buckets."""
         if self.read_only:
@@ -903,6 +964,14 @@ class AccountSwitchLedger:
                     is_major_degraded=(hk in clean_deg or dk_norm in _MAJOR_DEGRADED_KINDS),
                 )
 
+        clean_srcs: Dict[int, int] = {}
+        if isinstance(degraded_srcs, dict):
+            for hk_raw, src_raw in degraded_srcs.items():
+                hk = self._parse_strict_int(hk_raw)
+                if hk is None or hk < min_valid_h or hk > max_valid_h:
+                    continue
+                clean_srcs[hk] = _merge_deg_src(clean_srcs.get(hk, 0), src_raw)
+
         clean_meta: Dict[int, Dict[str, int]] = {}
         if isinstance(hour_meta, dict):
             for hk_raw, meta_raw in hour_meta.items():
@@ -949,6 +1018,7 @@ class AccountSwitchLedger:
             cur_lt = cmeta["lt"] if cmeta else 0
             cur_p3 = cmeta["p3"] if cmeta else 0
             cur_uc = cmeta["uc"] if cmeta else 0
+            cur_src = clean_srcs.get(hk, 0) if is_deg else 0
 
             prev = existing_hmap.get(hk)
             if prev is None:
@@ -968,6 +1038,7 @@ class AccountSwitchLedger:
                     "lt": cur_lt,
                     "p3": cur_p3,
                     "uc": cur_uc,
+                    "src": cur_src,
                 }
                 dirty = True
             else:
@@ -980,6 +1051,7 @@ class AccountSwitchLedger:
                 prev_lt = int(prev.get("lt", 0) or 0)
                 prev_p3 = int(prev.get("p3", 0) or 0)
                 prev_uc = int(prev.get("uc", 0) or 0)
+                prev_src = _normalize_deg_src(prev.get("src", 0))
 
                 new_steps = max(prev_steps, cur_steps)
                 new_deg = prev_deg or is_deg
@@ -994,6 +1066,7 @@ class AccountSwitchLedger:
                 new_lt = max(prev_lt, cur_lt)
                 new_p3 = max(prev_p3, cur_p3)
                 new_uc = max(prev_uc, cur_uc)
+                new_src = _merge_deg_src(prev_src, cur_src) if new_deg else 0
                 if new_steps == 0 and not new_deg and not new_dk:
                     continue
                 pending_updates[hk] = {
@@ -1006,6 +1079,7 @@ class AccountSwitchLedger:
                     "lt": new_lt,
                     "p3": new_p3,
                     "uc": new_uc,
+                    "src": new_src,
                 }
                 prev_has_meta = (prev_m > 0) or (prev_sub > 0) or (prev_lt > 0) or (prev_p3 > 0) or (prev_uc > 0)
                 new_has_meta = (new_m > 0) or (new_sub > 0) or (new_lt > 0) or (new_p3 > 0) or (new_uc > 0)
@@ -1017,6 +1091,7 @@ class AccountSwitchLedger:
                     or dk_upgraded
                     or (new_has_meta and not prev_has_meta)
                     or (new_p3 - prev_p3) >= 25
+                    or new_src != prev_src
                 ):
                     dirty = True
 
@@ -1039,6 +1114,50 @@ class AccountSwitchLedger:
                 key=lambda k: max(self._hourly_step_buckets[k].keys()) if self._hourly_step_buckets[k] else -1,
             )
             self._hourly_step_buckets.pop(oldest_acct, None)
+        self._save_own()
+        return True
+
+    def get_adaptive_anchor(self, short_label: str) -> Optional[Tuple[int, float]]:
+        """Return the persisted v3 ``(anchor_alert, anchor_ts)`` for a masked account, if any."""
+        lbl = _mask_short(short_label)
+        if not lbl or _is_invalid_label(lbl):
+            return None
+        return self._adaptive_anchors.get(lbl.lower())
+
+    def set_adaptive_anchor(self, short_label: str, anchor_alert: int, now_ts: float) -> bool:
+        """Update the v3 anchor in memory (also when read_only); persist when it moved >=100 steps or >=1h.
+
+        Callers must NOT call this while ``rate_limited_hold`` is set, so the daily anti-drop floor keeps
+        compounding from the original anchor instead of ratcheting down on every poll.
+        """
+        lbl = _mask_short(short_label)
+        if not lbl or _is_invalid_label(lbl) or isinstance(anchor_alert, bool) or isinstance(now_ts, bool):
+            return False
+        try:
+            a_val = int(anchor_alert)
+            ts_val = float(now_ts)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (1 <= a_val <= 500_000) or not math.isfinite(ts_val) or ts_val <= 0.0:
+            return False
+        key = lbl.lower()
+        prev = self._adaptive_anchors.get(key)
+        saved = self._anchor_saved.get(key)
+        ref = saved if saved is not None else prev
+        # Never bump in-memory anchor timestamp on every 2.5s poll unless moved >=100 steps or >=1h elapsed
+        if ref is not None and abs(ref[0] - a_val) < 100 and (ts_val - ref[1]) < 3600.0:
+            return False
+        self._adaptive_anchors[key] = (a_val, ts_val)
+        if len(self._adaptive_anchors) > 32:
+            oldest = min(
+                (k for k in self._adaptive_anchors if k != key),
+                key=lambda k: self._adaptive_anchors[k][1],
+                default=None,
+            )
+            if oldest is not None:
+                self._adaptive_anchors.pop(oldest, None)
+        if self.read_only:
+            return False
         self._save_own()
         return True
 

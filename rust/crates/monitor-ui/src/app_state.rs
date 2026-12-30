@@ -8,7 +8,7 @@ use monitor_core::models::{
     ConversationDetailReport, MonitorSnapshot, SlotCleanupResult, SlotInventorySnapshot,
     UpdateCheckResult,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -46,6 +46,9 @@ pub const WM_APP_CLEANUP_DONE: u32 = 0x8004;
 pub const WM_APP_TRAY: u32 = 0x8005;
 pub const WM_APP_DETAIL_READY: u32 = 0x8006;
 pub const WM_APP_SLOTS_READY: u32 = 0x8007;
+
+/// Detail reports kept in memory at most (each can pin thousands of `DetailPoint`s).
+pub const DETAIL_REPORTS_CAP: usize = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessResourceStats {
@@ -273,8 +276,14 @@ pub struct SharedUiState {
     pub latest_update: Option<UpdateCheckResult>,
     pub last_cleanup: Option<SlotCleanupResult>,
     pub detail_reports: HashMap<String, ConversationDetailReport>,
+    /// Insertion order for `detail_reports` LRU eviction (oldest first).
+    pub detail_report_order: VecDeque<String>,
     pub toast_banner: Option<(String, bool, Instant)>,
     pub dragging_any: bool,
+    /// A snapshot arrived while dragging; repaint once after the drag ends.
+    pub pending_snapshot_redraw: bool,
+    /// Last user interaction (hover / click / toast / copy feedback) for idle timer slow-down.
+    pub last_interaction_at: Option<Instant>,
 }
 
 impl SharedUiState {
@@ -302,8 +311,57 @@ impl SharedUiState {
             latest_update: None,
             last_cleanup: None,
             detail_reports: HashMap::new(),
+            detail_report_order: VecDeque::new(),
             toast_banner: None,
             dragging_any: false,
+            pending_snapshot_redraw: false,
+            last_interaction_at: None,
+        }
+    }
+
+    /// Store a detail report, evicting the oldest beyond `DETAIL_REPORTS_CAP`.
+    pub fn insert_detail_report(&mut self, cid: String, report: ConversationDetailReport) {
+        self.detail_report_order.retain(|c| c != &cid);
+        self.detail_report_order.push_back(cid.clone());
+        self.detail_reports.insert(cid, report);
+        while self.detail_report_order.len() > DETAIL_REPORTS_CAP {
+            if let Some(old) = self.detail_report_order.pop_front() {
+                self.detail_reports.remove(&old);
+            }
+        }
+        if self.detail_reports.len() > self.detail_report_order.len() {
+            let order = &self.detail_report_order;
+            self.detail_reports.retain(|k, _| order.iter().any(|c| c == k));
+        }
+    }
+
+    /// Drop one detail report (detail window closed) and return its memory to the allocator.
+    pub fn release_detail_report(&mut self, cid: &str) {
+        self.detail_reports.remove(cid);
+        self.detail_report_order.retain(|c| c != cid);
+        if self.detail_reports.is_empty() {
+            self.detail_reports.shrink_to_fit();
+            self.detail_report_order.shrink_to_fit();
+        }
+    }
+
+    /// Drop every detail report.
+    pub fn clear_detail_reports(&mut self) {
+        self.detail_reports.clear();
+        self.detail_report_order.clear();
+        self.detail_reports.shrink_to_fit();
+        self.detail_report_order.shrink_to_fit();
+    }
+
+    pub fn note_interaction(&mut self) {
+        self.last_interaction_at = Some(Instant::now());
+    }
+
+    /// True when no interaction happened within `idle_ms` (never interacted counts as idle).
+    pub fn is_interaction_idle(&self, idle_ms: u64) -> bool {
+        match self.last_interaction_at {
+            Some(at) => at.elapsed().as_millis() >= u128::from(idle_ms),
+            None => true,
         }
     }
 

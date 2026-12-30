@@ -13,7 +13,8 @@ use crate::topmost::get_virtual_screen_bounds;
 use chrono::{Local, TimeZone};
 use monitor_core::constants::{cache_reason_cn, cold_short_badge};
 use monitor_core::formatting::{
-    format_countdown, format_delta_tokens, format_media_size, format_tokens,
+    compute_scope_avg_tps, format_countdown, format_delta_tokens, format_media_size, format_tokens,
+    TpsStepSample,
 };
 use monitor_core::models::{ConversationDetailReport, DetailPoint};
 use monitor_core::serializers::format_detail_text_report;
@@ -58,6 +59,9 @@ pub struct DetailWindowView {
     pub drag_start_screen: (i32, i32),
     pub drag_win_start: (i32, i32),
     pub copy_feedback_ticks: u8,
+    /// Conversation whose detail report should be released from `SharedUiState` after close
+    /// (drained by the window owner via `take_pending_release`).
+    pub pending_release_cid: Option<String>,
 }
 
 impl Default for DetailWindowView {
@@ -80,6 +84,7 @@ impl Default for DetailWindowView {
             drag_start_screen: (0, 0),
             drag_win_start: (0, 0),
             copy_feedback_ticks: 0,
+            pending_release_cid: None,
         }
     }
 }
@@ -88,10 +93,19 @@ impl DetailWindowView {
     pub fn release_resources(&mut self) {
         self.canvas.release();
         self.hit_zones.clear();
+        self.hit_zones.shrink_to_fit();
+        if !self.conv_id.is_empty() {
+            self.pending_release_cid = Some(self.conv_id.clone());
+        }
         self.visible = false;
         self.dragging = false;
         self.hover_idx = None;
         self.locked_idx = None;
+    }
+
+    /// Conversation id whose cached detail report can now be dropped (call after hiding).
+    pub fn take_pending_release(&mut self) -> Option<String> {
+        self.pending_release_cid.take()
     }
 
     pub fn open_for(&mut self, conv_id: &str) {
@@ -100,6 +114,7 @@ impl DetailWindowView {
             self.hover_idx = None;
             self.locked_idx = None;
         }
+        self.pending_release_cid = None;
         self.visible = true;
     }
 
@@ -229,6 +244,9 @@ impl DetailWindowView {
         match hit {
             DetailHit::CloseBtn | DetailHit::BtnCloseBottom => {
                 self.visible = false;
+                if !self.conv_id.is_empty() {
+                    self.pending_release_cid = Some(self.conv_id.clone());
+                }
                 (None, true)
             }
             DetailHit::RangeTab(mode) => {
@@ -387,7 +405,21 @@ impl DetailWindowView {
         let abn_n = pts.iter().filter(|p| p.classification == "abnormal_miss").count();
         let cold_n = pts.iter().filter(|p| p.classification == "expected_cold").count();
         let cacheable_n = hit_n + abn_n;
-        let hit_pct = if cacheable_n > 0 {
+        // Token-weighted over cacheable steps (same definition as the panel "平均命中").
+        let (mut cr_sum, mut tot_sum) = (0i64, 0i64);
+        for p in pts.iter().filter(|p| p.classification == "hit" || p.classification == "abnormal_miss") {
+            let cr = p.cache_read_tokens.max(0);
+            let tot = if p.total_tokens > 0 {
+                p.total_tokens
+            } else {
+                cr.saturating_add(p.input_tokens.max(0))
+            };
+            cr_sum = cr_sum.saturating_add(cr);
+            tot_sum = tot_sum.saturating_add(tot.max(0));
+        }
+        let hit_pct = if tot_sum > 0 {
+            ((cr_sum as f64) / (tot_sum as f64) * 100.0).clamp(0.0, 100.0)
+        } else if cacheable_n > 0 {
             (hit_n as f64 / cacheable_n as f64) * 100.0
         } else {
             100.0
@@ -408,12 +440,17 @@ impl DetailWindowView {
         };
         let ttft_max = ttfts.last().copied();
 
-        let tps_vals: Vec<f64> = pts.iter().filter_map(|p| p.tps).collect();
-        let tps_avg = if tps_vals.is_empty() {
-            None
-        } else {
-            Some(tps_vals.iter().sum::<f64>() / tps_vals.len() as f64)
-        };
+        let tps_samples: Vec<TpsStepSample> = pts
+            .iter()
+            .map(|p| TpsStepSample {
+                tps: p.tps,
+                streaming_sec: p.streaming_sec,
+                output_tokens: p.output_tokens,
+            })
+            .collect();
+        let tps_stats = compute_scope_avg_tps(&tps_samples, 0.0);
+        drop(tps_samples);
+        let tps_avg = tps_stats.value;
 
         // 4 KPI Cards Row
         let kpi_h = dpi.px(74);
@@ -433,7 +470,7 @@ impl DetailWindowView {
 
         let cache_col = if abn_n > 0 && hit_pct < 70.0 { t.red } else if abn_n > 0 { t.orange } else { t.green };
         let cache_sub = format!("中{hit_n} 异{abn_n} 冷{cold_n}");
-        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap), &format!("{scope_label}缓存命中"), &format!("{hit_pct:.1}%"), cache_col, &cache_sub, if abn_n > 0 { t.red } else { t.text_secondary });
+        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap), &format!("{scope_label}平均命中"), &format!("{hit_pct:.1}%"), cache_col, &cache_sub, if abn_n > 0 { t.red } else { t.text_secondary });
 
         let ttft_big = ttft_avg.map(|v| format!("均 {v:.1}s")).unwrap_or_else(|| "—".into());
         let ttft_col = match ttft_avg {
@@ -457,7 +494,7 @@ impl DetailWindowView {
             "保鲜空闲".to_string()
         };
         let fresh_col = if rep.freshness_remaining_sec.is_some() { t.green } else if !rep.freshness_invalid_reason.is_empty() { t.orange } else { t.text_muted };
-        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap) * 3, &format!("生成吞吐 / 保鲜 ({scope_label})"), &tps_big, t.text_primary, &fresh_sub, fresh_col);
+        draw_kpi(&mut self.canvas, pad + (kpi_w + kpi_gap) * 3, &format!("平均速度 / 保鲜 ({scope_label})"), &tps_big, t.text_primary, &fresh_sub, fresh_col);
 
         y += kpi_h + dpi.px(10);
 

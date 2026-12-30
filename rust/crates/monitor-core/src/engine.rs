@@ -3,27 +3,32 @@
 //! conversation detail reports, and local slot management.
 //! 1:1 port of `core/monitor/engine_poll.py` + `engine_transcripts.py` + `engine_detail.py`.
 
-use crate::adaptive_steps::{compute_adaptive_steps_v2, AdaptiveStepsInput};
+use crate::adaptive_steps::{compute_adaptive_steps_v3, AdaptiveStepsInput};
 use crate::config::MonitorConfig;
 use crate::constants::{
     history_range_labels, FRESHNESS_RESCUE_WINDOW_SEC, MIN_PROTECT_AGE_MIN,
     T1_CONSEC_MISS_THRESHOLD,
 };
 use crate::diagnostics::{
-    annotate_log_events_with_conversations, compute_smoothed_conv_tps, evaluate_conv_speed_window,
+    annotate_log_events_with_conversations, compute_robust_conv_tps, evaluate_conv_speed_window,
     evaluate_health, ConvErrorMatchSource, HealthEvalInput,
 };
 use crate::formatting::{
-    clean_model_hint, compute_freshness_zone, compute_large_ctx_ttft_allowance,
-    compute_weighted_avg_tps, format_bytes_human, format_freshness_invalid_reason,
-    format_model_name, format_relative_age, is_light_immune_model, mask_short_account,
-    normalize_tier_norm, now_epoch_f64, resolve_gen_clean_tps, resolve_model_freshness_window_sec,
-    resolve_model_label, resolve_model_speed_thresholds,
+    clean_model_hint, compute_cacheable_hit_avg, compute_freshness_zone,
+    compute_large_ctx_ttft_allowance, compute_scope_avg_tps, format_bytes_human,
+    format_freshness_invalid_reason, format_model_name, format_relative_age,
+    is_light_immune_model, is_step_discount_light_model, mask_short_account,
+    max_plausible_tps_for_model, normalize_model_compare_key, normalize_tier_norm, now_epoch_f64,
+    resolve_gen_clean_tps, resolve_model_label, resolve_model_speed_thresholds, TpsStepSample,
+};
+use crate::freshness_stats::{
+    fresh_family_index, hash_cid, observation_gap_sec, survival_outcome, FreshnessStatsStore,
 };
 use crate::ledger::{
-    merge_degraded_kind, pick_preferred_deg_at, tier_deg_min, AccountSwitchLedger, HourlyBucket,
+    merge_deg_src, merge_degraded_kind, pick_preferred_deg_at, tier_deg_min, AccountSwitchLedger,
+    HourlyBucket,
 };
-use crate::log_tailer::LanguageServerLogTailer;
+use crate::log_tailer::{LanguageServerLogTailer, TimeoutKind};
 use crate::models::{
     AccountQuotaInfo, ConversationDetailReport, ConversationSummary, DetailPoint, GenMetrics,
     LogEvent, ModelPerfStats, MonitorSnapshot, SlotCleanupResult, SlotInventorySnapshot,
@@ -36,13 +41,13 @@ use crate::sqlite_reader::{
     read_summaries_db, read_vscdb_titles_for, ConversationDbReader, SummaryDbRow,
 };
 use crate::step_classifier::{
-    align_steps_with_gen_history, classify_steps, compute_pressure, freshness_sort_key,
-    reconcile_model_switches_from_gens,
+    align_steps_with_gen_history, classify_steps, classify_steps_with_freshness, compute_pressure,
+    freshness_sort_key, reconcile_model_switches_from_gens,
 };
-use crate::transcripts::{TranscriptCacheEntry, TranscriptScanner};
+use crate::transcripts::{scan_recent_freshness_obs, TranscriptCacheEntry, TranscriptScanner};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MIN_CACHEABLE_TOKENS: i64 = 32_000;
@@ -103,6 +108,31 @@ fn classify_model_pool(resolved_label: &str, raw_model: &str) -> &'static str {
     } else {
         "gemini"
     }
+}
+
+fn summaries_db_file_stamp(path: &Path) -> Option<(i128, u64, i128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mt = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    let sz = meta.len();
+    let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let (w_mt, w_sz) = std::fs::metadata(&wal_path)
+        .ok()
+        .map(|wm| {
+            let m = wm
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            (m, wm.len())
+        })
+        .unwrap_or((0, 0));
+    Some((mt, sz, w_mt, w_sz))
 }
 
 fn median_sorted(sorted: &[f64]) -> Option<f64> {
@@ -181,6 +211,7 @@ fn recompute_conv_eval_stats(
     } else {
         None
     };
+    let (hit_avg10, hit_avg10_n) = compute_cacheable_hit_avg(eval_recent10.iter().copied());
 
     let mut tail_consec_hits_after_abnormal = 0usize;
     if abnormal_in_r10 > 0 && consec_miss == 0 {
@@ -202,6 +233,8 @@ fn recompute_conv_eval_stats(
     summary.abnormal_in_recent10 = abnormal_in_r10;
     summary.cacheable_in_recent10 = cacheable_in_r10;
     summary.recent10_hit_ratio = recent10_hit_ratio;
+    summary.hit_avg10 = hit_avg10;
+    summary.hit_avg10_n = hit_avg10_n;
     summary.first_abnormal_step_in_recent10 = first_abn_step;
     summary.tail_consec_hits_after_abnormal = tail_consec_hits_after_abnormal;
     summary.last_abnormal_ts = last_abn_ts;
@@ -214,10 +247,15 @@ fn recompute_conv_eval_stats(
                 format_freshness_invalid_reason(consec_miss, &summary.latest_cache_reason);
         }
     }
+    let eff_rescue = if summary.freshness_rescue_sec > 0 {
+        summary.freshness_rescue_sec
+    } else {
+        FRESHNESS_RESCUE_WINDOW_SEC
+    };
     summary.freshness_zone = compute_freshness_zone(
         summary.freshness_remaining_sec,
         &summary.freshness_invalid_reason,
-        FRESHNESS_RESCUE_WINDOW_SEC,
+        eff_rescue,
     )
     .to_string();
 }
@@ -232,6 +270,9 @@ pub struct AntigravityMonitorEngine {
     log_tailer: LanguageServerLogTailer,
     quota_poller: QuotaPoller,
     ledger: AccountSwitchLedger,
+    freshness_store: FreshnessStatsStore,
+    freshness_backfilled: bool,
+    freshness_last_saved_ts: f64,
     slot_scanner: SlotInventoryScanner,
     last_quota_family: String,
     account_cache: AccountQuotaInfo,
@@ -239,6 +280,7 @@ pub struct AntigravityMonitorEngine {
     hub_titles: Arc<HashMap<String, String>>,
     model_enum_map: HashMap<String, String>,
     summaries_cache: HashMap<String, SummaryDbRow>,
+    summaries_db_stamp: Option<(i128, u64, i128, u64)>,
     summaries_ok: bool,
     summaries_fetched_at: f64,
     vscdb_titles_cache: HashMap<String, String>,
@@ -251,6 +293,8 @@ pub struct AntigravityMonitorEngine {
     last_auto_clean_ts: f64,
     last_periodic_auto_clean_ts: f64,
     offline_since_ts: f64,
+    sticky_primary_cid: String,
+    sticky_primary_since: f64,
     hist_hourly_cache_key: String,
     hist_hourly_cache_ts: f64,
     hist_hourly_buckets: HashMap<String, HashMap<i64, HourlyBucket>>,
@@ -279,6 +323,8 @@ impl AntigravityMonitorEngine {
             paths.global_rules_path.clone(),
             read_only,
         );
+        let freshness_store =
+            FreshnessStatsStore::load_from_path(&paths.freshness_stats_path).unwrap_or_default();
         let slot_scanner = SlotInventoryScanner::new(
             paths.conversations_dir.clone(),
             paths.brain_dir.clone(),
@@ -294,6 +340,9 @@ impl AntigravityMonitorEngine {
             log_tailer,
             quota_poller,
             ledger,
+            freshness_store,
+            freshness_backfilled: false,
+            freshness_last_saved_ts: 0.0,
             slot_scanner,
             last_quota_family: "gemini".to_string(),
             account_cache: AccountQuotaInfo::default(),
@@ -301,6 +350,7 @@ impl AntigravityMonitorEngine {
             hub_titles: Arc::new(HashMap::new()),
             model_enum_map: HashMap::new(),
             summaries_cache: HashMap::new(),
+            summaries_db_stamp: None,
             summaries_ok: false,
             summaries_fetched_at: 0.0,
             vscdb_titles_cache: HashMap::new(),
@@ -313,6 +363,8 @@ impl AntigravityMonitorEngine {
             last_auto_clean_ts: 0.0,
             last_periodic_auto_clean_ts: 0.0,
             offline_since_ts: 0.0,
+            sticky_primary_cid: String::new(),
+            sticky_primary_since: 0.0,
             hist_hourly_cache_key: String::new(),
             hist_hourly_cache_ts: 0.0,
             hist_hourly_buckets: HashMap::new(),
@@ -350,10 +402,14 @@ impl AntigravityMonitorEngine {
 
     fn refresh_title_caches(&mut self, now: f64) {
         if now - self.summaries_fetched_at >= 5.0 || self.summaries_fetched_at == 0.0 {
-            let (ok, rows) = read_summaries_db(&self.paths.summaries_db_path);
-            self.summaries_ok = ok;
-            if ok {
-                self.summaries_cache = rows;
+            let cur_stamp = summaries_db_file_stamp(&self.paths.summaries_db_path);
+            if self.summaries_fetched_at == 0.0 || cur_stamp != self.summaries_db_stamp {
+                let (ok, rows) = read_summaries_db(&self.paths.summaries_db_path);
+                self.summaries_ok = ok;
+                if ok {
+                    self.summaries_cache = rows;
+                    self.summaries_db_stamp = cur_stamp;
+                }
             }
             self.summaries_fetched_at = now;
         }
@@ -444,7 +500,7 @@ impl AntigravityMonitorEngine {
         if entry.raw_steps.is_empty() {
             return None;
         }
-        let mut all_steps = classify_steps(
+        let mut all_steps = classify_steps_with_freshness(
             &entry.raw_steps,
             self.config.idle_rewarm_sec.max(60) as i64,
             MIN_CACHEABLE_TOKENS,
@@ -452,6 +508,7 @@ impl AntigravityMonitorEngine {
             rule_timestamps,
             Some(&self.model_enum_map),
             true,
+            Some(&self.freshness_store),
         );
         if all_steps.is_empty() {
             return None;
@@ -480,14 +537,14 @@ impl AntigravityMonitorEngine {
         }
 
         // Read SQLite gen metrics & align against FULL `all_steps` BEFORE filtering to scoped account/range!
-        // (1:1 Python engine_transcripts.py:533 — prevents newer other-account steps from pushing gen alignment out of max_gap_scan!)
-        let retain_db = !self.read_only;
-        let gens: Vec<GenMetrics> = if need_wide_gens {
-            self.db_reader.read_full_history_ex(&entry.cid, retain_db)
+        // Uses `Arc<[GenMetrics]>` for full-history reads to avoid multi-MB vector clones.
+        let retain_db = self.retain_transcript_cache;
+        let gens_arc: Arc<[GenMetrics]> = if need_wide_gens {
+            self.db_reader.read_full_history_arc(&entry.cid, retain_db)
         } else {
             let stats_opt = self.db_reader.read_stats_ex(&entry.cid, retain_db);
             let total_rows = stats_opt.as_ref().map_or(0, |s| s.total_gen_rows);
-            let mut recent = stats_opt.map(|s| s.recent_gens).unwrap_or_default();
+            let recent = stats_opt.map(|s| s.recent_gens).unwrap_or_default();
             if total_rows > recent.len() && !recent.is_empty() {
                 let probe = align_steps_with_gen_history(&all_steps, &recent, 12);
                 let scoped_tail: Vec<bool> = probe
@@ -504,14 +561,20 @@ impl AntigravityMonitorEngine {
                     tail_slice[fm..].iter().any(|&m| !m)
                 });
                 if is_tail_truncated || has_internal_gap {
-                    let full = self.db_reader.read_full_history_ex(&entry.cid, retain_db);
-                    if !full.is_empty() {
-                        recent = full;
+                    let wider = self.db_reader.read_tail_history_ex(&entry.cid, 256);
+                    if !wider.is_empty() {
+                        Arc::from(wider)
+                    } else {
+                        Arc::from(recent)
                     }
+                } else {
+                    Arc::from(recent)
                 }
+            } else {
+                Arc::from(recent)
             }
-            recent
         };
+        let gens: &[GenMetrics] = &gens_arc;
 
         // Match Python ConversationDbReader.read(): max_context_tokens comes strictly from tail 16 gen rows!
         let tail16_start_all = gens.len().saturating_sub(16);
@@ -530,7 +593,7 @@ impl AntigravityMonitorEngine {
         let full_aligned_idx: Vec<Option<usize>> = if !gens.is_empty() {
             let base_ptr = gens.as_ptr() as usize;
             let stride = std::mem::size_of::<GenMetrics>().max(1);
-            let aligned_refs = align_steps_with_gen_history(&all_steps, &gens, 12);
+            let aligned_refs = align_steps_with_gen_history(&all_steps, gens, 12);
             reconcile_model_switches_from_gens(
                 &mut all_steps,
                 &aligned_refs,
@@ -552,6 +615,81 @@ impl AntigravityMonitorEngine {
         } else {
             vec![None; all_steps.len()]
         };
+
+        // Feed live physical cache-survival observations into FreshnessStatsStore (LRU + watermark deduped).
+        if all_steps.len() >= 2 {
+            let cid_h = hash_cid(&entry.cid);
+            let mut prev_idx: Option<usize> = None;
+            let mut prev_mkey = String::new();
+            for i in 0..all_steps.len() {
+                let st = &all_steps[i];
+                let m_hint = if !st.model.is_empty() {
+                    st.model.as_str()
+                } else {
+                    ""
+                };
+                let cur_mkey = if !m_hint.is_empty() {
+                    normalize_model_compare_key(m_hint, Some(&self.model_enum_map))
+                } else {
+                    String::new()
+                };
+                if let Some(pi) = prev_idx {
+                    let prev_st = &all_steps[pi];
+                    let is_ooo = st.timestamp > 0.0
+                        && prev_st.timestamp > 0.0
+                        && st.timestamp < prev_st.timestamp - 5.0;
+                    if !is_ooo {
+                        let is_boundary = st.is_compact
+                            || st.is_revert
+                            || st.is_account_switch
+                            || st.reason == "model_switch"
+                            || st.reason == "rule_change"
+                            || st.reason == "first_turn"
+                            || st.reason == "small_ctx"
+                            || st.reason == "first_cacheable"
+                            || (!cur_mkey.is_empty() && !prev_mkey.is_empty() && cur_mkey != prev_mkey);
+                        if !is_boundary {
+                            if let Some(is_hit) = survival_outcome(
+                                prev_st.total_tokens,
+                                st.cache_read_tokens,
+                                MIN_CACHEABLE_TOKENS,
+                            ) {
+                                let prev_strm = full_aligned_idx
+                                    .get(pi)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|gi| gens.get(gi))
+                                    .and_then(|g| g.streaming_sec);
+                                if let Some(gap) = observation_gap_sec(
+                                    st.timestamp,
+                                    prev_st.timestamp,
+                                    prev_strm,
+                                    prev_st.output_tokens,
+                                ) {
+                                    let obs_model = if !prev_st.model.is_empty() {
+                                        prev_st.model.as_str()
+                                    } else {
+                                        m_hint
+                                    };
+                                    let fam = fresh_family_index(obs_model);
+                                    self.freshness_store
+                                        .observe(fam, cid_h, st.timestamp, gap, is_hit);
+                                }
+                            }
+                        }
+                        prev_idx = Some(i);
+                        if !cur_mkey.is_empty() {
+                            prev_mkey = cur_mkey;
+                        }
+                    }
+                } else {
+                    prev_idx = Some(i);
+                    if !cur_mkey.is_empty() {
+                        prev_mkey = cur_mkey;
+                    }
+                }
+            }
+        }
 
         // Filter `all_steps` and compact matched `gens` together (zero step cloning + preserves 1:1 alignment for compute_recent_model_stats!)
         let mut scoped_steps: Vec<StepRecord> = Vec::new();
@@ -580,7 +718,7 @@ impl AntigravityMonitorEngine {
                 scoped_gen_idx.push(mapped_g);
             }
         }
-        drop(gens);
+        drop(gens_arc);
         scoped_steps.shrink_to_fit();
         let mut gens = scoped_gens;
 
@@ -661,6 +799,7 @@ impl AntigravityMonitorEngine {
         } else {
             None
         };
+        let (hit_avg10, hit_avg10_n) = compute_cacheable_hit_avg(eval_recent10.iter().copied());
 
         let mut tail_consec_hits_after_abnormal = 0usize;
         if abnormal_in_r10 > 0 && consec_miss == 0 {
@@ -680,7 +819,7 @@ impl AntigravityMonitorEngine {
             .iter()
             .map(|opt_i| opt_i.and_then(|i| gens.get(i)))
             .collect();
-        let smoothed_tps = compute_smoothed_conv_tps(
+        let robust_tps = compute_robust_conv_tps(
             &scoped_steps,
             &aligned,
             Some(&self.model_enum_map),
@@ -729,30 +868,34 @@ impl AntigravityMonitorEngine {
         };
         let ttft_max_sec = valid_ttfts.iter().copied().reduce(f64::max);
 
-        // Freshness calculation for large-context conversations (1:1 Python: computed per conv, filtered to mains in large_freshness_list)
+        // Dynamic adaptive freshness calculation from FreshnessStatsStore survival curves
         let large_ctx_th = self.config.large_context_threshold.max(32_000) as i64;
-        let fresh_win = resolve_model_freshness_window_sec(
-            &model_raw,
-            self.config.freshness_window_sec.max(60) as i64,
-        );
+        let fresh_curve = *self.freshness_store.curve_for_model(&model_raw);
+        let fresh_win = fresh_curve.t_safe;
+        let fresh_rescue = fresh_curve.t_rescue;
+        let fresh_exp = fresh_curve.t_exp;
+        let fresh_basis = if fresh_curve.is_prior {
+            "prior".to_string()
+        } else {
+            "measured".to_string()
+        };
         let mut freshness_remaining_sec: Option<i64> = None;
         let mut freshness_invalid_reason = String::new();
+        let mut freshness_hit_prob_pct: Option<u8> = None;
+        let mut freshness_zone = String::new();
         if latest.total_tokens >= large_ctx_th {
             let elapsed = (now - latest.timestamp).max(0.0);
-            if latest.classification == "abnormal_miss" && elapsed <= (fresh_win as f64 + 300.0) {
+            let max_display_age = (fresh_exp as f64) + 300.0;
+            if latest.classification == "abnormal_miss" && elapsed <= max_display_age {
                 freshness_invalid_reason =
                     format_freshness_invalid_reason(consec_miss, &latest.reason);
-            } else if elapsed <= (fresh_win as f64 + 300.0) {
-                // Match Python engine_transcripts.py:293 `int(conv_fw - age)` (negative values drive 0..-90s rescue vs <-90s expired)
-                freshness_remaining_sec = Some(((fresh_win as f64) - elapsed) as i64);
+                freshness_zone = "invalid".to_string();
+            } else if elapsed <= max_display_age {
+                freshness_remaining_sec = Some(fresh_curve.remaining_sec(elapsed));
+                freshness_hit_prob_pct = Some(fresh_curve.hit_prob_pct(elapsed));
+                freshness_zone = fresh_curve.zone(elapsed).to_string();
             }
         }
-        let freshness_zone = compute_freshness_zone(
-            freshness_remaining_sec,
-            &freshness_invalid_reason,
-            FRESHNESS_RESCUE_WINDOW_SEC,
-        )
-        .to_string();
 
         // Title & Parent metadata (subagents never trigger 30MB state.vscdb full scan for empty titles)
         let title = self.resolve_title_for(&entry.cid, !is_subagent);
@@ -803,16 +946,26 @@ impl AntigravityMonitorEngine {
             abnormal_in_recent10: abnormal_in_r10,
             cacheable_in_recent10: cacheable_in_r10,
             recent10_hit_ratio,
+            hit_avg10,
+            hit_avg10_n,
             first_abnormal_step_in_recent10: first_abn_step,
             tail_consec_hits_after_abnormal,
             last_abnormal_ts: last_abn_ts,
+            last_user_input_ts: entry.last_user_input_ts,
             freshness_remaining_sec,
             freshness_invalid_reason,
             freshness_window_sec: fresh_win,
+            freshness_rescue_sec: fresh_rescue,
+            freshness_expire_sec: fresh_exp,
+            freshness_hit_prob_pct,
+            freshness_basis: fresh_basis,
             freshness_zone,
             ttft_sec,
             streaming_sec,
-            tps: smoothed_tps,
+            tps: robust_tps.value,
+            tps_avg10_n: robust_tps.samples,
+            tps_spread_pct: robust_tps.spread_pct,
+            tps_regime_shift: robust_tps.regime_shift,
             shard_tag,
             speed_status,
             sustained_slow,
@@ -852,13 +1005,14 @@ impl AntigravityMonitorEngine {
     ) -> Vec<ModelPerfStats> {
         #[derive(Default)]
         struct Acc {
+            model_key: String,
             step_count: usize,
             hit_count: usize,
             abnormal_miss_count: usize,
             latest_ts: f64,
             ttfts: Vec<f64>,
             latest_ttft: Option<f64>,
-            tps_samples: Vec<(Option<f64>, Option<f64>, i64)>,
+            tps_samples: Vec<(f64, TpsStepSample)>,
             post_t2_steps: usize,
             post_t2_ttfts: Vec<f64>,
             post_t2_latest_ts: f64,
@@ -868,6 +1022,7 @@ impl AntigravityMonitorEngine {
             main_post_adj_ttfts: Vec<f64>,
             main_post_ts_ttfts: Vec<(f64, f64, f64)>,
             main_media_exempt: usize,
+            main_fast_healthy_post: usize,
             main_large_ctx_cal: bool,
         }
 
@@ -899,6 +1054,9 @@ impl AntigravityMonitorEngine {
                     continue;
                 }
                 let acc = map.entry(label.clone()).or_default();
+                if acc.model_key.is_empty() && !raw_m.is_empty() {
+                    acc.model_key = normalize_model_compare_key(raw_m, Some(&self.model_enum_map));
+                }
                 acc.step_count += 1;
                 if st.classification == "hit" {
                     acc.hit_count += 1;
@@ -921,7 +1079,14 @@ impl AntigravityMonitorEngine {
                 let g_out = g_opt.map_or(0, |g| g.output_tokens);
                 if let Some(tps) = p_val {
                     let eff_out = if g_out > 0 { g_out } else { st.output_tokens };
-                    acc.tps_samples.push((Some(tps), s_val, eff_out));
+                    acc.tps_samples.push((
+                        st.timestamp,
+                        TpsStepSample {
+                            tps: Some(tps),
+                            streaming_sec: s_val,
+                            output_tokens: eff_out,
+                        },
+                    ));
                 }
 
                 if last_t2_error_ts > 0.0 && st.timestamp > last_t2_error_ts + 1.0 {
@@ -976,6 +1141,10 @@ impl AntigravityMonitorEngine {
                                 acc.main_post_ttfts.push(raw_t);
                                 acc.main_post_adj_ttfts.push(adj);
                                 acc.main_post_ts_ttfts.push((st.timestamp, raw_t, adj));
+                                let cache_healthy = st.classification == "hit" || st.hit_rate >= 80.0;
+                                if raw_t < 15.0 && !is_low_tps && cache_healthy {
+                                    acc.main_fast_healthy_post += 1;
+                                }
                             }
                         }
                     }
@@ -994,7 +1163,18 @@ impl AntigravityMonitorEngine {
                 };
                 let ttft_max_sec = acc.ttfts.iter().copied().reduce(f64::max);
                 let latest_ttft_sec = acc.latest_ttft;
-                let tps_avg = compute_weighted_avg_tps(&acc.tps_samples);
+                acc.tps_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let tail30_start = acc.tps_samples.len().saturating_sub(30);
+                let tail30: Vec<TpsStepSample> = acc.tps_samples[tail30_start..]
+                    .iter()
+                    .map(|&(_, s)| s)
+                    .collect();
+                let tps_avg = compute_scope_avg_tps(&tail30, max_plausible_tps_for_model(&model)).value;
+                let model_key = if !acc.model_key.is_empty() {
+                    acc.model_key
+                } else {
+                    normalize_model_compare_key(&model, Some(&self.model_enum_map))
+                };
 
                 acc.post_t2_ttfts.sort_by(f64::total_cmp);
                 let ttft_after_last_t2_avg = if acc.post_t2_ttfts.is_empty() {
@@ -1026,6 +1206,7 @@ impl AntigravityMonitorEngine {
                     latest_ts,
                     ModelPerfStats {
                         model,
+                        model_key,
                         step_count: acc.step_count,
                         hit_count: acc.hit_count,
                         abnormal_miss_count: acc.abnormal_miss_count,
@@ -1046,6 +1227,7 @@ impl AntigravityMonitorEngine {
                         main_adj_ttft_after_last_t2_recent2_max,
                         main_media_exempt_post_steps: acc.main_media_exempt,
                         main_unexempt_ttft_steps_after_last_t2: acc.main_post_ts_ttfts.len(),
+                        main_fast_healthy_post_steps: acc.main_fast_healthy_post,
                         main_large_ctx_calibrated: acc.main_large_ctx_cal,
                     },
                 )
@@ -1251,7 +1433,7 @@ impl AntigravityMonitorEngine {
             let (is_lt, is_p3) = if !st_rec.model.is_empty() {
                 let res_m = resolve_model_label(&st_rec.model, Some(enum_map_ref));
                 (
-                    is_light_immune_model(&res_m),
+                    is_step_discount_light_model(&res_m),
                     classify_model_pool(&res_m, &st_rec.model) == "3p",
                 )
             } else {
@@ -1286,22 +1468,30 @@ impl AntigravityMonitorEngine {
         local_events
     }
 
+    /// Full 15-day historical scan cutoff (cached 10m in memory; never skips 3-14d gaps or
+    /// same-tier peer history needed for v3 `peer_lift`).
+    fn effective_hist_cutoff(&self, _acct_label: &str, now: f64, today_start: f64) -> f64 {
+        today_start.min(now - 86_400.0) - 15.0 * 86_400.0
+    }
+
     fn get_cached_history_hourly_buckets(
         &mut self,
         now: f64,
         today_start: f64,
         timeline: &[(f64, String)],
         fallback_label: &str,
+        target_account: &str,
         hot_hist_done: &HashSet<String>,
         mut hot_hist_events: HashMap<String, HashMap<String, Vec<CompactHistEv>>>,
     ) -> HashMap<String, HashMap<i64, HourlyBucket>> {
-        let hist_cutoff = today_start.min(now - 86_400.0) - 15.0 * 86_400.0;
+        let hist_cutoff = self.effective_hist_cutoff(target_account, now, today_start);
         let settled_end_h = ((now - 86_400.0) / 3600.0).floor() as i64;
         let upper_hist_ts = today_start.max((settled_end_h as f64) * 3600.0);
         let last_tl = timeline.last().map(|(t, l)| format!("{t:.1}:{l}")).unwrap_or_default();
         let cache_key = format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             settled_end_h,
+            (hist_cutoff / 3600.0).floor() as i64,
             timeline.len(),
             last_tl,
             fallback_label.to_ascii_lowercase(),
@@ -1332,7 +1522,7 @@ impl AntigravityMonitorEngine {
         let hist_rules = self.ledger.rule_change_timestamps();
         let idle_sec = self.config.idle_rewarm_sec.max(60) as i64;
 
-        let mut cands: Vec<(f64, String, PathBuf)> = Vec::new();
+        let mut cands: Vec<(f64, u64, String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.paths.brain_dir) {
             for ent in rd.flatten() {
                 let Ok(ft) = ent.file_type() else { continue };
@@ -1348,7 +1538,8 @@ impl AntigravityMonitorEngine {
                 let Ok(meta) = std::fs::metadata(&tp) else {
                     continue;
                 };
-                if meta.len() == 0 {
+                let sz = meta.len();
+                if sz == 0 {
                     continue;
                 }
                 let mtime = meta
@@ -1358,7 +1549,7 @@ impl AntigravityMonitorEngine {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
                 if mtime >= hist_cutoff {
-                    cands.push((mtime, cid, tp));
+                    cands.push((mtime, sz, cid, tp));
                 }
             }
         }
@@ -1374,114 +1565,101 @@ impl AntigravityMonitorEngine {
         let summaries_ref = &self.summaries_cache;
         let enum_map_ref = &self.model_enum_map;
 
-        // Deterministic batch-of-8 parallel scan (4 workers) reusing precomputed hot-file events
-        // so 360MB of hot transcripts are NEVER re-read from disk!
-        let mut processed_cnt = 0usize;
-        for (chunk_idx, chunk) in cands.chunks(8).enumerate() {
-            if processed_cnt >= 240 {
-                break;
-            }
-            let base_ord = chunk_idx * 8;
-            let chunk_len = chunk.len();
-            let mut slot_results: Vec<Option<HashMap<String, Vec<CompactHistEv>>>> =
-                (0..chunk_len).map(|_| None).collect();
-            let mut disk_jobs: Vec<usize> = Vec::new();
-            for (local_i, (_mtime, cid, _tp)) in chunk.iter().enumerate() {
-                if let Some(mut pre_map) = hot_hist_events.remove(cid) {
-                    let cid_ord = (base_ord + local_i) as u32;
-                    for vec in pre_map.values_mut() {
-                        for ev in vec.iter_mut() {
-                            ev.cid_ord = cid_ord;
-                        }
+        // Single-pool LPT work-stealing scan (largest files first, zero batch join barriers)
+        let mut slot_results: Vec<Option<HashMap<String, Vec<CompactHistEv>>>> =
+            (0..cands.len()).map(|_| None).collect();
+        let mut disk_jobs: Vec<(usize, u64)> = Vec::new();
+        for (idx_c, (_mtime, sz, cid, _tp)) in cands.iter().enumerate() {
+            if let Some(mut pre_map) = hot_hist_events.remove(cid) {
+                let cid_ord = idx_c as u32;
+                for vec in pre_map.values_mut() {
+                    for ev in vec.iter_mut() {
+                        ev.cid_ord = cid_ord;
                     }
-                    slot_results[local_i] = Some(pre_map);
-                } else if !hot_hist_done.contains(cid) {
-                    disk_jobs.push(local_i);
                 }
+                slot_results[idx_c] = Some(pre_map);
+            } else if !hot_hist_done.contains(cid) {
+                disk_jobs.push((idx_c, *sz));
             }
+        }
+        disk_jobs.sort_by(|a, b| b.1.cmp(&a.1));
 
-            if !disk_jobs.is_empty() {
-                let next_job = std::sync::atomic::AtomicUsize::new(0);
-                let n_workers = 4usize.min(disk_jobs.len());
-                let worker_batches: Vec<Vec<(usize, HashMap<String, Vec<CompactHistEv>>)>> =
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(n_workers);
-                        for _ in 0..n_workers {
-                            handles.push(s.spawn(|| {
-                                let mut out_vec: Vec<(usize, HashMap<String, Vec<CompactHistEv>>)> =
-                                    Vec::new();
-                                loop {
-                                    let j =
-                                        next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if j >= disk_jobs.len() {
-                                        break;
-                                    }
-                                    let local_i = disk_jobs[j];
-                                    let cid_ord = (base_ord + local_i) as u32;
-                                    let (_mtime, ref cid, ref tp) = chunk[local_i];
-                                    let Some(pair) = TranscriptScanner::read_history_steps_lightweight(
-                                        tp,
-                                        hist_cutoff,
-                                        upper_hist_ts,
-                                    ) else {
-                                        continue;
-                                    };
-                                    if pair.0.is_empty() || pair.0[0].timestamp >= upper_hist_ts {
-                                        continue;
-                                    }
-                                    if !pair
-                                        .0
-                                        .iter()
-                                        .any(|r| r.timestamp >= hist_cutoff && r.timestamp < upper_hist_ts)
-                                    {
-                                        continue;
-                                    }
-                                    let is_sub_hist = if let Some(row) = summaries_ref.get(cid) {
-                                        !row.parent_conversation_id.is_empty() || row.nesting_depth > 0
-                                    } else if pair.1 {
-                                        false
-                                    } else {
-                                        pair.2
-                                    };
-                                    let local_events = Self::extract_compact_hist_events(
-                                        &pair.0,
-                                        is_sub_hist,
-                                        cid_ord,
-                                        hist_cutoff,
-                                        upper_hist_ts,
-                                        idle_sec,
-                                        &hist_switches,
-                                        &hist_rules,
-                                        hist_tl,
-                                        fallback_label,
-                                        &single_tl_fb,
-                                        enum_map_ref,
-                                    );
-                                    out_vec.push((local_i, local_events));
+        if !disk_jobs.is_empty() {
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let n_workers = 4usize.min(disk_jobs.len());
+            let worker_batches: Vec<Vec<(usize, HashMap<String, Vec<CompactHistEv>>)>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        handles.push(s.spawn(|| {
+                            let mut out_vec: Vec<(usize, HashMap<String, Vec<CompactHistEv>>)> =
+                                Vec::new();
+                            loop {
+                                let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if j >= disk_jobs.len() {
+                                    break;
                                 }
-                                out_vec
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or_default())
-                            .collect()
-                    });
-
-                for wb in worker_batches {
-                    for (local_i, ev_map) in wb {
-                        slot_results[local_i] = Some(ev_map);
+                                let (idx_c, _) = disk_jobs[j];
+                                let cid_ord = idx_c as u32;
+                                let (_mtime, _sz, ref cid, ref tp) = cands[idx_c];
+                                let Some(pair) = TranscriptScanner::read_history_steps_lightweight(
+                                    tp,
+                                    hist_cutoff,
+                                    upper_hist_ts,
+                                ) else {
+                                    continue;
+                                };
+                                if pair.0.is_empty() || pair.0[0].timestamp >= upper_hist_ts {
+                                    continue;
+                                }
+                                if !pair
+                                    .0
+                                    .iter()
+                                    .any(|r| r.timestamp >= hist_cutoff && r.timestamp < upper_hist_ts)
+                                {
+                                    continue;
+                                }
+                                let is_sub_hist = if let Some(row) = summaries_ref.get(cid) {
+                                    !row.parent_conversation_id.is_empty() || row.nesting_depth > 0
+                                } else if pair.1 {
+                                    false
+                                } else {
+                                    pair.2
+                                };
+                                let local_events = Self::extract_compact_hist_events(
+                                    &pair.0,
+                                    is_sub_hist,
+                                    cid_ord,
+                                    hist_cutoff,
+                                    upper_hist_ts,
+                                    idle_sec,
+                                    &hist_switches,
+                                    &hist_rules,
+                                    hist_tl,
+                                    fallback_label,
+                                    &single_tl_fb,
+                                    enum_map_ref,
+                                );
+                                out_vec.push((idx_c, local_events));
+                            }
+                            out_vec
+                        }));
                     }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+
+            for wb in worker_batches {
+                for (idx_c, ev_map) in wb {
+                    slot_results[idx_c] = Some(ev_map);
                 }
             }
-            for ev_map in slot_results.into_iter().flatten() {
-                processed_cnt += 1;
-                if processed_cnt > 240 {
-                    break;
-                }
-                for (k, v) in ev_map {
-                    acct_all_events.entry(k).or_default().extend(v);
-                }
+        }
+        for ev_map in slot_results.into_iter().flatten() {
+            for (k, v) in ev_map {
+                acct_all_events.entry(k).or_default().extend(v);
             }
         }
 
@@ -1582,7 +1760,7 @@ impl AntigravityMonitorEngine {
 
         self.hist_hourly_cache_key = cache_key;
         self.hist_hourly_cache_ts = now;
-        if !self.read_only {
+        if self.retain_transcript_cache {
             self.hist_hourly_buckets = hist_hourly.clone();
         }
         hist_hourly
@@ -1604,7 +1782,13 @@ impl AntigravityMonitorEngine {
         let hub_dropped = (self.account_cache.online || self.hub_pid_alive)
             && !self.quota_poller.is_cached_hub_still_same_process();
         let need_acct = force_account || hub_dropped || (now - self.last_account_poll >= 5.0);
-        let need_summaries = now - self.summaries_fetched_at >= 5.0 || self.summaries_fetched_at == 0.0;
+        let cur_sum_stamp = if now - self.summaries_fetched_at >= 5.0 || self.summaries_fetched_at == 0.0 {
+            summaries_db_file_stamp(&self.paths.summaries_db_path)
+        } else {
+            self.summaries_db_stamp
+        };
+        let need_summaries = self.summaries_fetched_at == 0.0
+            || ((now - self.summaries_fetched_at >= 5.0) && cur_sum_stamp != self.summaries_db_stamp);
         if self.vscdb_loaded && (now - self.vscdb_fetched_at) >= 60.0 {
             self.vscdb_titles_cache.clear();
             self.vscdb_titles_cache.shrink_to_fit();
@@ -1647,7 +1831,10 @@ impl AntigravityMonitorEngine {
             self.summaries_ok = ok;
             if ok {
                 self.summaries_cache = rows;
+                self.summaries_db_stamp = cur_sum_stamp;
             }
+            self.summaries_fetched_at = now;
+        } else if now - self.summaries_fetched_at >= 5.0 {
             self.summaries_fetched_at = now;
         }
         if let Some(QuotaPollResult {
@@ -1686,6 +1873,40 @@ impl AntigravityMonitorEngine {
             }
         }
         self.ledger.record_rule_change_if_modified(now);
+        // First-poll 7-day pure-transcript freshness backfill AFTER quota_poller populates `model_enum_map`
+        // so placeholder model IDs map to the exact family bucket (non-read_only only, zero SQLite I/O).
+        if !self.freshness_backfilled && !self.read_only {
+            self.freshness_backfilled = true;
+            let total_obs: f64 = (0..crate::freshness_stats::N_FAMILIES)
+                .map(|f| self.freshness_store.curve(f).sample_count)
+                .sum();
+            if self.freshness_store.watermark_ts <= 0.0 || total_obs < 50.0 {
+                let raw_by_cid = scan_recent_freshness_obs(
+                    &self.paths.brain_dir,
+                    now - 7.0 * 86_400.0,
+                    MIN_CACHEABLE_TOKENS,
+                    200,
+                );
+                let mut flat: Vec<(f64, usize, u64, f64, bool)> = Vec::new();
+                for (cid, obs_list) in raw_by_cid {
+                    let ch = hash_cid(&cid);
+                    for (model_s, ob) in obs_list {
+                        let resolved = resolve_model_label(&model_s, Some(&self.model_enum_map));
+                        let fam = fresh_family_index(if resolved.is_empty() { &model_s } else { &resolved });
+                        flat.push((ob.ts, fam, ch, ob.gap_sec, ob.is_hit));
+                    }
+                }
+                flat.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (ts, fam, ch, gap, is_hit) in flat {
+                    self.freshness_store.observe(fam, ch, ts, gap, is_hit);
+                }
+                self.freshness_store.refresh_all();
+                let _ = self
+                    .freshness_store
+                    .save_to_path(&self.paths.freshness_stats_path);
+                self.freshness_last_saved_ts = now;
+            }
+        }
         let t_log = t_all.elapsed().as_millis();
         let t_quota = t_log;
         let mem_log = if prof { sample_proc_mem_mb() } else { (0.0, 0.0) };
@@ -1846,14 +2067,15 @@ impl AntigravityMonitorEngine {
         let mut carryover_indices: Vec<usize> = Vec::new();
         let mut error_sources: Vec<ConvErrorMatchSource> = Vec::new();
 
-        // Precompute 15d historical parameters so hot transcripts parsed in `scan` are NEVER re-read in `hist`!
-        let pre_hist_cutoff = today_start.min(now - 86_400.0) - 15.0 * 86_400.0;
+        // Precompute historical parameters so hot transcripts parsed in `scan` are NEVER re-read in `hist`!
+        let pre_hist_cutoff = self.effective_hist_cutoff(&resolved_account, now, today_start);
         let pre_settled_end_h = ((now - 86_400.0) / 3600.0).floor() as i64;
         let pre_upper_hist_ts = today_start.max((pre_settled_end_h as f64) * 3600.0);
         let pre_last_tl = timeline.last().map(|(t, l)| format!("{t:.1}:{l}")).unwrap_or_default();
         let pre_hist_cache_key = format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             pre_settled_end_h,
+            (pre_hist_cutoff / 3600.0).floor() as i64,
             timeline.len(),
             pre_last_tl,
             cur_acct_label.to_ascii_lowercase(),
@@ -1894,8 +2116,16 @@ impl AntigravityMonitorEngine {
             HashMap::new();
 
         let mut scan_pass_older = init_max_older;
+        let mut pass_lookback_cutoff = if hr_key == "30m" && !is_custom_account_view {
+            // Pass 0 keeps seek window tight (<=48h) so 190MB hot files skip directly to recent 24-48h;
+            // only widen to 7d on Pass 1 if the current account has zero recent hot activity.
+            (today_start - 3600.0).min(now - 48.0 * 3600.0)
+        } else {
+            lookback_cutoff
+        };
         for pass_i in 0..2 {
             if pass_i == 1 {
+                pass_lookback_cutoff = lookback_cutoff;
                 total_today_steps = 0;
                 total_main_today_steps = 0;
                 total_subagent_today_steps = 0;
@@ -1941,12 +2171,12 @@ impl AntigravityMonitorEngine {
             self.transcripts.scan_streaming_with_lookback(
                 now,
                 hot_cutoff,
-                lookback_cutoff,
+                pass_lookback_cutoff,
                 scan_pass_older,
                 retain_cache,
                 |entry| {
                     if entry.raw_steps.is_empty() {
-                        if need_hot_hist_capture {
+                        if need_hot_hist_capture && !entry.truncated_head {
                             hot_hist_done.insert(entry.cid.clone());
                         }
                         return;
@@ -1979,7 +2209,7 @@ impl AntigravityMonitorEngine {
                     } else {
                         db_reader_ref.check_subagent_hint(&entry.cid)
                     };
-                    if need_hot_hist_capture {
+                    if need_hot_hist_capture && !entry.truncated_head {
                         hot_hist_done.insert(entry.cid.clone());
                         if entry.raw_steps[0].timestamp < pre_upper_hist_ts
                             && entry
@@ -2081,7 +2311,7 @@ impl AntigravityMonitorEngine {
                             }
                             if !s.model.is_empty() {
                                 let res_m = resolve_model_label(&s.model, Some(enum_map_ref));
-                                is_lt = is_light_immune_model(&res_m);
+                                is_lt = is_step_discount_light_model(&res_m);
                                 is_p3 = classify_model_pool(&res_m, &s.model) == "3p";
                                 if is_p3 {
                                     total_p3_24h_steps += 1;
@@ -2263,6 +2493,57 @@ impl AntigravityMonitorEngine {
             }
         }
 
+        // Batch-prefetch missing main-conversation titles from state.vscdb ONCE (instead of N x 30MB opens)
+        {
+            let mut missing_vscdb_cids: HashSet<String> = HashSet::new();
+            for &(idx, is_sub, _) in &filtered_cands {
+                if is_sub {
+                    continue;
+                }
+                let Some(entry) = scanned_entries.get(idx).and_then(|s| s.as_ref()) else {
+                    continue;
+                };
+                if self.vscdb_missed_cids.contains(&entry.cid) {
+                    continue;
+                }
+                let t = self.transcripts.resolve_title(
+                    &entry.cid,
+                    &self.summaries_cache,
+                    &self.hub_titles,
+                    &self.vscdb_titles_cache,
+                );
+                if t.is_empty() {
+                    missing_vscdb_cids.insert(entry.cid.clone());
+                }
+            }
+            if !missing_vscdb_cids.is_empty() && self.account_cache.online {
+                let ht = self.quota_poller.ensure_hub_titles(now_epoch_f64());
+                if !ht.is_empty() {
+                    self.hub_titles = ht;
+                    missing_vscdb_cids.retain(|cid| {
+                        self.hub_titles
+                            .get(cid)
+                            .map_or(true, |t| t.trim().is_empty())
+                    });
+                }
+            }
+            if !missing_vscdb_cids.is_empty() {
+                let found = read_vscdb_titles_for(&self.paths.vscdb_path, Some(&missing_vscdb_cids));
+                self.vscdb_loaded = true;
+                self.vscdb_fetched_at = now_epoch_f64();
+                for cid in missing_vscdb_cids {
+                    if let Some(title) = found.get(&cid) {
+                        if self.vscdb_titles_cache.len() >= 64 {
+                            self.vscdb_titles_cache.clear();
+                        }
+                        self.vscdb_titles_cache.insert(cid, title.clone());
+                    } else if self.vscdb_missed_cids.len() < 256 {
+                        self.vscdb_missed_cids.insert(cid);
+                    }
+                }
+            }
+        }
+
         // Carryover previews (max 2) — built first before `.take()` frees each candidate entry
         let mut carryover_conversations: Vec<ConversationSummary> = Vec::new();
         for idx in carryover_indices.into_iter().take(2) {
@@ -2414,13 +2695,21 @@ impl AntigravityMonitorEngine {
         top_bundles.sort_by(|a, b| b.0.latest_timestamp.total_cmp(&a.0.latest_timestamp));
         let t_bundles = t_all.elapsed().as_millis();
 
-        // Collect today's live T1 events & main-conv hit/abn timestamps across top_bundles BEFORE filtering to 30m
+        // Collect live T1 events, per-hour max step ts & main-conv hit/abn timestamps across top_bundles BEFORE filtering to 30m
         let mut live_main_hits: Vec<(f64, String)> = Vec::new();
         let mut live_main_abns: Vec<(f64, String)> = Vec::new();
         let mut live_t1_by_hk: HashMap<i64, Vec<(String, f64)>> = HashMap::new();
+        let mut live_max_step_ts_by_hk: HashMap<i64, f64> = HashMap::new();
         for (sum, steps, _) in &top_bundles {
             let mut consec_abn = 0usize;
             for st in steps {
+                if st.timestamp >= rolling_24h_cutoff {
+                    let shk = (st.timestamp / 3600.0).floor() as i64;
+                    let entry_ts = live_max_step_ts_by_hk.entry(shk).or_insert(0.0);
+                    if st.timestamp > *entry_ts {
+                        *entry_ts = st.timestamp;
+                    }
+                }
                 if !sum.is_subagent {
                     if st.classification == "hit" {
                         live_main_hits.push((st.timestamp, sum.conversation_id.clone()));
@@ -2430,7 +2719,8 @@ impl AntigravityMonitorEngine {
                 }
                 if st.classification == "abnormal_miss" {
                     consec_abn += 1;
-                    if consec_abn >= T1_CONSEC_MISS_THRESHOLD && st.timestamp >= today_start {
+                    // Track across full rolling 24h window so cross-midnight 23:55 t1_single never degrades to t1_multi
+                    if consec_abn >= T1_CONSEC_MISS_THRESHOLD && st.timestamp >= rolling_24h_cutoff {
                         let hk = (st.timestamp / 3600.0).floor() as i64;
                         live_t1_by_hk
                             .entry(hk)
@@ -2499,9 +2789,13 @@ impl AntigravityMonitorEngine {
                     let p_win_s = p_anchor - win_sec;
                     let mut p_evs: Vec<LogEvent> = self
                         .log_tailer
-                        .query_window(p_win_s, p_anchor)
+                        .query_window_with_meta(p_win_s, p_anchor)
                         .into_iter()
-                        .filter(|ev| acct_matches(ev.timestamp))
+                        .filter(|(ev, _)| acct_matches(ev.timestamp))
+                        .map(|(mut ev, tk)| {
+                            ev.timeout_kind = tk as u8;
+                            ev
+                        })
                         .collect();
                     annotate_log_events_with_conversations(
                         &mut p_evs,
@@ -2519,6 +2813,7 @@ impl AntigravityMonitorEngine {
                             e.category == "timeout"
                                 && !e.is_heavy_media_timeout
                                 && !e.is_proxy_outage_timeout
+                                && TimeoutKind::from_u8(e.timeout_kind).counts_toward_server_t2()
                         })
                         .count();
                     let mut p_consec = 0usize;
@@ -2721,9 +3016,13 @@ impl AntigravityMonitorEngine {
         };
         let mut eval_events: Vec<LogEvent> = self
             .log_tailer
-            .query_window(eval_cutoff_ts, eval_end_ts)
+            .query_window_with_meta(eval_cutoff_ts, eval_end_ts)
             .into_iter()
-            .filter(|ev| acct_matches(ev.timestamp))
+            .filter(|(ev, _)| acct_matches(ev.timestamp))
+            .map(|(mut ev, tk)| {
+                ev.timeout_kind = tk as u8;
+                ev
+            })
             .collect();
         annotate_log_events_with_conversations(
             &mut eval_events,
@@ -2735,13 +3034,20 @@ impl AntigravityMonitorEngine {
         );
         drop(error_sources);
 
-        let all_today_events = self.log_tailer.query_window(today_start, now);
+        let all_today_events = self.log_tailer.query_window_with_meta(today_start, now);
         let (mut m503, mut mto, mut m403, mut mret) = (0usize, 0usize, 0usize, 0usize);
         let (mut t503, mut tto, mut t403, mut tret) = (0usize, 0usize, 0usize, 0usize);
-        for ev in &all_today_events {
+        for (ev, tk) in &all_today_events {
+            let count_to = matches!(
+                tk,
+                TimeoutKind::InferenceServer
+                    | TimeoutKind::HeavyMedia
+                    | TimeoutKind::ProxyOutage
+                    | TimeoutKind::NetworkDisconnect
+            );
             match ev.category.as_str() {
                 "503" => m503 += 1,
-                "timeout" => mto += 1,
+                "timeout" if count_to => mto += 1,
                 "403" => m403 += 1,
                 "retry" => mret += 1,
                 _ => {}
@@ -2749,7 +3055,7 @@ impl AntigravityMonitorEngine {
             if acct_matches(ev.timestamp) {
                 match ev.category.as_str() {
                     "503" => t503 += 1,
-                    "timeout" => tto += 1,
+                    "timeout" if count_to => tto += 1,
                     "403" => t403 += 1,
                     "retry" => tret += 1,
                     _ => {}
@@ -2765,6 +3071,12 @@ impl AntigravityMonitorEngine {
         let mut rret = 0usize;
         let mut heavy_to = 0usize;
         let mut proxy_to = 0usize;
+        let mut net_disconnect_to = 0usize;
+        let mut unverified_to = 0usize;
+        let mut verified_r503 = 0usize;
+        let mut last_verified_503_ts = 0.0_f64;
+        let mut stage1_bound_infer_to = 0usize;
+        let mut last_stage1_infer_to_ts = 0.0_f64;
         let mut last_t2_error_ts = 0.0_f64;
         let mut last_t2_error_model = String::new();
         let mut by_cat: HashMap<String, Vec<LogEvent>> = HashMap::from([
@@ -2779,6 +3091,12 @@ impl AntigravityMonitorEngine {
                 "503" => {
                     r503 += 1;
                     notable.push(ev.clone());
+                    if ev.is_verified_inference_503 {
+                        verified_r503 += 1;
+                        if ev.timestamp > last_verified_503_ts {
+                            last_verified_503_ts = ev.timestamp;
+                        }
+                    }
                     if ev.timestamp >= last_t2_error_ts {
                         last_t2_error_ts = ev.timestamp;
                         if !ev.model.is_empty() {
@@ -2787,16 +3105,32 @@ impl AntigravityMonitorEngine {
                     }
                 }
                 "timeout" => {
+                    let tk = TimeoutKind::from_u8(ev.timeout_kind);
                     rto += 1;
-                    notable.push(ev.clone());
-                    if ev.is_heavy_media_timeout {
+                    if ev.is_heavy_media_timeout || tk == TimeoutKind::HeavyMedia {
                         heavy_to += 1;
-                    } else if ev.is_proxy_outage_timeout {
+                        notable.push(ev.clone());
+                    } else if tk == TimeoutKind::NetworkDisconnect {
+                        net_disconnect_to += 1;
+                        notable.push(ev.clone());
+                    } else if ev.is_proxy_outage_timeout || tk == TimeoutKind::ProxyOutage {
                         proxy_to += 1;
-                    } else if ev.timestamp >= last_t2_error_ts {
-                        last_t2_error_ts = ev.timestamp;
-                        if !ev.model.is_empty() {
-                            last_t2_error_model = ev.model.clone();
+                        notable.push(ev.clone());
+                    } else if tk == TimeoutKind::UnverifiedSource || tk == TimeoutKind::NonInference {
+                        unverified_to += 1;
+                    } else {
+                        notable.push(ev.clone());
+                        if ev.is_stage1_bound {
+                            stage1_bound_infer_to += 1;
+                            if ev.timestamp > last_stage1_infer_to_ts {
+                                last_stage1_infer_to_ts = ev.timestamp;
+                            }
+                        }
+                        if ev.timestamp >= last_t2_error_ts {
+                            last_t2_error_ts = ev.timestamp;
+                            if !ev.model.is_empty() {
+                                last_t2_error_model = ev.model.clone();
+                            }
                         }
                     }
                 }
@@ -2937,6 +3271,7 @@ impl AntigravityMonitorEngine {
                 today_start,
                 &timeline,
                 &cur_acct_label,
+                &resolved_account,
                 &hot_hist_done,
                 hot_hist_events,
             )
@@ -3066,8 +3401,10 @@ impl AntigravityMonitorEngine {
                 prev.deg_kind = merge_degraded_kind(&prev.deg_kind, &hb.deg_kind, merged_deg);
                 if merged_deg {
                     prev.degraded_at = pick_preferred_deg_at(prev.degraded_at, hb.degraded_at, p_dm);
+                    prev.deg_src = merge_deg_src(prev.deg_src, hb.deg_src);
                 } else {
                     prev.degraded_at = None;
+                    prev.deg_src = 0;
                 }
                 prev.main_steps = prev.main_steps.max(hb.main_steps);
                 prev.sub_steps = prev.sub_steps.max(hb.sub_steps);
@@ -3131,9 +3468,11 @@ impl AntigravityMonitorEngine {
                 prev.uncached_k = prev.uncached_k.max(b_uc_k);
             }
             for (&deg_hk, &kind) in &live_t1_kind_by_hk {
-                let prev = own.entry(deg_hk).or_default();
+                let Some(prev) = own.get_mut(&deg_hk) else {
+                    continue;
+                };
                 if prev.steps == 0 {
-                    prev.steps = 1;
+                    continue;
                 }
                 if kind == "t1_single" {
                     prev.deg_kind = merge_degraded_kind(&prev.deg_kind, "t1_single", prev.degraded);
@@ -3196,8 +3535,13 @@ impl AntigravityMonitorEngine {
             last_1h_steps: Some(last_1h_steps),
             now_ts: now,
         };
+        let prev_anchor = if !resolved_account.is_empty() {
+            self.ledger.adaptive_anchor_for(&resolved_account)
+        } else {
+            None
+        };
         let mut adaptive = if !resolved_account.is_empty() {
-            compute_adaptive_steps_v2(&adaptive_inp, &all_buckets, &all_tiers)
+            compute_adaptive_steps_v3(&adaptive_inp, &all_buckets, &all_tiers, prev_anchor)
         } else {
             crate::adaptive_steps::AdaptiveStepsResult {
                 warn_limit: base_warn,
@@ -3206,15 +3550,75 @@ impl AntigravityMonitorEngine {
                 mode: "default".to_string(),
                 note: "初始建议值".to_string(),
                 effective_weighted_24h: rolling_24h_steps,
+                anchor_alert: base_alert,
                 ..Default::default()
             }
         };
 
-        // 9. Health grade evaluation
-        let eval_primary = recent_active
-            .iter()
-            .find(|c| !c.is_subagent)
-            .or_else(|| recent_active.first());
+        // 9. Health grade evaluation & primary conversation selection
+        // Priority: real manual USER_INPUT (within 1800s & active within 600s) -> 45s sticky debounce -> latest main/conv
+        let eval_primary_idx: Option<usize> = {
+            let manual_cand = recent_active
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    !c.is_subagent
+                        && c.last_user_input_ts > 0.0
+                        && (now - c.last_user_input_ts) <= 1800.0
+                        && (now - c.latest_timestamp) <= 600.0
+                })
+                .max_by(|(_, a), (_, b)| {
+                    a.last_user_input_ts
+                        .total_cmp(&b.last_user_input_ts)
+                        .then_with(|| a.latest_timestamp.total_cmp(&b.latest_timestamp))
+                })
+                .map(|(i, _)| i);
+            if let Some(mi) = manual_cand {
+                let cid = &recent_active[mi].conversation_id;
+                if self.sticky_primary_cid != *cid {
+                    self.sticky_primary_cid = cid.clone();
+                    self.sticky_primary_since = now;
+                }
+                Some(mi)
+            } else {
+                let latest_main = recent_active.iter().position(|c| !c.is_subagent);
+                let sticky_idx = if !self.sticky_primary_cid.is_empty() {
+                    recent_active
+                        .iter()
+                        .position(|c| !c.is_subagent && c.conversation_id == self.sticky_primary_cid)
+                } else {
+                    None
+                };
+                let chosen = match (sticky_idx, latest_main) {
+                    (Some(si), Some(li)) if si != li => {
+                        let sticky_c = &recent_active[si];
+                        let lead_c = &recent_active[li];
+                        let age_since_switch = (now - self.sticky_primary_since).max(0.0);
+                        if age_since_switch < 45.0
+                            && (lead_c.latest_timestamp - sticky_c.latest_timestamp) < 45.0
+                        {
+                            Some(si)
+                        } else {
+                            Some(li)
+                        }
+                    }
+                    (_, Some(li)) => Some(li),
+                    _ => (!recent_active.is_empty()).then_some(0),
+                };
+                if let Some(ci) = chosen {
+                    let cid = &recent_active[ci].conversation_id;
+                    if self.sticky_primary_cid != *cid {
+                        self.sticky_primary_cid = cid.clone();
+                        self.sticky_primary_since = now;
+                    }
+                }
+                chosen
+            }
+        };
+        let eval_primary = eval_primary_idx.and_then(|i| recent_active.get(i));
+        let primary_conversation_id = eval_primary
+            .map(|c| c.conversation_id.clone())
+            .unwrap_or_default();
         let active_model = eval_primary
             .map(|c| c.model.clone())
             .unwrap_or_else(|| "等待请求".to_string());
@@ -3229,7 +3633,10 @@ impl AntigravityMonitorEngine {
             .iter()
             .rev()
             .find(|e| {
-                e.category == "timeout" && !e.is_heavy_media_timeout && !e.is_proxy_outage_timeout
+                e.category == "timeout"
+                    && !e.is_heavy_media_timeout
+                    && !e.is_proxy_outage_timeout
+                    && TimeoutKind::from_u8(e.timeout_kind).counts_toward_server_t2()
             })
             .map(|e| e.summary.as_str())
             .unwrap_or("");
@@ -3263,6 +3670,8 @@ impl AntigravityMonitorEngine {
             heavy_media_timeout_recent: heavy_to,
             proxy_outage_timeout_recent: proxy_to,
             proxy_outage_timeout_active_count: Some(proxy_outage_timeout_active_count),
+            network_disconnect_timeout_recent: net_disconnect_to,
+            unverified_timeout_recent: unverified_to,
             recent_403: r403,
             recent_verify_403: r403_verify,
             post_verify_403_main_steps,
@@ -3285,9 +3694,56 @@ impl AntigravityMonitorEngine {
         });
 
         let cur_h_now = (now / 3600.0).floor() as i64;
-        let cur_t1_kind = live_t1_kind_by_hk.get(&cur_h_now).copied().unwrap_or("t1_multi");
+        // Secondary ledger firewall for permanent T2 persistence (1:1 with Python engine_poll.py):
+        // Only write degraded=true to account_ledger.json when confirmed by verified >=2 inference HTTP 503 (deg_src=1),
+        // or Stage-1 ERROR_MESSAGE-bound inference timeouts >=2 unrecovered for >=120s without non-light main recovery (deg_src=2).
+        let post_t2_main_ok = model_stats
+            .iter()
+            .any(|m| !is_light_immune_model(&m.model) && m.main_fast_healthy_post_steps >= 1);
+        let (ledger_confirmed_t2_src, confirmed_t2_ts): (u8, f64) = if health.grade == "T2" {
+            if verified_r503 >= 2 {
+                (1, last_verified_503_ts)
+            } else if stage1_bound_infer_to >= 2
+                && last_stage1_infer_to_ts > 0.0
+                && (now - last_stage1_infer_to_ts) >= 120.0
+                && !post_t2_main_ok
+            {
+                (2, last_stage1_infer_to_ts)
+            } else {
+                (0, 0.0)
+            }
+        } else {
+            (0, 0.0)
+        };
+        let deg_ts_final: f64 = match health.grade.as_str() {
+            "T2" => confirmed_t2_ts,
+            "T3" => eval_events
+                .iter()
+                .filter(|e| e.category == "403")
+                .map(|e| e.timestamp)
+                .fold(0.0_f64, f64::max),
+            "T1" => recent_active
+                .iter()
+                .filter(|c| {
+                    c.last_abnormal_ts > 0.0
+                        && (c.consec_miss >= T1_CONSEC_MISS_THRESHOLD
+                            || (c.abnormal_in_recent10 >= 4
+                                && c.cacheable_in_recent10 >= 4
+                                && c.recent10_hit_ratio.is_some_and(|r| r < 0.5)))
+                })
+                .map(|c| c.last_abnormal_ts)
+                .fold(0.0_f64, f64::max),
+            _ => 0.0,
+        };
+        let deg_hk_for_t1 = if deg_ts_final > 0.0 {
+            (deg_ts_final / 3600.0).floor() as i64
+        } else {
+            cur_h_now
+        };
+        let cur_t1_kind = live_t1_kind_by_hk.get(&deg_hk_for_t1).copied().unwrap_or("t1_multi");
         let is_account_deg_grade = match health.grade.as_str() {
-            "T3" | "T2" => true,
+            "T3" => true,
+            "T2" => ledger_confirmed_t2_src > 0,
             "T1" => cur_t1_kind != "t1_single",
             _ => false,
         };
@@ -3295,40 +3751,101 @@ impl AntigravityMonitorEngine {
         if !resolved_account.is_empty() && !is_historical_rating && !is_custom_account_view && health.grade != "T0" {
             adaptive_inp.live_grade = health.grade.clone();
             adaptive_inp.current_24h_has_degradation = is_account_deg_grade;
-            adaptive = compute_adaptive_steps_v2(&adaptive_inp, &all_buckets, &all_tiers);
+            adaptive = compute_adaptive_steps_v3(&adaptive_inp, &all_buckets, &all_tiers, prev_anchor);
         }
 
-        // Persist hourly buckets & daily step profiles ONLY when live 30m and NOT read_only
+        // Persist hourly buckets, adaptive anchor & daily step profiles ONLY when live 30m and NOT read_only
         if is_live_30m && !resolved_account.is_empty() && !self.read_only {
             let left_edge_h = (rolling_24h_cutoff / 3600.0).floor() as i64;
-            let deg_h = if matches!(health.grade.as_str(), "T1" | "T2" | "T3") {
-                Some(cur_h_now)
+            let deg_ts = deg_ts_final;
+            let target_deg_h: Option<i64> = if matches!(health.grade.as_str(), "T1" | "T2" | "T3") && deg_ts > 0.0 {
+                let raw_deg_h = (deg_ts / 3600.0).floor() as i64;
+                if account_24h_utc_buckets
+                    .get(&raw_deg_h)
+                    .map(|b| b.steps > 0)
+                    .unwrap_or(false)
+                {
+                    Some(raw_deg_h)
+                } else if health.grade != "T1"
+                    && rolling_24h_steps > 0
+                    && account_24h_utc_buckets
+                        .get(&(raw_deg_h - 1))
+                        .map(|b| b.steps > 0)
+                        .unwrap_or(false)
+                {
+                    // Anchor cross-midnight / top-of-hour 0-step T2/T3 to immediately preceding hour
+                    // ONLY when an active step occurred inside prev_hour_grace_sec (1:1 with Python).
+                    let last_step_before_deg = live_max_step_ts_by_hk
+                        .get(&(raw_deg_h - 1))
+                        .copied()
+                        .filter(|&t| t <= deg_ts + 5.0)
+                        .unwrap_or(0.0);
+                    let prev_hour_grace_sec = (win_sec + 300.0).max(2100.0);
+                    if last_step_before_deg > 0.0
+                        && (last_step_before_deg / 3600.0).floor() as i64 == (raw_deg_h - 1)
+                        && (deg_ts - last_step_before_deg) <= prev_hour_grace_sec
+                    {
+                        Some(raw_deg_h - 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
             for (&hk, b) in &account_24h_utc_buckets {
-                if hk <= left_edge_h || b.steps == 0 {
+                if b.steps == 0 || (hk <= left_edge_h && target_deg_h != Some(hk)) {
                     continue;
                 }
                 let mut rec = b.clone();
-                if deg_h == Some(hk) {
-                    let dk = match health.grade.as_str() {
-                        "T3" => "t3",
-                        "T2" => "t2",
-                        _ => cur_t1_kind,
-                    };
-                    if dk == "t1_single" {
-                        rec.degraded = false;
-                        rec.degraded_at = None;
-                        rec.deg_kind = "t1_single".to_string();
+                if let Some(&raw_uc) = account_24h_utc_uc_raw.get(&hk) {
+                    rec.uncached_k = rec.uncached_k.max(((raw_uc as f64) / 1000.0).round_ties_even() as usize);
+                }
+                if target_deg_h == Some(hk) {
+                    let frozen_at = if (now - deg_ts).abs() <= 120.0 && rolling_24h_steps > 0 {
+                        Some(rolling_24h_steps)
                     } else {
-                        rec.degraded = true;
-                        rec.degraded_at = Some(rolling_24h_steps);
-                        rec.deg_kind = dk.to_string();
+                        None
+                    };
+                    match health.grade.as_str() {
+                        "T3" => {
+                            rec.degraded = true;
+                            rec.degraded_at = frozen_at;
+                            rec.deg_kind = "t3".to_string();
+                            rec.deg_src = 1;
+                        }
+                        "T2" => {
+                            if ledger_confirmed_t2_src > 0 {
+                                rec.degraded = true;
+                                rec.degraded_at = frozen_at;
+                                rec.deg_kind = "t2".to_string();
+                                rec.deg_src = ledger_confirmed_t2_src;
+                            }
+                        }
+                        _ => {
+                            let t1_kind = live_t1_kind_by_hk.get(&hk).copied().unwrap_or(cur_t1_kind);
+                            if t1_kind == "t1_single" {
+                                rec.degraded = false;
+                                rec.degraded_at = None;
+                                rec.deg_kind = "t1_single".to_string();
+                                rec.deg_src = 0;
+                            } else {
+                                rec.degraded = true;
+                                rec.degraded_at = frozen_at;
+                                rec.deg_kind = "t1_multi".to_string();
+                                rec.deg_src = 0;
+                            }
+                        }
                     }
                 }
                 self.ledger
                     .upsert_hourly_bucket(&resolved_account, hk, rec, now);
+            }
+            if adaptive.anchor_alert > 0 && !adaptive.rate_limited_hold {
+                self.ledger
+                    .upsert_adaptive_anchor(&resolved_account, adaptive.anchor_alert, now);
             }
             if today_steps > 0 {
                 let today_str = Local
@@ -3336,12 +3853,16 @@ impl AntigravityMonitorEngine {
                     .earliest()
                     .map(|dt| dt.format("%Y-%m-%d").to_string())
                     .unwrap_or_else(|| "1970-01-01".to_string());
+                let is_today_degraded = is_account_deg_grade
+                    && deg_ts > 0.0
+                    && deg_ts >= today_start
+                    && (health.grade == "T3" || target_deg_h.is_some());
                 self.ledger.upsert_daily_profile(
                     &resolved_account,
                     &today_str,
                     today_steps,
-                    is_account_deg_grade,
-                    if is_account_deg_grade { Some(today_steps) } else { None },
+                    is_today_degraded,
+                    if is_today_degraded { Some(today_steps) } else { None },
                 );
             }
             self.ledger.flush();
@@ -3397,6 +3918,10 @@ impl AntigravityMonitorEngine {
             min_fresh_ctx,
             min_fresh_invalid,
             min_fresh_window_sec,
+            min_fresh_rescue_sec,
+            min_fresh_expire_sec,
+            min_fresh_hit_prob_pct,
+            min_fresh_basis,
             min_fresh_zone,
             expiring_soon_count,
         ) = if let Some(head) = large_freshness_list.first() {
@@ -3411,6 +3936,10 @@ impl AntigravityMonitorEngine {
                 head.context_tokens,
                 head.freshness_invalid_reason.clone(),
                 head.freshness_window_sec,
+                head.freshness_rescue_sec,
+                head.freshness_expire_sec,
+                head.freshness_hit_prob_pct,
+                head.freshness_basis.clone(),
                 head.freshness_zone.clone(),
                 exp_cnt,
             )
@@ -3422,6 +3951,10 @@ impl AntigravityMonitorEngine {
                 0,
                 String::new(),
                 self.config.freshness_window_sec as i64,
+                FRESHNESS_RESCUE_WINDOW_SEC,
+                0,
+                None,
+                String::new(),
                 String::new(),
                 0,
             )
@@ -3556,7 +4089,10 @@ impl AntigravityMonitorEngine {
             headline: health.headline,
             sub_headline: health.sub_headline,
             active_model,
+            primary_conversation_id,
             primary_hit_rate: eval_primary.map(|c| c.latest_hit_rate),
+            primary_hit_avg10: eval_primary.and_then(|c| c.hit_avg10),
+            primary_hit_avg10_n: eval_primary.map_or(0, |c| c.hit_avg10_n),
             primary_hit_classification: primary_last_step
                 .map(|s| s.classification.clone())
                 .unwrap_or_default(),
@@ -3566,6 +4102,9 @@ impl AntigravityMonitorEngine {
             primary_hit_is_compact: primary_last_step.is_some_and(|s| s.is_compact),
             primary_hit_is_revert: primary_last_step.is_some_and(|s| s.is_revert),
             primary_tps: eval_primary.and_then(|c| c.tps),
+            primary_tps_avg10_n: eval_primary.map_or(0, |c| c.tps_avg10_n),
+            primary_tps_spread_pct: eval_primary.and_then(|c| c.tps_spread_pct),
+            primary_tps_regime_shift: eval_primary.is_some_and(|c| c.tps_regime_shift),
             primary_ttft: eval_primary.and_then(|c| c.ttft_sec),
             primary_ttft_avg: eval_primary.and_then(|c| c.ttft_avg_sec),
             primary_ttft_max: eval_primary.and_then(|c| c.ttft_max_sec),
@@ -3592,6 +4131,10 @@ impl AntigravityMonitorEngine {
             min_freshness_ctx: min_fresh_ctx,
             min_freshness_invalid_reason: min_fresh_invalid,
             min_freshness_window_sec: min_fresh_window_sec,
+            min_freshness_rescue_sec: min_fresh_rescue_sec,
+            min_freshness_expire_sec: min_fresh_expire_sec,
+            min_freshness_hit_prob_pct: min_fresh_hit_prob_pct,
+            min_freshness_basis: min_fresh_basis,
             min_freshness_zone: min_fresh_zone,
             expiring_soon_count,
             freshness_window_sec: self.config.freshness_window_sec as i64,
@@ -3644,6 +4187,12 @@ impl AntigravityMonitorEngine {
             steps_low_quota_tightened: adaptive.low_quota_tightened,
             steps_high_deg_capped: adaptive.high_deg_capped,
             steps_high_deg_ref_steps: adaptive.high_deg_ref_steps,
+            steps_capacity_envelope: adaptive.capacity_envelope,
+            steps_adaptive_basis: adaptive.adaptive_basis,
+            steps_throttle_belief_pct: adaptive.throttle_belief_pct,
+            steps_ignored_deg_events: adaptive.ignored_deg_events,
+            steps_refuted_deg_events: adaptive.refuted_deg_events,
+            steps_rate_limited_hold: adaptive.rate_limited_hold,
             account_tier_norm,
             hub_pid_alive: self.account_cache.online || self.hub_pid_alive,
             account: self.account_cache.clone(),
@@ -3660,7 +4209,7 @@ impl AntigravityMonitorEngine {
             log_session_start_ts: self.log_tailer.get_session_start_ts(),
             recent_503: final_r503,
             today_503: t503,
-            recent_timeout: final_rto,
+            recent_timeout: final_rto.saturating_sub(unverified_to),
             today_timeout: tto,
             heavy_media_timeout_recent: final_heavy_to,
             proxy_outage_timeout_recent: final_proxy_to,
@@ -3700,6 +4249,17 @@ impl AntigravityMonitorEngine {
             compute_pressure(&snap)
         };
         snap.alerts = self.collect_alerts(&snap, now);
+        self.db_reader.prune_idle_full_cache();
+        if !self.read_only
+            && self.freshness_store.is_dirty()
+            && (self.freshness_last_saved_ts == 0.0 || (now - self.freshness_last_saved_ts) >= 30.0)
+        {
+            self.freshness_store.refresh_all();
+            let _ = self
+                .freshness_store
+                .save_to_path(&self.paths.freshness_stats_path);
+            self.freshness_last_saved_ts = now;
+        }
         snap
     }
 
@@ -3779,7 +4339,7 @@ impl AntigravityMonitorEngine {
         let is_sub = self.is_subagent_conv(&entry);
         let switches = self.ledger.switch_timestamps();
         let rules = self.ledger.rule_change_timestamps();
-        let mut steps = classify_steps(
+        let mut steps = classify_steps_with_freshness(
             &entry.raw_steps,
             self.config.idle_rewarm_sec.max(60) as i64,
             MIN_CACHEABLE_TOKENS,
@@ -3787,6 +4347,7 @@ impl AntigravityMonitorEngine {
             &rules,
             Some(&self.model_enum_map),
             true,
+            Some(&self.freshness_store),
         );
         if steps.is_empty() {
             return None;
@@ -3807,7 +4368,7 @@ impl AntigravityMonitorEngine {
         let mut cacheable_hit_tok = 0_i64;
         let mut cacheable_tot_tok = 0_i64;
         let mut ttfts: Vec<f64> = Vec::new();
-        let mut tps_samples: Vec<(Option<f64>, Option<f64>, i64)> = Vec::new();
+        let mut tps_samples: Vec<TpsStepSample> = Vec::new();
 
         for (i, st) in steps.iter().enumerate() {
             if st.timestamp >= today_start {
@@ -3849,7 +4410,11 @@ impl AntigravityMonitorEngine {
                 ttfts.push(v);
             }
             if let Some(v) = tps {
-                tps_samples.push((Some(v), ss, g.map_or(st.output_tokens, |x| x.output_tokens)));
+                tps_samples.push(TpsStepSample {
+                    tps: Some(v),
+                    streaming_sec: ss,
+                    output_tokens: g.map_or(st.output_tokens, |x| x.output_tokens),
+                });
             }
             points.push(DetailPoint {
                 step_index: st.step_index,
@@ -3897,7 +4462,8 @@ impl AntigravityMonitorEngine {
             Some(ttfts[idx])
         };
         let max_ttft_sec = ttfts.last().copied();
-        let avg_tps = compute_weighted_avg_tps(&tps_samples);
+        let avg_tps =
+            compute_scope_avg_tps(&tps_samples, max_plausible_tps_for_model(&last_p.model_raw)).value;
 
         let cacheable_cnt = hit_steps + abn_steps;
         let overall_cacheable_hit_ratio = if cacheable_cnt > 0 {
@@ -3911,10 +4477,8 @@ impl AntigravityMonitorEngine {
             None
         };
 
-        let fresh_win = resolve_model_freshness_window_sec(
-            &last_p.model_raw,
-            self.config.freshness_window_sec.max(60) as i64,
-        );
+        let fresh_curve = *self.freshness_store.curve_for_model(&last_p.model_raw);
+        let fresh_exp = fresh_curve.t_exp;
         let mut tail_consec_miss = 0usize;
         for pt in points.iter().rev() {
             if pt.classification == "abnormal_miss" {
@@ -3927,11 +4491,11 @@ impl AntigravityMonitorEngine {
         let mut freshness_remaining_sec = None;
         let mut freshness_invalid_reason = String::new();
         if !is_sub && last_p.total_tokens >= self.config.large_context_threshold.max(32_000) as i64 {
-            if last_p.classification == "abnormal_miss" && elapsed <= (fresh_win as f64 + 300.0) {
+            if last_p.classification == "abnormal_miss" && elapsed <= (fresh_exp as f64 + 300.0) {
                 freshness_invalid_reason =
                     format_freshness_invalid_reason(tail_consec_miss.max(1), &last_p.reason);
-            } else if elapsed <= (fresh_win as f64 + 300.0) {
-                freshness_remaining_sec = Some(((fresh_win as f64) - elapsed) as i64);
+            } else if elapsed <= (fresh_exp as f64 + 300.0) {
+                freshness_remaining_sec = Some(fresh_curve.remaining_sec(elapsed));
             }
         }
 
@@ -4054,6 +4618,7 @@ mod tests {
             global_rules_path: td.join("GEMINI.md"),
             diag_log_path: logs_dir.join("diag.log"),
             ledger_path: td.join("account_ledger.json"),
+            freshness_stats_path: td.join("fresh_stats_v1.json"),
             slot_journal_path: logs_dir.join("slot_cleanup_journal.jsonl"),
         };
         let mut engine = AntigravityMonitorEngine::with_paths(paths, MonitorConfig::default(), true);

@@ -53,10 +53,13 @@ fn serialize_conversation_summary(c: &ConversationSummary, include_steps: bool) 
     data.insert("max_context_tokens".into(), json!(c.max_context_tokens));
     data.insert("total_step_count".into(), json!(c.total_step_count));
     data.insert("latest_hit_rate".into(), json!(clean_round(c.latest_hit_rate, 2)));
+    data.insert("hit_avg10".into(), opt_round_val(c.hit_avg10, 2));
+    data.insert("hit_avg10_n".into(), json!(c.hit_avg10_n));
     data.insert("latest_cache_reason".into(), json!(c.latest_cache_reason));
     data.insert("latest_cached_in".into(), json!(c.latest_cached_in));
     data.insert("latest_uncached_in".into(), json!(c.latest_uncached_in));
     data.insert("latest_timestamp".into(), json!(clean_round(c.latest_timestamp, 3)));
+    data.insert("last_user_input_ts".into(), json!(clean_round(c.last_user_input_ts, 3)));
     data.insert(
         "latest_time_local".into(),
         if c.latest_timestamp > 0.0 {
@@ -77,6 +80,9 @@ fn serialize_conversation_summary(c: &ConversationSummary, include_steps: bool) 
     data.insert("ttft_avg_sec".into(), opt_round_val(c.ttft_avg_sec, 2));
     data.insert("ttft_max_sec".into(), opt_round_val(c.ttft_max_sec, 2));
     data.insert("tps".into(), opt_round_val(c.tps, 2));
+    data.insert("tps_avg10_n".into(), json!(c.tps_avg10_n));
+    data.insert("tps_spread_pct".into(), opt_round_val(c.tps_spread_pct, 1));
+    data.insert("tps_regime_shift".into(), json!(c.tps_regime_shift));
     data.insert("speed_status".into(), json!(c.speed_status));
     data.insert("sustained_slow".into(), json!(c.sustained_slow));
     let eff_tps_th = if c.effective_slow_tps_th > 0.0 {
@@ -118,6 +124,10 @@ fn serialize_conversation_summary(c: &ConversationSummary, include_steps: bool) 
         210
     };
     data.insert("freshness_window_sec".into(), json!(fw));
+    data.insert("freshness_rescue_sec".into(), json!(c.freshness_rescue_sec));
+    data.insert("freshness_expire_sec".into(), json!(c.freshness_expire_sec));
+    data.insert("freshness_hit_prob_pct".into(), json!(c.freshness_hit_prob_pct));
+    data.insert("freshness_basis".into(), json!(c.freshness_basis));
     data.insert("freshness_zone".into(), json!(c.freshness_zone));
     data.insert(
         "freshness_invalid_reason".into(),
@@ -234,6 +244,7 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
                 "duration_sec": opt_round_val(ev.duration_sec, 2),
                 "is_heavy_media_timeout": ev.is_heavy_media_timeout,
                 "is_proxy_outage_timeout": ev.is_proxy_outage_timeout,
+                "timeout_kind": ev.timeout_kind,
                 "culprit_cid": ev.culprit_cid,
             })
         })
@@ -273,6 +284,10 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
                     "context_tokens": fc.context_tokens,
                     "freshness_remaining_sec": fc.freshness_remaining_sec,
                     "freshness_window_sec": fw,
+                    "freshness_rescue_sec": fc.freshness_rescue_sec,
+                    "freshness_expire_sec": fc.freshness_expire_sec,
+                    "freshness_hit_prob_pct": fc.freshness_hit_prob_pct,
+                    "freshness_basis": fc.freshness_basis,
                     "freshness_zone": fc.freshness_zone,
                     "freshness_invalid_reason": fc.freshness_invalid_reason,
                 })
@@ -407,6 +422,7 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
         .map(|m| {
             json!({
                 "model": m.model,
+                "model_key": m.model_key,
                 "step_count": m.step_count,
                 "hit_count": m.hit_count,
                 "abnormal_miss_count": m.abnormal_miss_count,
@@ -419,6 +435,7 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
                 "main_steps_after_last_t2": m.main_steps_after_last_t2,
                 "main_adj_ttft_after_last_t2_median": opt_round_val(m.main_adj_ttft_after_last_t2_median, 2),
                 "main_large_ctx_calibrated": m.main_large_ctx_calibrated,
+                "main_fast_healthy_post_steps": m.main_fast_healthy_post_steps,
             })
         })
         .collect();
@@ -485,6 +502,10 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
     payload.insert("headline".into(), json!(snap.headline));
     payload.insert("sub_headline".into(), json!(snap.sub_headline));
     payload.insert("active_model".into(), json!(snap.active_model));
+    payload.insert(
+        "primary_conversation_id".into(),
+        json!(snap.primary_conversation_id),
+    );
 
     payload.insert(
         "view".into(),
@@ -580,6 +601,12 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
             "low_quota_tightened": snap.steps_low_quota_tightened,
             "high_deg_capped": snap.steps_high_deg_capped,
             "high_deg_ref_steps": snap.steps_high_deg_ref_steps,
+            "capacity_envelope": snap.steps_capacity_envelope,
+            "adaptive_basis": snap.steps_adaptive_basis,
+            "throttle_belief_pct": snap.steps_throttle_belief_pct,
+            "ignored_deg_events": snap.steps_ignored_deg_events,
+            "refuted_deg_events": snap.steps_refuted_deg_events,
+            "rate_limited_hold": snap.steps_rate_limited_hold,
             "detail_lines": snap.steps_detail_lines,
         }),
     );
@@ -587,7 +614,10 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
     payload.insert(
         "cache".into(),
         json!({
+            "primary_conversation_id": snap.primary_conversation_id,
             "primary_hit_rate": opt_round_val(snap.primary_hit_rate, 2),
+            "primary_hit_avg10": opt_round_val(snap.primary_hit_avg10, 2),
+            "primary_hit_avg10_n": snap.primary_hit_avg10_n,
             "primary_hit_classification": snap.primary_hit_classification,
             "primary_hit_reason": snap.primary_hit_reason,
             "primary_hit_is_compact": snap.primary_hit_is_compact,
@@ -603,6 +633,10 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
             "min_freshness_invalid_reason": snap.min_freshness_invalid_reason,
             "freshness_window_sec": snap.freshness_window_sec,
             "min_freshness_window_sec": min_fw,
+            "min_freshness_rescue_sec": snap.min_freshness_rescue_sec,
+            "min_freshness_expire_sec": snap.min_freshness_expire_sec,
+            "min_freshness_hit_prob_pct": snap.min_freshness_hit_prob_pct,
+            "min_freshness_basis": snap.min_freshness_basis,
             "min_freshness_zone": snap.min_freshness_zone,
             "expiring_soon_count": snap.expiring_soon_count,
             "large_freshness_list": large_freshness_json,
@@ -613,7 +647,11 @@ pub fn format_json_snapshot(snap: &MonitorSnapshot) -> String {
     payload.insert(
         "perf".into(),
         json!({
+            "primary_conversation_id": snap.primary_conversation_id,
             "tps": opt_round_val(snap.primary_tps, 2),
+            "tps_avg10_n": snap.primary_tps_avg10_n,
+            "tps_spread_pct": opt_round_val(snap.primary_tps_spread_pct, 1),
+            "tps_regime_shift": snap.primary_tps_regime_shift,
             "ttft_sec": opt_round_val(snap.primary_ttft, 2),
             "ttft_avg_sec": opt_round_val(snap.primary_ttft_avg, 2),
             "ttft_max_sec": opt_round_val(snap.primary_ttft_max, 2),
@@ -753,7 +791,7 @@ fn format_hit_with_cold_badge(
 pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
     let ts_str = epoch_to_local_ymdhms(snap.generated_at);
     let hit_str = format_hit_with_cold_badge(
-        snap.primary_hit_rate,
+        snap.primary_hit_avg10.or(snap.primary_hit_rate),
         &snap.primary_hit_classification,
         &snap.primary_hit_reason,
         snap.primary_hit_is_compact,
@@ -908,7 +946,7 @@ pub fn format_text_summary(snap: &MonitorSnapshot) -> String {
     }
 
     lines.push(format!(
-        "实时性能: 缓存 {hit_str} | 吞吐 {tps_str} | TTFT {ttft_str}"
+        "实时性能: 平均命中 {hit_str} | 平均速度 {tps_str} | TTFT {ttft_str}"
     ));
     lines.push(format!("步数统计: {steps_str}"));
     lines.push(format!(
@@ -1264,7 +1302,7 @@ pub fn format_detail_text_report(report: &ConversationDetailReport) -> String {
             report.cache_hit_steps, report.abnormal_miss_steps, report.expected_cold_steps
         ),
         format!(
-            "速度统计: TTFT 均 {avg_t} / P95 {p95_t} / 峰 {max_t} | 平均吞吐 {avg_p}"
+            "速度统计: TTFT 均 {avg_t} / P95 {p95_t} / 峰 {max_t} | 平均速度 {avg_p}"
         ),
     ];
 

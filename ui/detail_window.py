@@ -26,6 +26,7 @@ from core.log_monitor import (
     resolve_latest_same_family_tps,
     truncate_display_width,
 )
+from core.monitor.formatting import compute_scope_avg_tps
 
 try:
     from core.log_monitor import resolve_cache_visual_tier
@@ -262,6 +263,8 @@ def _model_band_color(model_name: str, theme: Dict[str, str]) -> str:
         return theme["cyan"]
     if "carbon" in low:
         return theme["orange"]
+    if "helium" in low:
+        return theme["purple"]
     if "argon" in low:
         return theme["pink_accent"]
     if "hydrogen" in low:
@@ -279,9 +282,17 @@ def _short_model_tag(model_name: str) -> str:
         ("Neon XHigh", "Neon XH"),
         ("Neon High", "Neon H"),
         ("Carbon High", "Carbon H"),
+        ("Helium XHigh", "Helium XH"),
+        ("Helium High", "Helium H"),
+        ("Helium Med", "Helium M"),
+        ("Helium Low", "Helium L"),
         ("Argon High", "Argon H"),
         ("Hydrogen XH", "Hydro XH"),
         ("Hydrogen H", "Hydro H"),
+        ("Orchestrator", "Orch"),
+        ("Orch Neon", "Orch Neon"),
+        ("Orch Carbon", "Orch Carb"),
+        ("Orch Helium", "Orch Hel"),
     ):
         if m == full:
             return abbr
@@ -344,9 +355,12 @@ def summarize_detail_points(pts: List[ConversationDetailPoint]) -> Dict[str, Any
     max_ttft = ttfts[-1] if ttfts else None
     p95_ttft = ttfts[min(len(ttfts) - 1, int(round(0.95 * (len(ttfts) - 1))))] if ttfts else None
 
-    avg_tps: Optional[float] = compute_weighted_avg_tps(
+    # Same robust estimator as the panel "平均速度" (scope-wide, no regime truncation)
+    avg_tps: Optional[float] = compute_scope_avg_tps(
         [(p.tps, p.streaming_sec, p.output_tokens) for p in pts]
-    )
+    ).value
+    if avg_tps is None:
+        avg_tps = compute_weighted_avg_tps([(p.tps, p.streaming_sec, p.output_tokens) for p in pts])
     latest_tps = resolve_latest_same_family_tps(pts)
     return {
         "peak_context_tokens": peak_ctx,
@@ -490,7 +504,7 @@ class ConversationDetailWindow:
         self._kpi_row = tk.Frame(self._surface)
         self._kpi_row.pack(fill="x", pady=(0, 8))
         self._kpi_cards: List[Dict[str, tk.Widget]] = []
-        kpi_titles = ("请求体规模 / 变化", "全程缓存有效命中", "首字延迟 TTFT", "生成吞吐 / 保鲜")
+        kpi_titles = ("请求体规模 / 变化", "全程平均命中", "首字延迟 TTFT", "平均速度 / 保鲜")
         for i, title in enumerate(kpi_titles):
             self._kpi_row.grid_columnconfigure(i, weight=1, uniform="kpi")
             card = tk.Frame(self._kpi_row, padx=8, pady=6, highlightthickness=1)
@@ -638,7 +652,7 @@ class ConversationDetailWindow:
         self.win.maxsize(locked_w, locked_h)
         self.win.geometry(f"{locked_w}x{locked_h}")
         self._lbl_readout.configure(
-            text="移动鼠标到任意图表查看单步上下文、首字等待、吞吐与缓存原因\n"
+            text="移动鼠标到任意图表查看单步上下文、首字等待、速度与缓存原因\n"
             "提示：左键点击图表可锁定单步，使用 ← / → 键逐拍精调，按 Esc 解锁"
         )
         self.win.update_idletasks()
@@ -1135,34 +1149,34 @@ class ConversationDetailWindow:
         is_sliced_180 = self._window_mode == "180" and len(rep.points) > 180
         if is_sliced_60:
             self._kpi_cards[0]["title"].configure(text="请求体规模 (近60步)")
-            self._kpi_cards[1]["title"].configure(text="近 60 步缓存命中")
+            self._kpi_cards[1]["title"].configure(text="近 60 步平均命中")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT (近60步){cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜 (近60步)")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜 (近60步)")
         elif self._window_mode == "60":
             self._kpi_cards[0]["title"].configure(text="请求体规模 / 变化")
-            self._kpi_cards[1]["title"].configure(text=f"近 60 步命中 (全{len(rep.points)}步)")
+            self._kpi_cards[1]["title"].configure(text=f"近 60 步平均命中 (全{len(rep.points)}步)")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT{cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜")
         elif is_sliced_180:
             self._kpi_cards[0]["title"].configure(text="请求体规模 (近180步)")
-            self._kpi_cards[1]["title"].configure(text="近 180 步缓存命中")
+            self._kpi_cards[1]["title"].configure(text="近 180 步平均命中")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT (近180步){cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜 (近180步)")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜 (近180步)")
         elif self._window_mode == "180":
             self._kpi_cards[0]["title"].configure(text="请求体规模 / 变化")
-            self._kpi_cards[1]["title"].configure(text=f"近 180 步命中 (全{len(rep.points)}步)")
+            self._kpi_cards[1]["title"].configure(text=f"近 180 步平均命中 (全{len(rep.points)}步)")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT{cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜")
         elif self._window_mode == "abnormal":
             self._kpi_cards[0]["title"].configure(text="请求体规模 (仅异常)")
-            self._kpi_cards[1]["title"].configure(text="异常邻域缓存命中")
+            self._kpi_cards[1]["title"].configure(text="异常邻域平均命中")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT (仅异常){cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜 (仅异常)")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜 (仅异常)")
         else:
             self._kpi_cards[0]["title"].configure(text="请求体规模 / 变化")
-            self._kpi_cards[1]["title"].configure(text="全程缓存有效命中")
+            self._kpi_cards[1]["title"].configure(text="全程平均命中")
             self._kpi_cards[2]["title"].configure(text=f"首字延迟 TTFT (全程){cal_title_tag}")
-            self._kpi_cards[3]["title"].configure(text="生成吞吐 / 保鲜 (全程)")
+            self._kpi_cards[3]["title"].configure(text="平均速度 / 保鲜 (全程)")
 
         # KPI 1: Context size & delta
         delta_s = format_delta_tokens(rep.latest_context_delta)
@@ -1176,11 +1190,16 @@ class ConversationDetailWindow:
             fg=t["text_secondary"],
         )
 
-        # KPI 2: Cache hit ratio
+        # KPI 2: Cache hit ratio (token-weighted over cacheable steps, same as panel "平均命中")
         hit_ratio = wstats["cacheable_hit_ratio"]
         abn = wstats["abnormal_miss_steps"]
-        if hit_ratio is not None:
-            pct = hit_ratio * 100.0
+        tok_pct = wstats.get("cacheable_token_hit_ratio")
+        if tok_pct is None and self._window_mode == "all":
+            rep_tok = getattr(rep, "cacheable_token_hit_ratio", None)
+            if rep_tok is not None:
+                tok_pct = float(rep_tok)
+        if tok_pct is not None or hit_ratio is not None:
+            pct = float(tok_pct) if tok_pct is not None else hit_ratio * 100.0
             c_col = t["green"] if pct >= 85 else (t["orange"] if pct >= 55 else t["red"])
             self._kpi_cards[1]["val"].configure(text=f"{pct:.1f}%", fg=c_col)
         else:
@@ -1190,13 +1209,8 @@ class ConversationDetailWindow:
             if (abn >= 4 or (hit_ratio is not None and hit_ratio < 0.85 and abn > 0))
             else (t["orange"] if abn > 0 else t["text_secondary"])
         )
-        tok_pct = wstats.get("cacheable_token_hit_ratio")
-        if tok_pct is None and self._window_mode == "all":
-            rep_tok = getattr(rep, "cacheable_token_hit_ratio", None)
-            if rep_tok is not None:
-                tok_pct = float(rep_tok)
-        if tok_pct is not None:
-            kpi2_sub = f"中{wstats['cache_hit_steps']} 异{abn} 冷{wstats['expected_cold_steps']} · Token {tok_pct:.1f}%"
+        if hit_ratio is not None:
+            kpi2_sub = f"中{wstats['cache_hit_steps']} 异{abn} 冷{wstats['expected_cold_steps']} · 按步 {hit_ratio * 100.0:.0f}%"
             self._kpi_cards[1]["sub"].configure(text=kpi2_sub, fg=sub_col, font=(UI_FONT, 7))
         else:
             kpi2_sub = f"命中 {wstats['cache_hit_steps']} · 异常 {abn} · 冷 {wstats['expected_cold_steps']}"

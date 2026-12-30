@@ -811,7 +811,7 @@ class CapsuleBuilderMixin:
         self._card_speed.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
         sp_top = tk.Frame(self._card_speed)
         sp_top.pack(fill="x")
-        self._lbl_speed_title = tk.Label(sp_top, text="实时吞吐诊断", font=(UI_FONT, 8))
+        self._lbl_speed_title = tk.Label(sp_top, text="平均速度与首字", font=(UI_FONT, 8))
         self._lbl_speed_title.pack(side="left")
         self._lbl_pin_badge = tk.Label(sp_top, text="", font=(MONO_FONT, 7, "bold"), padx=4, pady=0, cursor="hand2")
         self._lbl_pin_badge.bind("<Button-1>", lambda _e: self.set_pinned_conversation(None))
@@ -820,7 +820,7 @@ class CapsuleBuilderMixin:
         self._lbl_ttft.pack(side="right")
         sp_bot = tk.Frame(self._card_speed)
         sp_bot.pack(fill="x", pady=(4, 0))
-        self._lbl_tps_big = tk.Label(sp_bot, text="— tok/s", font=(MONO_FONT, 12, "bold"))
+        self._lbl_tps_big = tk.Label(sp_bot, text="— t/s", font=(MONO_FONT, 12, "bold"))
         self._lbl_tps_big.pack(side="left")
         self._lbl_speed_badge = tk.Label(sp_bot, text="待采样", font=(UI_FONT, 8, "bold"), padx=6, pady=1)
         self._lbl_speed_badge.pack(side="right")
@@ -834,7 +834,7 @@ class CapsuleBuilderMixin:
         self._card_fresh.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
         fr_top = tk.Frame(self._card_fresh)
         fr_top.pack(fill="x")
-        self._lbl_fresh_title = tk.Label(fr_top, text="大上下文保鲜 (≥100K)", font=(UI_FONT, 8))
+        self._lbl_fresh_title = tk.Label(fr_top, text="大上下文缓存保鲜 (≥100K)", font=(UI_FONT, 8))
         self._lbl_fresh_title.pack(side="left")
         self._lbl_fresh_count = tk.Label(fr_top, text="", font=(UI_FONT, 7, "bold"), padx=5, pady=0)
         self._lbl_fresh_sub = tk.Label(self._card_fresh, text="当前无活跃大对话", font=(MONO_FONT, 8), anchor="w")
@@ -871,7 +871,7 @@ class CapsuleBuilderMixin:
 
         self._lbl_convs_hint = tk.Label(
             self._card_convs,
-            text="点行看长线曲线 · 悬停看逐拍请求体变化 │ 绿命中 紫压缩 橙冷启 红异常",
+            text="点行看长线曲线 · 右两列为近10步平均命中/平均速度 │ 绿命中 紫压缩 橙冷启 红异常",
             font=(UI_FONT, 7),
             anchor="w",
         )

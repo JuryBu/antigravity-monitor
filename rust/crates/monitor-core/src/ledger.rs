@@ -41,6 +41,8 @@ pub struct HourlyBucket {
     pub degraded: bool,
     pub degraded_at: Option<usize>,
     pub deg_kind: String,
+    /// Degradation credibility source: 0=legacy, 1=verified(503/429/t3), 2=infer_timeout, 3=non_inference.
+    pub deg_src: u8,
     pub main_steps: usize,
     pub sub_steps: usize,
     pub light_steps: usize,
@@ -120,6 +122,19 @@ pub fn merge_degraded_kind(a: &str, b: &str, is_major_degraded: bool) -> String 
     } else {
         kb
     }
+}
+
+pub fn merge_deg_src(a: u8, b: u8) -> u8 {
+    let rank = |v: u8| -> u8 {
+        match v {
+            1 => 4, // verified 503/429/t3
+            2 => 3, // verified inference timeout
+            0 => 2, // legacy
+            3 => 1, // non-inference
+            _ => 0,
+        }
+    };
+    if rank(a) >= rank(b) { a } else { b }
 }
 
 pub fn pick_preferred_deg_at(
@@ -253,6 +268,7 @@ pub struct AccountSwitchLedger {
     daily_step_profiles: HashMap<String, HashMap<String, DailyStepProfile>>,
     hourly_step_buckets: HashMap<String, HashMap<i64, HourlyBucket>>,
     account_tiers: HashMap<String, TierRecord>,
+    adaptive_anchors: HashMap<String, (usize, f64)>,
     rule_change_timestamps: Vec<f64>,
     cockpit_cache: Mutex<CockpitCacheMap>,
     last_observed_rules_mtime_ns: Option<i128>,
@@ -275,6 +291,7 @@ impl AccountSwitchLedger {
             daily_step_profiles: HashMap::new(),
             hourly_step_buckets: HashMap::new(),
             account_tiers: HashMap::new(),
+            adaptive_anchors: HashMap::new(),
             rule_change_timestamps: Vec::new(),
             cockpit_cache: Mutex::new(HashMap::new()),
             last_observed_rules_mtime_ns: None,
@@ -583,6 +600,12 @@ impl AccountSwitchLedger {
                             } else {
                                 None
                             };
+                            let deg_src = obj
+                                .get("src")
+                                .or_else(|| obj.get("deg_src"))
+                                .and_then(parse_strict_usize)
+                                .map(|v| (v.min(3)) as u8)
+                                .unwrap_or(0);
                             let m_cnt = parse_optional_bucket_usize(obj, "m", "main_steps", 500_000);
                             let sub_cnt =
                                 parse_optional_bucket_usize(obj, "sub", "sub_steps", 500_000);
@@ -605,6 +628,7 @@ impl AccountSwitchLedger {
                                 degraded,
                                 degraded_at: deg_at,
                                 deg_kind: dk,
+                                deg_src,
                                 main_steps: m_cnt,
                                 sub_steps: sub_cnt,
                                 light_steps: lt_cnt,
@@ -638,6 +662,11 @@ impl AccountSwitchLedger {
                             prev.degraded_at = merged_at;
                             prev.deg_kind =
                                 merge_degraded_kind(&prev.deg_kind, &parsed.deg_kind, merged_deg);
+                            prev.deg_src = if merged_deg {
+                                merge_deg_src(prev.deg_src, parsed.deg_src)
+                            } else {
+                                0
+                            };
                             prev.main_steps = prev.main_steps.max(parsed.main_steps);
                             prev.sub_steps = prev.sub_steps.max(parsed.sub_steps);
                             prev.light_steps = prev.light_steps.max(parsed.light_steps);
@@ -672,6 +701,34 @@ impl AccountSwitchLedger {
             }
         }
         self.hourly_step_buckets = trimmed_hourly;
+
+        // 6. adaptive_anchors (v3 persisted anchor_alert per account for asymmetric anti-drop ratchet)
+        let mut anchors: HashMap<String, (usize, f64)> = HashMap::new();
+        let mut anchor_canon: HashMap<String, String> = HashMap::new();
+        if let Some(raw_anchors) = root.get("adaptive_anchors").and_then(Value::as_object) {
+            for (raw_acct, rec_val) in raw_anchors {
+                let lbl = mask_short_account(raw_acct);
+                if lbl.is_empty() {
+                    continue;
+                }
+                let Some(rec) = rec_val.as_object() else {
+                    continue;
+                };
+                let Some(a_val) = rec.get("a").and_then(parse_strict_usize).filter(|&v| v > 0 && v <= 500_000) else {
+                    continue;
+                };
+                let Some(ts_val) = rec.get("ts").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0) else {
+                    continue;
+                };
+                let low = lbl.to_ascii_lowercase();
+                let canon = anchor_canon.entry(low).or_insert_with(|| lbl.clone()).clone();
+                let replace = anchors.get(&canon).map_or(true, |prev| ts_val >= prev.1);
+                if replace {
+                    anchors.insert(canon, (a_val, ts_val));
+                }
+            }
+        }
+        self.adaptive_anchors = anchors;
     }
 
     fn save_own(&mut self) {
@@ -789,12 +846,14 @@ impl AccountSwitchLedger {
                         let steps = rec.steps.min(500_000);
                         let degraded = rec.degraded;
                         let dk = normalize_degraded_kind(&rec.deg_kind);
+                        let deg_src = if degraded { rec.deg_src.min(3) } else { 0 };
                         let m_cnt = rec.main_steps.min(500_000);
                         let sub_cnt = rec.sub_steps.min(500_000);
                         let lt_cnt = rec.light_steps.min(500_000);
                         let p3_cnt = rec.third_party_steps.min(500_000);
                         let uc_k = rec.uncached_k.min(500_000_000);
                         let has_extra = !dk.is_empty()
+                            || deg_src > 0
                             || m_cnt > 0
                             || sub_cnt > 0
                             || lt_cnt > 0
@@ -809,6 +868,9 @@ impl AccountSwitchLedger {
                                     if (1..=500_000).contains(&at) {
                                         item.insert("at".to_string(), Value::from(at));
                                     }
+                                }
+                                if deg_src > 0 {
+                                    item.insert("src".to_string(), Value::from(deg_src));
                                 }
                             }
                             if !dk.is_empty() {
@@ -858,6 +920,27 @@ impl AccountSwitchLedger {
             out_obj.insert("rule_change_timestamps".to_string(), Value::Array(arr));
         }
 
+        // 6. adaptive_anchors
+        if !self.adaptive_anchors.is_empty() {
+            let mut sorted_a: Vec<(&String, &(usize, f64))> = self.adaptive_anchors.iter().collect();
+            sorted_a.sort_by(|a, b| a.1 .1.total_cmp(&b.1 .1).then_with(|| a.0.cmp(b.0)));
+            let start = sorted_a.len().saturating_sub(MAX_ACCOUNTS);
+            let mut a_map = Map::new();
+            for (lbl, &(anchor_a, anchor_ts)) in &sorted_a[start..] {
+                let masked = mask_short_account(lbl);
+                if masked.is_empty() || anchor_a == 0 {
+                    continue;
+                }
+                let mut item = Map::new();
+                item.insert("a".to_string(), Value::from(anchor_a));
+                item.insert("ts".to_string(), Value::from(round_n(anchor_ts, 3)));
+                a_map.insert(masked, Value::Object(item));
+            }
+            if !a_map.is_empty() {
+                out_obj.insert("adaptive_anchors".to_string(), Value::Object(a_map));
+            }
+        }
+
         let mut payload =
             serde_json::to_string_pretty(&Value::Object(out_obj)).unwrap_or_else(|_| "{}".into());
         payload.push('\n');
@@ -866,9 +949,9 @@ impl AccountSwitchLedger {
         }
     }
 
-    /// Force flush ledger to disk (strictly no-op when `read_only = true`).
+    /// Flush ledger to disk only when mutated (strictly no-op when `read_only = true` or clean).
     pub fn flush(&mut self) {
-        if self.read_only {
+        if self.read_only || !self.dirty {
             return;
         }
         self.save_own();
@@ -1239,6 +1322,58 @@ impl AccountSwitchLedger {
         out
     }
 
+    pub fn adaptive_anchor_for(&self, masked: &str) -> Option<(usize, f64)> {
+        let lbl = mask_short_account(masked);
+        if lbl.is_empty() {
+            return None;
+        }
+        self.adaptive_anchors
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&lbl))
+            .map(|(_, &v)| v)
+    }
+
+    pub fn upsert_adaptive_anchor(&mut self, masked: &str, anchor_alert: usize, now_ts: f64) {
+        if self.read_only || anchor_alert == 0 || !now_ts.is_finite() || now_ts <= 0.0 {
+            return;
+        }
+        let lbl = mask_short_account(masked);
+        if lbl.is_empty() {
+            return;
+        }
+        let canon = self
+            .adaptive_anchors
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&lbl))
+            .cloned()
+            .unwrap_or_else(|| lbl.clone());
+        let need_write = match self.adaptive_anchors.get(&canon) {
+            None => true,
+            Some(&(prev_a, prev_ts)) => {
+                prev_a != anchor_alert || (now_ts - prev_ts) >= 3600.0
+            }
+        };
+        if !need_write {
+            return;
+        }
+        self.adaptive_anchors.insert(canon.clone(), (anchor_alert.min(500_000), now_ts));
+        while self.adaptive_anchors.len() > MAX_ACCOUNTS {
+            let oldest = self
+                .adaptive_anchors
+                .iter()
+                .filter(|(k, _)| *k != &canon)
+                .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.adaptive_anchors.remove(&k);
+                }
+                None => break,
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn hourly_buckets_for(&self, masked: &str) -> HashMap<i64, HourlyBucket> {
         let lbl = mask_short_account(masked);
         if lbl.is_empty() {
@@ -1273,6 +1408,11 @@ impl AccountSwitchLedger {
                         prev.degraded_at = m_at;
                         prev.deg_kind =
                             merge_degraded_kind(&prev.deg_kind, &rec.deg_kind, m_deg);
+                        prev.deg_src = if m_deg {
+                            merge_deg_src(prev.deg_src, rec.deg_src)
+                        } else {
+                            0
+                        };
                         prev.main_steps = prev.main_steps.max(rec.main_steps);
                         prev.sub_steps = prev.sub_steps.max(rec.sub_steps);
                         prev.light_steps = prev.light_steps.max(rec.light_steps);
@@ -1324,6 +1464,7 @@ impl AccountSwitchLedger {
         let cur_steps = bucket.steps.min(500_000);
         let cur_dk = normalize_degraded_kind(&bucket.deg_kind);
         let is_deg = bucket.degraded || is_major_degraded_kind(&cur_dk);
+        let cur_deg_src = if is_deg { bucket.deg_src.min(3) } else { 0 };
         let cur_at = if is_deg {
             bucket.degraded_at.filter(|&v| (1..=500_000).contains(&v))
         } else {
@@ -1358,6 +1499,7 @@ impl AccountSwitchLedger {
                         degraded: is_deg,
                         degraded_at: cur_at,
                         deg_kind: new_dk,
+                        deg_src: cur_deg_src,
                         main_steps: cur_m,
                         sub_steps: cur_sub,
                         light_steps: cur_lt,
@@ -1386,6 +1528,11 @@ impl AccountSwitchLedger {
                     None
                 };
                 let new_dk = merge_degraded_kind(&prev_dk, &cur_dk, new_deg);
+                let new_deg_src = if new_deg {
+                    merge_deg_src(prev.deg_src, cur_deg_src)
+                } else {
+                    0
+                };
                 let new_m = prev_m.max(cur_m);
                 let new_sub = prev_sub.max(cur_sub);
                 let new_lt = prev_lt.max(cur_lt);
@@ -1405,6 +1552,7 @@ impl AccountSwitchLedger {
                 let should_write = new_steps.saturating_sub(prev_steps) >= 25
                     || (new_deg && !prev_deg)
                     || new_at != prev_at
+                    || new_deg_src != prev.deg_src
                     || dk_upgraded
                     || (new_has_meta && !prev_has_meta)
                     || new_p3.saturating_sub(prev_p3) >= 25;
@@ -1415,6 +1563,7 @@ impl AccountSwitchLedger {
                         degraded: new_deg,
                         degraded_at: new_at,
                         deg_kind: new_dk,
+                        deg_src: new_deg_src,
                         main_steps: new_m,
                         sub_steps: new_sub,
                         light_steps: new_lt,

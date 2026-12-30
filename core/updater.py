@@ -67,6 +67,7 @@ PRESERVED_TOP_NAMES: Set[str] = {
     ".pytest_cache",
     "config.json",
     "account_ledger.json",
+    "fresh_stats_v1.json",
     "logs",
     "preview_shots",
     "plans",

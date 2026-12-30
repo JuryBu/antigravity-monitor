@@ -13,7 +13,7 @@ _DATACLASS_SLOTS: Dict[str, Any] = {"slots": True} if sys.version_info >= (3, 10
 EMAIL_RE = re.compile(r"(?<!\*)\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 
 
-RETRY_RE = re.compile(r"(?:^|[\s\[/\\])(?:run|retry)\.go:\d+\].*attempt\s+\d+\s+failed", re.IGNORECASE)
+RETRY_RE = re.compile(r"(?:^|[\s\[/\\])(?:run|retry|machine_generate)\.go:\d+\].*attempt\s+\d+\s+failed", re.IGNORECASE)
 
 
 _PROXY_EOF_RE = re.compile(
@@ -132,7 +132,8 @@ EXTERNAL_TOOL_IGNORED_SOURCES = (
 )
 
 
-# Non-inference internal RPC & auxiliary tool sources (e.g. image generator): ignore non-inference 503/429/retry, only allow strict error-context hard-ban 403
+# Non-inference internal RPC & auxiliary tool sources (e.g. image generator, plugin watchers):
+# ignore non-inference 503/429/timeout/retry, only allow strict error-context hard-ban 403
 NON_INFERENCE_IGNORED_SOURCES = (
     "code_assist_client.go",
     "telemetry.go",
@@ -140,7 +141,66 @@ NON_INFERENCE_IGNORED_SOURCES = (
     "remote_control.go",
     "remote_control_v2.go",
     "generate_image.go",
+    "remote_plugin_watch.go",
+    "remote_plugin.go",
+    "plugin_watch.go",
+    "plugin_manager.go",
+    "marketplace.go",
+    "cloud_sync.go",
+    "watcher.go",
+    "file_watch.go",
+    "sync_client.go",
+    "notification.go",
+    "updater.go",
+    "ls_client.go",
+    "analytics.go",
 )
+
+# Canonical alias aligned with Rust `constants.rs`.
+NON_INFERENCE_SOURCES = NON_INFERENCE_IGNORED_SOURCES
+
+# Verified LLM inference call-stack sources (never bypass NON_INFERENCE_RPC_MARKERS).
+VERIFIED_INFERENCE_SOURCES = (
+    "run.go",
+    "retry.go",
+    "machine_generate.go",
+    "http_helpers.go",
+    "chat_client.go",
+    "stream_client.go",
+    "model_client.go",
+    "agent_executor.go",
+    "executor.go",
+)
+
+# Transport/network disconnect markers isolated from server-side T2 throttling.
+NETWORK_DISCONNECT_MARKERS = (
+    "unexpected eof",
+    ": eof",
+    "(eof)",
+    "eof)",
+    "eof,",
+    "forcibly closed",
+    "connection reset",
+    "broken pipe",
+    "wsarecv",
+    "wsasend",
+    "tls handshake timeout",
+    "i/o timeout",
+    "dial tcp",
+    "no such host",
+    "proxyconnect",
+    "502 bad gateway",
+    "504 gateway timeout",
+    "bad gateway",
+    "gateway timeout",
+)
+
+# Independent `helium` model family prior constants (1:1 with Rust `constants.rs`).
+HELIUM_MAX_PLAUSIBLE_TPS: float = 550.0
+HELIUM_DEFAULT_SLOW_TPS: float = 50.0
+HELIUM_DEFAULT_SLOW_TTFT_SEC: float = 40.0
+HELIUM_DEFAULT_FULL_SPEED_TPS: float = 100.0
+HELIUM_DEFAULT_FRESHNESS_WINDOW_SEC: int = 150
 
 
 IGNORED_LOG_SOURCES = (
@@ -182,6 +242,29 @@ NON_INFERENCE_RPC_MARKERS = (
     "getconversationmetadata",
     "oauth2.googleapis.com/token",
     "failed to get oauth token",
+    "remote plugin watch",
+    "remotepluginwatch",
+    "watchplugins",
+    "streampluginupdates",
+    "plugin watch",
+    "remote_plugin",
+    "watchconversations",
+    "watchprojects",
+    "watchsummaries",
+    "watchworkspaces",
+    "watchtrajectories",
+    "watchstate",
+    "streamchanges",
+    "eventsubscription",
+    "keepalive",
+    "heartbeat",
+    "getchangelog",
+    "checkforupdate",
+    "fetchprompts",
+    "listplugins",
+    "getplugin",
+    "listmcpservers",
+    "listworkspace",
 )
 
 
@@ -222,6 +305,10 @@ _OAUTH_TOKEN_503_RE = re.compile(
 
 # Static offline fallback for Antigravity protobuf model_enum values (merged with live GetUserStatus clientModelConfigs)
 MODEL_ENUM_FALLBACK_MAP: Dict[str, str] = {
+    "MODEL_PLACEHOLDER_M559": "Gemini Helium (XHigh)",
+    "MODEL_PLACEHOLDER_M556": "Gemini Helium (High)",
+    "MODEL_PLACEHOLDER_M557": "Gemini Helium (Medium)",
+    "MODEL_PLACEHOLDER_M558": "Gemini Helium (Low)",
     "MODEL_PLACEHOLDER_M535": "Gemini 4 Neon (XHigh)",
     "MODEL_PLACEHOLDER_M532": "Gemini 4 Neon (High)",
     "MODEL_PLACEHOLDER_M533": "Gemini 4 Neon (Medium)",
@@ -256,33 +343,73 @@ MODEL_ENUM_FALLBACK_MAP: Dict[str, str] = {
 
 
 MODEL_SHORT_MAP = (
+    ("gemini-4-helium-xhigh", "Helium XHigh"),
+    ("gemini-helium-xhigh", "Helium XHigh"),
+    ("gemini-4-helium-high", "Helium High"),
+    ("gemini-helium-high", "Helium High"),
+    ("gemini-4-helium-medium", "Helium Med"),
+    ("gemini-helium-medium", "Helium Med"),
+    ("gemini-4-helium-low", "Helium Low"),
+    ("gemini-helium-low", "Helium Low"),
+    ("gemini-4-helium", "Helium"),
+    ("gemini-helium", "Helium"),
     ("gemini-4-neon-xhigh", "Neon XHigh"),
+    ("gemini-neon-xhigh", "Neon XHigh"),
     ("gemini-4-neon-high", "Neon High"),
+    ("gemini-neon-high", "Neon High"),
     ("gemini-4-neon-medium", "Neon Med"),
+    ("gemini-neon-medium", "Neon Med"),
     ("gemini-4-neon-low", "Neon Low"),
+    ("gemini-neon-low", "Neon Low"),
     ("gemini-4-neon", "Neon"),
+    ("gemini-neon", "Neon"),
     ("gemini-4-carbon-high", "Carbon High"),
+    ("gemini-carbon-high", "Carbon High"),
     ("gemini-4-carbon-medium", "Carbon Med"),
+    ("gemini-carbon-medium", "Carbon Med"),
     ("gemini-4-carbon-low", "Carbon Low"),
+    ("gemini-carbon-low", "Carbon Low"),
     ("gemini-4-carbon", "Carbon"),
-    ("gemini-4-hydrogen-xhigh", "Hydrogen XH"),
+    ("gemini-carbon", "Carbon"),
     ("gemini-4-hydrogen-tiered-xhigh", "Hydrogen XH"),
-    ("gemini-4-hydrogen-high", "Hydrogen H"),
+    ("gemini-hydrogen-tiered-xhigh", "Hydrogen XH"),
+    ("gemini-4-hydrogen-xhigh", "Hydrogen XH"),
+    ("gemini-hydrogen-xhigh", "Hydrogen XH"),
     ("gemini-4-hydrogen-tiered-high", "Hydrogen H"),
+    ("gemini-hydrogen-tiered-high", "Hydrogen H"),
+    ("gemini-4-hydrogen-high", "Hydrogen H"),
+    ("gemini-hydrogen-high", "Hydrogen H"),
+    ("gemini-4-hydrogen-tiered-medium", "Hydrogen M"),
+    ("gemini-hydrogen-tiered-medium", "Hydrogen M"),
     ("gemini-4-hydrogen-medium", "Hydrogen M"),
+    ("gemini-hydrogen-medium", "Hydrogen M"),
+    ("gemini-4-hydrogen-tiered-low", "Hydrogen L"),
+    ("gemini-hydrogen-tiered-low", "Hydrogen L"),
     ("gemini-4-hydrogen-low", "Hydrogen L"),
+    ("gemini-hydrogen-low", "Hydrogen L"),
     ("gemini-4-hydrogen", "Hydrogen"),
+    ("gemini-hydrogen", "Hydrogen"),
     ("gemini-4-argon-high", "Argon High"),
+    ("gemini-argon-high", "Argon High"),
     ("gemini-4-argon-medium", "Argon Med"),
+    ("gemini-argon-medium", "Argon Med"),
     ("gemini-4-argon-low", "Argon Low"),
+    ("gemini-argon-low", "Argon Low"),
     ("gemini-4-argon", "Argon"),
+    ("gemini-argon", "Argon"),
     ("gemini-3-8-flash-high", "3.8 Flash H"),
     ("gemini-3-8-flash-medium", "3.8 Flash M"),
     ("gemini-3-8-flash-low", "3.8 Flash L"),
     ("gemini-3-8-flash", "3.8 Flash"),
+    ("gemini-pro-orchestrator-helium", "Orch Helium"),
+    ("orchestrator-helium", "Orch Helium"),
+    ("gemini-pro-orchestrator-neon", "Orch Neon"),
     ("orchestrator-neon", "Orch Neon"),
+    ("gemini-pro-orchestrator-carbon", "Orch Carbon"),
     ("orchestrator-carbon", "Orch Carbon"),
+    ("gemini-pro-orchestrator-argon", "Orch Argon"),
     ("orchestrator-argon", "Orch Argon"),
+    ("gemini-pro-orchestrator", "Orchestrator"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("claude-opus-4-6", "Opus 4.6"),
@@ -373,6 +500,15 @@ _LOG_FAST_KEYWORDS: Tuple[str, ...] = (
     "suspended",
     "disabled",
     "banned",
+    "bad gateway",
+    "gateway timeout",
+    "dial tcp",
+    "proxyconnect",
+    "no such host",
+    "wsarecv",
+    "wsasend",
+    "502",
+    "504",
     "error",
     "failed",
 )

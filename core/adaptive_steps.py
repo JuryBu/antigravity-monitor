@@ -1,8 +1,9 @@
-"""Next-generation time-decayed sliding-window adaptive step-limit model (v7.3.0).
+"""Adaptive 24h step protection line (v3 core; legacy v2 kept for reference comparisons).
 
 Pure, side-effect-free module with ZERO dependency on ``core.log_monitor`` to prevent
-circular imports. Implements six-layer adaptive protection thresholds with plain-Chinese
-explanations for UI display and JSON snapshots.
+circular imports. ``compute_adaptive_steps_v2`` (public name kept for callers) implements the v3
+censored high-water envelope, exogeneity-weighted degradation evidence and tier-isolated
+empirical-Bayes peer prior, 1:1 with ``monitor-core/src/adaptive_steps.rs``.
 """
 
 from __future__ import annotations
@@ -43,8 +44,15 @@ class AdaptiveStepsResult:
     low_quota_tightened: bool = False         # True only when low 5h/weekly actually lowered alert_limit
     gemini_24h_steps: int = 0                 # Independent 24h Gemini pool steps
     third_party_24h_steps: int = 0            # Independent 24h 3P pool steps
-    high_deg_capped: bool = False             # True when actively held by high-load degradation fallback cap
-    high_deg_ref_steps: int = 0               # Reference step count where the active high-load degradation occurred
+    high_deg_capped: bool = False             # True when a confirmed throttle belief actively lowered the line
+    high_deg_ref_steps: int = 0               # Load (steps) of the confirmed throttle reference event
+    capacity_envelope: int = 0                # v3: own high-water envelope F_a
+    adaptive_basis: str = "default"           # v3: envelope | peer_lift | throttled | cold_prior | quota_tight | default
+    throttle_belief_pct: int = 0              # v3: throttle belief b in percent
+    anchor_alert: int = 0                     # v3: alert line before quota tightening (persist with now_ts)
+    ignored_deg_events: int = 0               # v3: degradation events judged unrelated to load
+    refuted_deg_events: int = 0               # v3: degradation events refuted by later healthy load
+    rate_limited_hold: bool = False           # v3: daily anti-drop limit held the line up
 
 
 def _resolve_tier_params(account_tier: str, base_alert: int) -> Tuple[str, int, int, int, int]:
@@ -656,7 +664,7 @@ def _compute_same_tier_peer_prior(
     return sum(peer_ests) / float(len(peer_ests))
 
 
-def compute_adaptive_steps_v2(
+def _compute_adaptive_steps_v2_legacy(
     base_warn: int,
     base_alert: int,
     own_hourly_buckets: Dict[int, Dict[str, Any]],
@@ -677,7 +685,7 @@ def compute_adaptive_steps_v2(
     last_1h_steps: int = 0,
     half_life_days: float = HALF_LIFE_DAYS,
 ) -> AdaptiveStepsResult:
-    """Compute next-generation six-layer adaptive step protection limits with plain-Chinese explanations."""
+    """Legacy v2 implementation kept only for reference comparisons; superseded by v3 below."""
     b_alert = max(50, int(base_alert))
     b_warn = max(1, min(b_alert - 1, int(base_warn)))
     warn_ratio = min(0.95, max(0.50, float(b_warn) / float(b_alert)))
@@ -688,7 +696,8 @@ def compute_adaptive_steps_v2(
     pool_norm = "3p" if str(pool_family or "").strip().lower() == "3p" else "gemini"
 
     def _calc_warn(alert_val: int) -> int:
-        return max(1, min(alert_val - 1, int(round((alert_val * warn_ratio) / 10.0) * 10)))
+        # Half-away-from-zero to match Rust `f64::round()` 1:1 on exact .5 ties
+        return max(1, min(alert_val - 1, int(math.floor((alert_val * warn_ratio) / 10.0 + 0.5) * 10)))
 
     # 1. Pool breakdowns (independent) & all-account effective weighted steps (numerator/denominator consistent!)
     total_24h_bucket, gemini_24h, third_party_24h = _sum_24h_pools(own_hourly_buckets, now_ts)
@@ -1078,4 +1087,637 @@ def compute_adaptive_steps_v2(
         third_party_24h_steps=third_party_24h,
         high_deg_capped=high_deg_capped,
         high_deg_ref_steps=high_deg_ref_steps,
+    )
+
+
+# ---------------------------------------------------------------------------
+# v3: censored high-water envelope + exogeneity-weighted degradation evidence +
+#     tier-isolated empirical-Bayes peer prior (1:1 with monitor-core adaptive_steps.rs)
+# ---------------------------------------------------------------------------
+
+_V3_HORIZON_H = 360
+_V3_ENVELOPE_WINDOW_ENDS_H = 336
+_V3_ENVELOPE_FLAT_DAYS = 7.0
+_V3_ENVELOPE_DECAY_HALF_DAYS = 7.0
+_V3_EXO_CENTER = 0.75
+_V3_EXO_SCALE = 0.08
+_V3_VALID_NU = 0.75
+_V3_REFUTE_WINDOW_H = 48
+_V3_REFUTE_FACTOR = 0.1
+_V3_IGNORE_W = 0.25
+_V3_THROTTLE_W = 0.5
+_V3_STRONG_W = 0.8
+_V3_THROTTLE_LOOKBACK_H = 168
+_V3_THROTTLE_HALF_H = 24.0
+_V3_CLEAN_HOUR_DECAY = 0.85
+_V3_THROTTLE_TARGET_RATIO = 0.9
+_V3_SIGMA_W = 0.25
+_V3_TAU_MIN = 0.15
+_V3_TAU_DEFAULT = 0.35
+_V3_KAPPA0 = 1.0
+_V3_SATURATED_RATIO = 0.5
+_V3_HEADROOM_MATURE = 1.05
+_V3_MATURE_DAYS = 3
+_V3_DAILY_DROP_RATIO = 0.85
+
+
+def _v3_tier_bounds(account_tier: str, base_alert: int) -> Tuple[str, int, int, int, int]:
+    """Return ``(norm_tier, tier_floor, base_cap, sanity_cap, deg_min)``."""
+    norm = normalize_account_tier(account_tier)
+    if norm == "pro":
+        return norm, 100, max(2 * base_alert, 3000), 12000, 50
+    if norm == "free":
+        return norm, 80, min(base_alert, 600), 3000, 30
+    return norm, 600, max(3 * base_alert, 5000), 30000, 400
+
+
+def _v3_source_weight(rec: Dict[str, Any]) -> float:
+    """Source credibility ``v_src``: 0=legacy, 1=verified, 2=inference timeout, 3=non-inference."""
+    try:
+        src = int(rec.get("src", 0) or 0)
+    except (TypeError, ValueError):
+        src = 0
+    if src == 1:
+        return 1.0
+    if src == 2:
+        return 0.6
+    if src == 3:
+        return 0.0
+    dk = str(rec.get("dk", "") or "").strip().lower()
+    if dk == "t3":
+        return 0.8
+    if dk == "t1_multi":
+        return 0.4
+    return 0.25
+
+
+def _v3_sigmoid(z: float) -> float:
+    zc = max(-40.0, min(40.0, z))
+    return 1.0 / (1.0 + math.exp(-zc))
+
+
+def _v3_ceil100(v: float) -> int:
+    return max(0, int(math.ceil((v - 1e-6) / 100.0) * 100))
+
+
+def _v3_floor50(v: float) -> int:
+    return max(0, int(math.floor((v + 1e-6) / 50.0) * 50))
+
+
+def _v3_local_offset_sec(now_ts: float) -> int:
+    try:
+        off = datetime.datetime.fromtimestamp(math.floor(now_ts)).astimezone().utcoffset()
+        return int(off.total_seconds()) if off is not None else 0
+    except (OverflowError, OSError, ValueError):
+        return 0
+
+
+def _v3_run_pass(
+    events: List[Dict[str, Any]],
+    lsum: List[float],
+    x: List[float],
+    prior_cap: float,
+    apply_refuted: bool,
+) -> Tuple[List[float], List[int], List[float]]:
+    """One causal chronological pass returning ``(win_ln, win_hard, nu)`` per window end."""
+    n = len(lsum)
+    ln_c = [0.0] * n
+    hard_c = [0] * n
+    win_ln_arr = [0.0] * n
+    win_hard_arr = [0] * n
+    nu = [1.0] * n
+    win_ln = 0.0
+    win_hard = 0
+    run_max = 0.0
+    k = 0
+    for i in range(n):
+        while k < len(events) and events[k]["idx"] == i:
+            ev = events[k]
+            denom = max(run_max, prior_cap, 1.0)
+            r = ev["load"] / denom
+            w = _v3_sigmoid((r - _V3_EXO_CENTER) / _V3_EXO_SCALE) * ev["v"]
+            if apply_refuted and ev["refuted"]:
+                w *= _V3_REFUTE_FACTOR
+            w = max(0.0, min(1.0, w))
+            if not apply_refuted:
+                ev["w0"] = w
+            ev["w"] = w
+            if w >= 1.0 - 1e-9:
+                hard_c[i] += 1
+            elif w > 0.0:
+                ln_c[i] += math.log(1.0 - w)
+            k += 1
+        win_ln += ln_c[i]
+        win_hard += hard_c[i]
+        if i >= 24:
+            win_ln -= ln_c[i - 24]
+            win_hard -= hard_c[i - 24]
+        nu_i = 0.0 if win_hard > 0 else min(1.0, math.exp(win_ln))
+        win_ln_arr[i] = win_ln
+        win_hard_arr[i] = win_hard
+        nu[i] = nu_i
+        if nu_i >= _V3_VALID_NU and x[i] > 0.0 and lsum[i] > run_max:
+            run_max = lsum[i]
+    return win_ln_arr, win_hard_arr, nu
+
+
+def _v3_mark_refuted(
+    events: List[Dict[str, Any]],
+    win_ln: List[float],
+    win_hard: List[int],
+    ps: List[float],
+    x: List[float],
+) -> None:
+    """Mark an event refuted ONLY by strictly post-event healthy steps (never by empty hours or its own pre-event load)."""
+    n = len(x)
+    if n <= 1:
+        return
+    last_settled = n - 2  # exclude unsettled current hour `cur_h` (n - 1)
+    for ev in events:
+        i = ev["idx"]
+        if i >= last_settled:
+            ev["refuted"] = False
+            continue
+        end = min(i + _V3_REFUTE_WINDOW_H, last_settled)
+        refuted = False
+        for j in range(i + 1, end + 1):
+            if x[j] <= 0.0:
+                continue
+            wl = win_ln[j]
+            wh = win_hard[j]
+            if j <= i + 23:
+                if ev["w0"] >= 1.0 - 1e-9:
+                    wh = max(0, wh - 1)
+                elif ev["w0"] > 0.0:
+                    wl -= math.log(1.0 - ev["w0"])
+            nu_ex = 0.0 if wh > 0 else min(1.0, math.exp(wl))
+            post_start = max(i + 1, j + 1 - 24)
+            post_steps = ps[j + 1] - ps[post_start]
+            if nu_ex >= _V3_VALID_NU and post_steps >= ev["load"]:
+                refuted = True
+                break
+        ev["refuted"] = refuted
+
+
+def _v3_analyze_account(
+    hourly_buckets: Optional[Dict[Any, Dict[str, Any]]],
+    now_ts: float,
+    prior_cap: float,
+) -> Dict[str, Any]:
+    """Envelope, saturated-day log mean, throttle belief and event bookkeeping for one account."""
+    out: Dict[str, Any] = {
+        "envelope": 0.0,
+        "saturated_days": 0,
+        "top_log_mean": 0.0,
+        "throttle_b": 0.0,
+        "throttle_u": None,
+        "max_recent_w": 0.0,
+        "ignored": 0,
+        "refuted": 0,
+    }
+    if not isinstance(hourly_buckets, dict) or not hourly_buckets:
+        return out
+    now_f = float(now_ts)
+    cur_h = int(math.floor(now_f / 3600.0))
+    max_settled_h = int(math.floor((now_f - 86400.0) / 3600.0)) - 1
+    start_h = cur_h - _V3_HORIZON_H
+    n = cur_h - start_h + 1
+
+    x = [0.0] * n
+    events: List[Dict[str, Any]] = []
+    for raw_h, rec in hourly_buckets.items():
+        if not isinstance(rec, dict):
+            continue
+        try:
+            hk = int(raw_h)
+        except (TypeError, ValueError):
+            continue
+        if hk < start_h or hk > cur_h:
+            continue
+        idx = hk - start_h
+        x[idx] += float(max(0, int(rec.get("steps", 0) or 0)))
+        is_major, _ = _is_major_degradation_rec(rec)
+        if is_major:
+            load = -1.0
+            raw_at = rec.get("degraded_24h_at")
+            if raw_at is not None and not isinstance(raw_at, bool):
+                try:
+                    if int(raw_at) > 0:
+                        load = float(int(raw_at))
+                except (TypeError, ValueError):
+                    load = -1.0
+            events.append({"idx": idx, "load": load, "v": _v3_source_weight(rec),
+                           "w0": 0.0, "w": 0.0, "refuted": False})
+
+    ps = [0.0] * (n + 1)
+    for i in range(n):
+        ps[i + 1] = ps[i] + x[i]
+    lsum = [ps[i + 1] - ps[max(0, i + 1 - 24)] for i in range(n)]
+
+    events.sort(key=lambda e: e["idx"])
+    for ev in events:
+        if ev["load"] <= 0.0:
+            ev["load"] = max(1.0, lsum[ev["idx"]])
+    if events:
+        wl0, wh0, _nu0 = _v3_run_pass(events, lsum, x, prior_cap, False)
+        _v3_mark_refuted(events, wl0, wh0, ps, x)
+    _wl, _wh, nu = _v3_run_pass(events, lsum, x, prior_cap, True)
+
+    off = _v3_local_offset_sec(now_f)
+    min_end_h = max_settled_h - (_V3_ENVELOPE_WINDOW_ENDS_H - 1)
+    day_peaks: Dict[int, float] = {}
+    env = 0.0
+    for i in range(n):
+        h = start_h + i
+        if h > max_settled_h or h < min_end_h or x[i] <= 0.0 or nu[i] < _V3_VALID_NU:
+            continue
+        lv = lsum[i]
+        if lv <= 0.0:
+            continue
+        age_days = max(0.0, (now_f - float(h + 1) * 3600.0) / 86400.0)
+        if age_days <= _V3_ENVELOPE_FLAT_DAYS:
+            g = 1.0
+        else:
+            g = 0.5 ** ((age_days - _V3_ENVELOPE_FLAT_DAYS) / _V3_ENVELOPE_DECAY_HALF_DAYS)
+        val = lv * g
+        if val > env:
+            env = val
+        day = ((h + 1) * 3600 - 1 + off) // 86400
+        if val > day_peaks.get(day, 0.0):
+            day_peaks[day] = val
+    out["envelope"] = env
+    if env > 0.0:
+        sat = sorted((p for p in day_peaks.values() if p >= _V3_SATURATED_RATIO * env), reverse=True)
+        out["saturated_days"] = len(sat)
+        top = sat[:3]
+        if top:
+            out["top_log_mean"] = sum(math.log(v) for v in top) / float(len(top))
+
+    maxw_at = [0.0] * n
+    for ev in events:
+        if ev["w"] > maxw_at[ev["idx"]]:
+            maxw_at[ev["idx"]] = ev["w"]
+    clean_suffix = [0] * (n + 1)
+    for j in range(n - 1, -1, -1):
+        is_clean = (j + 1 < n) and x[j] > 0.0 and maxw_at[j] < _V3_IGNORE_W
+        clean_suffix[j] = clean_suffix[j + 1] + (1 if is_clean else 0)
+    lookback_h = cur_h - _V3_THROTTLE_LOOKBACK_H
+    prod = 1.0
+    for ev in events:
+        h = start_h + ev["idx"]
+        if ev["refuted"] and ev["w0"] >= _V3_IGNORE_W:
+            out["refuted"] += 1
+        elif ev["w"] < _V3_IGNORE_W:
+            out["ignored"] += 1
+        if h < lookback_h:
+            continue
+        dt_h = max(0.0, (now_f - float(h + 1) * 3600.0) / 3600.0)
+        clean = clean_suffix[ev["idx"] + 1]
+        eff_w = ev["w"] * (0.5 ** (dt_h / _V3_THROTTLE_HALF_H)) * (_V3_CLEAN_HOUR_DECAY ** clean)
+        eff_w = max(0.0, min(1.0, eff_w))
+        if eff_w > out["max_recent_w"]:
+            out["max_recent_w"] = eff_w
+        if ev["w"] < _V3_THROTTLE_W:
+            continue
+        prod *= 1.0 - eff_w
+        u_prev = out["throttle_u"]
+        out["throttle_u"] = ev["load"] if u_prev is None else min(u_prev, ev["load"])
+    out["throttle_b"] = max(0.0, min(1.0, 1.0 - prod))
+    return out
+
+
+def _v3_tier_prior(base: float, peers: List[Tuple[float, float]]) -> Tuple[float, float]:
+    """Return ``(mu_k, tau_k)`` in log space from ``[(z_j, n_j)]`` with base alert as hyper-prior."""
+    num = _V3_KAPPA0 * math.log(max(1.0, base))
+    den = _V3_KAPPA0
+    for z, nj in peers:
+        num += nj * z
+        den += nj
+    mu = num / den
+    if len(peers) >= 2:
+        sw = sum(nj for _, nj in peers)
+        zbar = sum(nj * z for z, nj in peers) / sw
+        var = sum(nj * (z - zbar) ** 2 for z, nj in peers) / sw
+        nbar = sw / float(len(peers))
+        tau = math.sqrt(max(_V3_TAU_MIN * _V3_TAU_MIN, var - _V3_SIGMA_W * _V3_SIGMA_W / nbar))
+    else:
+        tau = _V3_TAU_DEFAULT
+    return mu, tau
+
+
+def compute_adaptive_steps_v2(
+    base_warn: int,
+    base_alert: int,
+    own_hourly_buckets: Dict[int, Dict[str, Any]],
+    *,
+    now_ts: float,
+    account_tier: str = "",                       # "ultra" | "pro" | "free" | ""
+    pool_family: str = "gemini",                  # "gemini" | "3p"
+    peer_hourly_by_account: Optional[Dict[str, Dict[int, Dict[str, Any]]]] = None,
+    peer_tiers: Optional[Dict[str, str]] = None,  # Only same-tier peers contribute to the prior
+    account_label: str = "",
+    live_grade: str = "T0",                       # Live T1/T2/T3 freezes relaxation against the anchor
+    live_24h_raw_steps: Optional[int] = None,
+    live_5h_pct: Optional[float] = None,
+    live_weekly_pct: Optional[float] = None,
+    burn_pct_per_hour: Optional[float] = None,
+    weekly_burn_pct_per_hour: Optional[float] = None,
+    will_exhaust_before_reset: bool = False,
+    last_1h_steps: int = 0,
+    half_life_days: float = HALF_LIFE_DAYS,       # Legacy, unused by v3
+    a_prev: Optional[int] = None,                 # Persisted anchor_alert of this account
+    a_prev_ts: Optional[float] = None,            # Timestamp when a_prev was computed
+) -> AdaptiveStepsResult:
+    """Compute the v3 adaptive 24h step protection line with plain-Chinese explanations."""
+    now_f = float(now_ts)
+    b_alert = max(50, int(base_alert))
+    b_warn = max(1, min(b_alert - 1, int(base_warn)))
+    warn_ratio = min(0.95, max(0.50, float(b_warn) / float(b_alert)))
+
+    norm_tier, tier_floor, base_cap, sanity_cap, _deg_min = _v3_tier_bounds(account_tier, b_alert)
+    tier_label = _TIER_DISPLAY_LABELS.get(norm_tier, "")
+    pool_norm = "3p" if str(pool_family or "").strip().lower() == "3p" else "gemini"
+    eff_base = min(b_alert, base_cap)
+    eff_base_f = float(eff_base)
+
+    def _calc_warn(alert_val: int) -> int:
+        # Half-away-from-zero to match Rust `f64::round()` 1:1 on exact .5 ties
+        return max(1, min(alert_val - 1, int(math.floor((alert_val * warn_ratio) / 10.0 + 0.5) * 10)))
+
+    # 1. Pool breakdowns & all-account effective weighted steps
+    total_24h_bucket, gemini_24h, third_party_24h = _sum_24h_pools(own_hourly_buckets, now_f)
+    pool_24h_steps = third_party_24h if pool_norm == "3p" else gemini_24h
+    _, effective_weighted_steps = compute_effective_weighted_steps(
+        own_hourly_buckets,
+        now_ts=now_f,
+        pool_family="all",
+    )
+    eff_live_24h = max(0, int(live_24h_raw_steps)) if live_24h_raw_steps is not None else total_24h_bucket
+
+    grade_u = str(live_grade or "").strip().upper()
+    live_is_degraded = grade_u in ("T1", "T2", "T3")
+
+    # 2. Own censored envelope, exogeneity-weighted events and throttle belief
+    own = _v3_analyze_account(own_hourly_buckets, now_f, eff_base_f)
+
+    # 3. Same-tier peers (strict tier isolation; one stat per label, largest envelope wins)
+    peers: List[Tuple[float, float]] = []
+    if norm_tier in ("ultra", "pro", "free") and isinstance(peer_hourly_by_account, dict) and isinstance(peer_tiers, dict):
+        self_low = (account_label or "").strip().lower()
+        tiers_by_low: Dict[str, str] = {}
+        for k, raw_t in peer_tiers.items():
+            kl = str(k or "").strip().lower()
+            nt = normalize_account_tier(str(raw_t or ""))
+            if kl and nt:
+                tiers_by_low[kl] = nt
+        best_by_label: Dict[str, Tuple[float, float]] = {}
+        for p_acct, p_buckets in peer_hourly_by_account.items():
+            pl = str(p_acct or "").strip().lower()
+            if not pl or (self_low and pl == self_low):
+                continue
+            if tiers_by_low.get(pl) != norm_tier:
+                continue
+            if not isinstance(p_buckets, dict) or not p_buckets:
+                continue
+            pa = _v3_analyze_account(p_buckets, now_f, eff_base_f)
+            if pa["envelope"] <= 0.0:
+                continue
+            stat = (math.log(pa["envelope"]), float(max(1, pa["saturated_days"])))
+            prev = best_by_label.get(pl)
+            if prev is None or stat[0] > prev[0]:
+                best_by_label[pl] = stat
+        peers = sorted(best_by_label.values(), key=lambda s: s[0])
+    mu_k, tau_k = _v3_tier_prior(eff_base_f, peers)
+
+    # 4. Empirical-Bayes capacity: peers only lift, never lower the own envelope
+    basis = "default"
+    peer_weight_pct = 0
+    peer_prior_peak = int(round(math.exp(mu_k))) if peers else 0
+    c_hat = eff_base_f
+    env = float(own["envelope"])
+    n_sat = int(own["saturated_days"])
+    if env > 0.0 and n_sat > 0:
+        prec_own = float(n_sat) / (_V3_SIGMA_W * _V3_SIGMA_W)
+        prec_pr = 1.0 / (tau_k * tau_k)
+        theta = (prec_own * own["top_log_mean"] + prec_pr * mu_k) / (prec_own + prec_pr)
+        eb = math.exp(theta)
+        if peers:
+            peer_weight_pct = int(round((prec_pr / (prec_own + prec_pr)) * 100.0))
+        c_hat = max(env, eb, eff_base_f)
+        if c_hat > eff_base_f + 0.5:
+            basis = "peer_lift" if eb > env * 1.0001 else "envelope"
+    elif peers:
+        cold = math.exp(mu_k - tau_k)
+        peer_weight_pct = 100
+        c_hat = max(cold, eff_base_f)
+        if c_hat > eff_base_f + 0.5:
+            basis = "cold_prior"
+
+    # 5. Confirmed throttle belief (geometric blend toward 0.9 * U)
+    c_star = c_hat
+    throttled = False
+    throttle_ref = 0
+    b_thr = float(own["throttle_b"])
+    u_thr = own["throttle_u"]
+    if b_thr > 1e-6 and u_thr is not None:
+        target = max(1.0, min(c_hat, _V3_THROTTLE_TARGET_RATIO * float(u_thr)))
+        c_star = math.exp((1.0 - b_thr) * math.log(c_hat) + b_thr * math.log(target))
+        if c_star < c_hat - 0.5:
+            throttled = True
+            throttle_ref = max(0, int(round(float(u_thr))))
+            basis = "throttled"
+
+    headroom = (
+        _V3_HEADROOM_MATURE
+        if (not throttled and b_thr < 0.05 and c_hat > eff_base_f + 0.5 and n_sat >= _V3_MATURE_DAYS)
+        else 1.0
+    )
+    raw_alert = c_star * headroom
+    if raw_alert > eff_base_f + 0.5:
+        eff_alert = _v3_ceil100(raw_alert)
+    elif raw_alert < eff_base_f - 0.5:
+        eff_alert = _v3_floor50(raw_alert)
+    else:
+        eff_alert = eff_base
+    eff_alert = max(min(tier_floor, sanity_cap), min(sanity_cap, eff_alert))
+
+    # 6. Asymmetric anti-drop limit & live-degradation freeze against the persisted anchor
+    rate_limited_hold = False
+    live_hold = False
+    if a_prev is not None and not isinstance(a_prev, bool) and int(a_prev) > 0:
+        p_val = int(a_prev)
+        dd = 0.0
+        if a_prev_ts is not None and math.isfinite(float(a_prev_ts)) and float(a_prev_ts) > 0.0:
+            dd = max(0.0, (now_f - float(a_prev_ts)) / 86400.0)
+        floor_v = min(sanity_cap, _v3_floor50(float(p_val) * (_V3_DAILY_DROP_RATIO ** dd)))
+        if own["max_recent_w"] < _V3_STRONG_W and eff_alert <= floor_v and eff_alert < p_val:
+            if eff_alert < floor_v:
+                eff_alert = floor_v
+            rate_limited_hold = True
+        if live_is_degraded and eff_alert > p_val:
+            eff_alert = p_val
+            live_hold = True
+            rate_limited_hold = False
+    anchor_alert = eff_alert
+
+    # 7. 5h / weekly quota headroom estimation, low-quota tightening & ample-quota soft reminder
+    quota_headroom_steps: Optional[int] = None
+    headroom_capped_by_weekly = False
+    steps_per_pct_5h: Optional[float] = None
+    if (
+        burn_pct_per_hour is not None
+        and float(burn_pct_per_hour) > 0.1
+        and int(last_1h_steps or 0) >= 5
+    ):
+        steps_per_pct_5h = float(last_1h_steps) / float(burn_pct_per_hour)
+        if live_5h_pct is not None:
+            est_h5 = int(round(max(0.0, float(live_5h_pct)) * steps_per_pct_5h))
+            quota_headroom_steps = max(0, min(50000, est_h5))
+
+    steps_per_pct_wk: Optional[float] = None
+    if (
+        weekly_burn_pct_per_hour is not None
+        and float(weekly_burn_pct_per_hour) > 0.05
+        and int(last_1h_steps or 0) >= 5
+    ):
+        steps_per_pct_wk = float(last_1h_steps) / float(weekly_burn_pct_per_hour)
+
+    if live_weekly_pct is not None:
+        wk_val = float(live_weekly_pct)
+        if wk_val <= 0.0:
+            if quota_headroom_steps is not None or steps_per_pct_wk is not None:
+                quota_headroom_steps = 0
+                headroom_capped_by_weekly = True
+        elif steps_per_pct_wk is not None:
+            est_wk = max(0, min(50000, int(round(max(0.0, wk_val) * steps_per_pct_wk))))
+            if quota_headroom_steps is None or est_wk < quota_headroom_steps:
+                quota_headroom_steps = est_wk
+                headroom_capped_by_weekly = True
+
+    low_5h = live_5h_pct is not None and float(live_5h_pct) <= 15.0
+    low_wk = live_weekly_pct is not None and float(live_weekly_pct) <= 10.0
+    low_quota_tightened = False
+    if (low_5h or low_wk) and eff_live_24h > 0:
+        tight_cands: List[int] = []
+        if low_5h and live_5h_pct is not None:
+            if steps_per_pct_5h is not None:
+                tight_cands.append(max(0, min(50000, int(round(max(0.0, float(live_5h_pct)) * steps_per_pct_5h)))))
+            else:
+                tight_cands.append(50)
+        if low_wk and live_weekly_pct is not None:
+            if steps_per_pct_wk is not None:
+                tight_cands.append(max(0, min(50000, int(round(max(0.0, float(live_weekly_pct)) * steps_per_pct_wk)))))
+            elif not low_5h:
+                tight_cands.append(max(100, int(round(max(0.0, float(live_weekly_pct)) * 30.0))))
+        eff_buf = max(50, min(tight_cands) if tight_cands else 50)
+        candidate_alert = max(tier_floor, eff_live_24h + eff_buf)
+        if candidate_alert < eff_alert:
+            eff_alert = candidate_alert
+            low_quota_tightened = True
+            basis = "quota_tight"
+
+    if eff_alert > eff_base:
+        mode = "adaptive_up"
+    elif eff_alert < eff_base:
+        mode = "adaptive_down"
+    else:
+        mode = "default"
+    eff_warn = _calc_warn(eff_alert)
+
+    soft_over_limit = bool(
+        (grade_u in ("", "T0"))
+        and (not live_is_degraded)
+        and (not will_exhaust_before_reset)
+        and (not low_quota_tightened)
+        and (not throttled)
+        and own["max_recent_w"] < _V3_THROTTLE_W
+        and live_5h_pct is not None
+        and float(live_5h_pct) >= 50.0
+        and (live_weekly_pct is None or float(live_weekly_pct) >= 50.0)
+        and eff_live_24h >= eff_alert
+    )
+
+    # 8. Plain-Chinese note & detail lines (zero math jargon, 1:1 with adaptive_steps.rs)
+    tier_text = tier_label or "同档位"
+    env_steps = max(0, int(round(env)))
+    if low_quota_tightened:
+        note = "当前 5 小时或本周余量偏低，已主动收紧提醒线保护额度"
+    elif live_hold:
+        note = f"当前状态异常，保护线暂不放宽，保持 {eff_alert} 步，恢复健康后继续自动校准"
+    elif throttled:
+        note = f"近期在约 {throttle_ref} 步出现经核实的限流，保护线已收紧至 {eff_alert} 步，健康稳跑后会逐步恢复"
+    elif rate_limited_hold:
+        note = f"保护线每天最多回落 15%，当前平稳保持在 {eff_alert} 步"
+    elif basis == "envelope":
+        note = f"本号近 14 天已验证可稳跑约 {env_steps} 步，保护线按实测放宽至 {eff_alert} 步"
+    elif basis == "peer_lift":
+        note = f"本号已验证约 {env_steps} 步，结合同为 {tier_text} 账号的实测托高至 {eff_alert} 步"
+    elif basis == "cold_prior":
+        note = f"本号记录尚少，参考同为 {tier_text} 账号的实测起步 {eff_alert} 步"
+    else:
+        note = "初始建议值，积累稳跑记录后会自动校准"
+
+    detail_lines: List[str] = [note]
+    if peer_prior_peak > 0 and peer_weight_pct > 0:
+        detail_lines.append(
+            f"同为 {tier_text} 账号实测参考约 {peer_prior_peak} 步（参考占比 {peer_weight_pct}%）"
+        )
+    if own["ignored"] > 0:
+        detail_lines.append(f"已自动忽略 {own['ignored']} 次与负载无关的偶发异常记录")
+    if own["refuted"] > 0:
+        detail_lines.append(f"另有 {own['refuted']} 次旧异常已被之后的健康高负载证伪")
+    eff_cmp_denom = total_24h_bucket if total_24h_bucket > 0 else eff_live_24h
+    if (
+        effective_weighted_steps > 0
+        and eff_cmp_denom >= 20
+        and effective_weighted_steps > int(round(eff_cmp_denom * 1.25))
+    ):
+        detail_lines.append(
+            f"近期冷启动/大输入较多，实际算力消耗约折合 {effective_weighted_steps} 步"
+        )
+    if quota_headroom_steps is not None:
+        if headroom_capped_by_weekly:
+            detail_lines.append(
+                f"受本周余量封顶，按当前消耗速度预计还可跑约 {quota_headroom_steps} 步"
+            )
+        elif (
+            live_weekly_pct is not None
+            and live_5h_pct is not None
+            and float(live_weekly_pct) + 1.0 < float(live_5h_pct)
+        ):
+            detail_lines.append(
+                f"按当前消耗速度，5 小时余量预计还可跑约 {quota_headroom_steps} 步（实际受本周余量封顶）"
+            )
+        else:
+            detail_lines.append(
+                f"按当前消耗速度，5 小时余量预计还可跑约 {quota_headroom_steps} 步"
+            )
+    if soft_over_limit:
+        detail_lines.append("当前 24 小时步数较多，但剩余额度充裕且状态健康，可放心继续")
+
+    return AdaptiveStepsResult(
+        warn_limit=eff_warn,
+        alert_limit=eff_alert,
+        mode=mode,
+        note=note,
+        detail_lines=tuple(detail_lines[:4]),
+        hist_safe_peak=env_steps,
+        peer_prior_peak=peer_prior_peak,
+        peer_weight_pct=peer_weight_pct,
+        effective_weighted_steps=effective_weighted_steps,
+        pool_24h_steps=pool_24h_steps,
+        quota_headroom_steps=quota_headroom_steps,
+        soft_over_limit=soft_over_limit,
+        low_quota_tightened=low_quota_tightened,
+        gemini_24h_steps=gemini_24h,
+        third_party_24h_steps=third_party_24h,
+        high_deg_capped=throttled,
+        high_deg_ref_steps=throttle_ref,
+        capacity_envelope=env_steps,
+        adaptive_basis=basis,
+        throttle_belief_pct=int(round(b_thr * 100.0)),
+        anchor_alert=anchor_alert,
+        ignored_deg_events=int(own["ignored"]),
+        refuted_deg_events=int(own["refuted"]),
+        rate_limited_hold=rate_limited_hold,
     )

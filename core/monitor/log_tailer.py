@@ -17,12 +17,14 @@ from core.monitor.constants import (
     GLOG_PREFIX_RE,
     HTTP_503_RE,
     IGNORED_LOG_SOURCES,
+    NETWORK_DISCONNECT_MARKERS,
     NON_INFERENCE_403_POLL_MARKERS,
     NON_INFERENCE_IGNORED_SOURCES,
     NON_INFERENCE_RPC_MARKERS,
     RETRY_RE,
     STREAM_TIMEOUT_RE,
     TOS_403_RE,
+    VERIFIED_INFERENCE_SOURCES,
     _ACCOUNT_BAN_403_RE,
     _EXPLICIT_HTTP_503_RE,
     _HARD_403_RE,
@@ -36,6 +38,77 @@ from core.monitor.constants import (
 from core.monitor.formatting import _parse_duration_to_sec, mask_email, parse_iso_timestamp
 from core.monitor.models import LogEvent
 
+
+class SourceClass:
+    CONTENT_ECHO = "content_echo"
+    NON_INFERENCE = "non_inference"
+    VERIFIED_INFERENCE = "verified_inference"
+    UNKNOWN_SOURCE = "unknown_source"
+
+
+class TimeoutKind:
+    INFERENCE_SERVER = "inference_server"
+    HEAVY_MEDIA = "heavy_media"
+    PROXY_OUTAGE = "proxy_outage"
+    NETWORK_DISCONNECT = "network_disconnect"
+    NON_INFERENCE = "non_inference"
+    UNVERIFIED_SOURCE = "unverified_source"
+
+
+def _is_network_disconnect_text(body: str, body_low: str) -> bool:
+    if any(m in body_low for m in NETWORK_DISCONNECT_MARKERS):
+        return True
+    if (
+        "eof" in body_low
+        or "forcibly closed" in body_low
+        or "connection reset" in body_low
+        or "broken pipe" in body_low
+        or "tls handshake timeout" in body_low
+    ):
+        return _PROXY_EOF_RE.search(body) is not None
+    return False
+
+
+def _is_timeout_context_line(severity_ch: str, body_low: str) -> bool:
+    return (
+        severity_ch in ("E", "W", "F")
+        or "timeout" in body_low
+        or "timed out" in body_low
+        or "deadline" in body_low
+        or "stream ended" in body_low
+        or "watch" in body_low
+    )
+
+
+def classify_source_class(src_base: str, src_low: str, body_low: str, body_low_head80: str) -> str:
+    """Four-tier source classification matching Rust `log_tailer::classify_source_class`."""
+    is_content_echo_source = (
+        any(ign in src_low or ign in body_low_head80 for ign in CONTENT_ECHO_IGNORED_SOURCES)
+        or ("monitor sir_" in body_low)
+        or ("llm monitor" in body_low)
+    )
+    is_external_tool_source = any(
+        ign in src_low or ign in body_low_head80 for ign in EXTERNAL_TOOL_IGNORED_SOURCES
+    )
+    if is_content_echo_source or is_external_tool_source:
+        return SourceClass.CONTENT_ECHO
+
+    has_explicit_inference_rpc = (
+        "streamgeneratecontent" in body_low or "generatecontent" in body_low
+    )
+    is_non_inference_source = any(
+        ign in src_low or ign in body_low_head80 for ign in NON_INFERENCE_IGNORED_SOURCES
+    )
+    is_non_inference_rpc = (not has_explicit_inference_rpc) and any(
+        marker in body_low for marker in NON_INFERENCE_RPC_MARKERS
+    )
+    if is_non_inference_source or is_non_inference_rpc:
+        return SourceClass.NON_INFERENCE
+
+    if has_explicit_inference_rpc or src_base in VERIFIED_INFERENCE_SOURCES:
+        return SourceClass.VERIFIED_INFERENCE
+    return SourceClass.UNKNOWN_SOURCE
+
 class LanguageServerLogTailer:
     """Incremental seek(offset) tailer with rotation, partial-line, and sliding-window guards."""
 
@@ -44,6 +117,7 @@ class LanguageServerLogTailer:
         self.max_events = max(20, int(max_events))
         self._offset: int = 0
         self._events: Deque[LogEvent] = deque(maxlen=self.max_events)
+        self._event_timeout_kinds: Deque[str] = deque(maxlen=self.max_events)
         self._initialized: bool = False
         self._last_seen_ts: Optional[float] = None
         self._last_seen_ts_token: Optional[Tuple[Any, ...]] = None
@@ -51,6 +125,7 @@ class LanguageServerLogTailer:
         self._cached_fallback_dt: Optional[datetime.datetime] = None
         # Bounded O(1) dedup & non-inference goroutine tracking (prevents errorreport.go double counting)
         self._ignored_goroutines: OrderedDict[str, float] = OrderedDict()
+        self._ignored_timeout_gids: OrderedDict[str, float] = OrderedDict()
         self._ignored_non_inference_403_gids: OrderedDict[str, float] = OrderedDict()
         self._recent_error_sigs: OrderedDict[Tuple[str, str], Tuple[float, str, str, str]] = OrderedDict()
         self._last_event_by_cat: Dict[str, Tuple[float, str, str]] = {}
@@ -83,19 +158,19 @@ class LanguageServerLogTailer:
         if "oauth2.googleapis.com" in body_low:
             return "oauth"
         if (
-            "streamgeneratecontent" in body_low
-            or "generatecontent" in body_low
-            or "stream reading error" in body_low
-            or src_base in ("run.go", "retry.go")
-        ):
-            return "stream"
-        if (
             "listexperiments" in body_low
             or "fetchconfig" in body_low
             or "loadcodeassist" in body_low
             or "fetchavailablemodels" in body_low
         ):
             return "experiments"
+        if (
+            "streamgeneratecontent" in body_low
+            or "generatecontent" in body_low
+            or "stream reading error" in body_low
+            or src_base in ("run.go", "retry.go", "machine_generate.go")
+        ):
+            return "stream"
         if "googleusercontent.com" in body_low:
             return "profile"
         if (
@@ -179,7 +254,7 @@ class LanguageServerLogTailer:
             return
         self._ignored_goroutines[goroutine_id] = ts
         self._ignored_goroutines.move_to_end(goroutine_id)
-        while len(self._ignored_goroutines) > 64:
+        while len(self._ignored_goroutines) > 128:
             self._ignored_goroutines.popitem(last=False)
 
     def _is_recent_ignored_goroutine(self, goroutine_id: str, ts: float, window_sec: float = 3.0) -> bool:
@@ -190,12 +265,28 @@ class LanguageServerLogTailer:
             return False
         return abs(ts - prev) <= window_sec
 
+    def _mark_ignored_timeout_goroutine(self, goroutine_id: str, ts: float) -> None:
+        if not goroutine_id:
+            return
+        self._ignored_timeout_gids[goroutine_id] = ts
+        self._ignored_timeout_gids.move_to_end(goroutine_id)
+        while len(self._ignored_timeout_gids) > 128:
+            self._ignored_timeout_gids.popitem(last=False)
+
+    def _is_recent_ignored_timeout_goroutine(self, goroutine_id: str, ts: float, window_sec: float = 3.0) -> bool:
+        if not goroutine_id:
+            return False
+        prev = self._ignored_timeout_gids.get(goroutine_id)
+        if prev is None:
+            return False
+        return abs(ts - prev) <= window_sec
+
     def _mark_ignored_403_goroutine(self, goroutine_id: str, ts: float) -> None:
         if not goroutine_id:
             return
         self._ignored_non_inference_403_gids[goroutine_id] = ts
         self._ignored_non_inference_403_gids.move_to_end(goroutine_id)
-        while len(self._ignored_non_inference_403_gids) > 64:
+        while len(self._ignored_non_inference_403_gids) > 128:
             self._ignored_non_inference_403_gids.popitem(last=False)
 
     def _is_recent_ignored_403_goroutine(self, goroutine_id: str, ts: float, window_sec: float = 3.0) -> bool:
@@ -285,9 +376,11 @@ class LanguageServerLogTailer:
             self._offset = 0
             self._session_start_ts = 0.0
             self._events.clear()
+            self._event_timeout_kinds.clear()
             self._last_seen_ts = None
             self._last_seen_ts_token = None
             self._ignored_goroutines.clear()
+            self._ignored_timeout_gids.clear()
             self._ignored_non_inference_403_gids.clear()
             self._recent_error_sigs.clear()
             self._last_event_by_cat.clear()
@@ -358,9 +451,11 @@ class LanguageServerLogTailer:
 
         text = consumed.decode("utf-8", errors="replace")
         for line in text.splitlines():
-            event = self._parse_line(line, now, is_cold_start=is_cold_start)
-            if event is not None:
+            parsed = self._parse_line_with_meta(line, now, is_cold_start=is_cold_start)
+            if parsed is not None:
+                event, timeout_kind = parsed
                 self._events.append(event)
+                self._event_timeout_kinds.append(timeout_kind)
 
     def _materialize_ts_token(self, token: Tuple[Any, ...], fallback_ts: float) -> Optional[float]:
         kind = token[0]
@@ -429,6 +524,10 @@ class LanguageServerLogTailer:
         return False, None, None, "", "", "", line
 
     def _parse_line(self, line: str, fallback_ts: float, is_cold_start: bool = False) -> Optional[LogEvent]:
+        parsed = self._parse_line_with_meta(line, fallback_ts, is_cold_start=is_cold_start)
+        return parsed[0] if parsed is not None else None
+
+    def _parse_line_with_meta(self, line: str, fallback_ts: float, is_cold_start: bool = False) -> Optional[Tuple[LogEvent, str]]:
         if not line:
             return None
         low_full = line.lower()
@@ -562,16 +661,10 @@ class LanguageServerLogTailer:
             self._last_header_is_err_context = line_err_context
         is_err_context = line_err_context or (is_continuation and self._last_header_is_err_context)
 
-        is_content_echo_source = (
-            any(ign in src_low or ign in body_low[:80] for ign in CONTENT_ECHO_IGNORED_SOURCES)
-            or ("monitor sir_" in body_low)
-            or ("llm monitor" in body_low)
-        )
-        is_external_tool_source = any(
-            ign in src_low or ign in body_low[:80] for ign in EXTERNAL_TOOL_IGNORED_SOURCES
-        )
-        if is_content_echo_source or is_external_tool_source:
-            # Content-echo / safety-commentary & external MCP tool logs MUST NEVER bypass into account-ban 403 or model 503
+        body_low_head80 = body_low[:80]
+        source_class = classify_source_class(src_base, src_low, body_low, body_low_head80)
+        if source_class == SourceClass.CONTENT_ECHO:
+            # Content-echo / safety-commentary & external MCP tool logs MUST NEVER bypass into account-ban 403, timeout or model 503
             is_err_like = (
                 severity_ch in ("E", "W", "F")
                 or ("error" in body_low)
@@ -581,6 +674,8 @@ class LanguageServerLogTailer:
             )
             if goroutine_id and effective_ts > 0.0 and is_err_like:
                 self._mark_ignored_goroutine(goroutine_id, effective_ts)
+            if goroutine_id and effective_ts > 0.0 and _is_timeout_context_line(severity_ch, body_low):
+                self._mark_ignored_timeout_goroutine(goroutine_id, effective_ts)
             if not is_continuation:
                 self._last_header_content_echo = True
                 if body.rstrip().endswith("{"):
@@ -589,17 +684,6 @@ class LanguageServerLogTailer:
                     self._skip_allow_ban_403 = False
             return None
 
-        is_inference_endpoint = (
-            "streamgeneratecontent" in body_low
-            or "generatecontent" in body_low
-            or src_base in ("run.go", "retry.go")
-        )
-        is_non_inference_source = any(
-            ign in src_low or ign in body_low[:80] for ign in NON_INFERENCE_IGNORED_SOURCES
-        )
-        is_non_inference_rpc = (not is_inference_endpoint) and any(
-            marker in body_low for marker in NON_INFERENCE_RPC_MARKERS
-        )
         is_non_inference_403_poll = (
             src_base == "poll.go"
             and any(marker in body_low for marker in NON_INFERENCE_403_POLL_MARKERS)
@@ -632,9 +716,11 @@ class LanguageServerLogTailer:
             )
             and _ACCOUNT_BAN_403_RE.search(body)
         )
-        if (is_non_inference_source or is_non_inference_rpc) and not is_account_ban_403:
-            # Only tag goroutine as ignored non-inference when this line is actually an error/warning or failed RPC,
-            # preventing normal INFO telemetry lines from ever muting a later real error on the same goroutine.
+        if source_class == SourceClass.NON_INFERENCE and not is_account_ban_403:
+            has_explicit_inf_rpc = "streamgeneratecontent" in body_low or "generatecontent" in body_low
+            is_non_inference_rpc = (not has_explicit_inf_rpc) and any(
+                marker in body_low for marker in NON_INFERENCE_RPC_MARKERS
+            )
             is_err_like = (
                 severity_ch in ("E", "W", "F")
                 or is_non_inference_rpc
@@ -648,6 +734,8 @@ class LanguageServerLogTailer:
             )
             if goroutine_id and effective_ts > 0.0 and is_err_like:
                 self._mark_ignored_goroutine(goroutine_id, effective_ts)
+            if goroutine_id and effective_ts > 0.0 and _is_timeout_context_line(severity_ch, body_low):
+                self._mark_ignored_timeout_goroutine(goroutine_id, effective_ts)
             if not is_continuation:
                 self._last_header_ignored_non_inf = True
                 if body.rstrip().endswith("{"):
@@ -674,6 +762,16 @@ class LanguageServerLogTailer:
         label = ""
         parsed_dur_sec: Optional[float] = None
         is_verify_challenge_403 = False
+        is_proxy_outage_timeout = False
+        timeout_kind = TimeoutKind.INFERENCE_SERVER
+        is_net_disconnect = _is_network_disconnect_text(body, body_low)
+        is_retry_line = (
+            "attempt " in low_full
+            and "failed" in low_full
+            and RETRY_RE.search(line) is not None
+            and "context canceled" not in body_low
+            and "shutting down" not in body_low
+        )
         m_to = STREAM_TIMEOUT_RE.search(body) if ("timeout" in body_low or "timed out" in body_low) else None
         if (
             (
@@ -692,6 +790,9 @@ class LanguageServerLogTailer:
                 label = "403 账号核验挑战 (Verify your account)"
             else:
                 label = "403 TOS/权限拒绝"
+        elif is_retry_line and is_net_disconnect:
+            category = "retry"
+            label = "代理/EOF 重试"
         elif m_to is not None:
             is_explicit_stream = m_to.group(1) is not None or ("stream idle timeout" in body_low)
             raw_dur = (m_to.group(1) or m_to.group(2) or "").strip().lower()
@@ -699,18 +800,31 @@ class LanguageServerLogTailer:
             # Generic "timed out after <dur>" below 30s (e.g. 500ms / 5s local RPC) must NOT false-alarm LLM stream timeout
             if (not is_explicit_stream) and (dur_sec is not None and dur_sec < 30.0):
                 category = None
+            elif source_class in (SourceClass.NON_INFERENCE, SourceClass.CONTENT_ECHO):
+                timeout_kind = TimeoutKind.NON_INFERENCE
+                category = None
             else:
                 category = "timeout"
                 parsed_dur_sec = dur_sec
                 norm_dur = re.sub(r"^(\d+h)?(\d+m)0s$", lambda mm: (mm.group(1) or "") + mm.group(2), raw_dur) if raw_dur else ""
-                if norm_dur.endswith("0m") and "h" in norm_dur:
+                if norm_dur.endswith("h0m"):
                     norm_dur = norm_dur[:-2]
-                label = f"流超时 ({norm_dur})" if norm_dur else "流超时"
+                if is_net_disconnect:
+                    timeout_kind = TimeoutKind.NETWORK_DISCONNECT
+                    is_proxy_outage_timeout = True
+                    label = f"网络断连超时 ({norm_dur})" if norm_dur else "网络断连超时"
+                elif source_class == SourceClass.VERIFIED_INFERENCE:
+                    timeout_kind = TimeoutKind.INFERENCE_SERVER
+                    label = f"流超时 ({norm_dur})" if norm_dur else "流超时"
+                else:
+                    timeout_kind = TimeoutKind.UNVERIFIED_SOURCE
+                    label = f"未归因流超时 ({norm_dur})" if norm_dur else "未归因流超时"
         elif (
             (not self._block_is_quota_429)
             and ("503" in body_low or "no capacity" in body_low or "resource_exhausted" in body_low)
             and HTTP_503_RE.search(body)
             and (_OAUTH_TOKEN_503_RE.search(body) is None)
+            and (not is_net_disconnect)
         ):
             category = "503"
             if "no capacity" in body_low:
@@ -719,13 +833,7 @@ class LanguageServerLogTailer:
                 label = "服务端 503 资源耗尽"
             else:
                 label = "服务端 503 Unavailable"
-        elif (
-            "attempt " in low_full
-            and "failed" in low_full
-            and RETRY_RE.search(line)
-            and "context canceled" not in body_low
-            and "shutting down" not in body_low
-        ):
+        elif is_retry_line:
             category = "retry"
             label = "代理/流断连重试"
 
@@ -740,12 +848,19 @@ class LanguageServerLogTailer:
         if is_continuation and category in self._block_emitted_cats:
             return None
 
-        # Suppress follow-up errorreport.go echoes for an ignored non-inference goroutine (never mute real 403/timeout)
+        # Suppress follow-up errorreport.go echoes for an ignored non-inference goroutine (never mute real 403)
         if (
             goroutine_id
             and src_base == "errorreport.go"
             and category in ("503", "retry")
             and self._is_recent_ignored_goroutine(goroutine_id, effective_ts)
+        ):
+            return None
+        if (
+            goroutine_id
+            and src_base == "errorreport.go"
+            and category == "timeout"
+            and self._is_recent_ignored_timeout_goroutine(goroutine_id, effective_ts)
         ):
             return None
         # Suppress narrow errorreport.go echoes exclusively for poll.go cloud-sync scope 403s (never mute hard ban/inference 403s)
@@ -798,14 +913,36 @@ class LanguageServerLogTailer:
             clean_detail = clean_detail[:93] + "..."
         summary = f"[{hm}] {label}"
         event_key = f"log:{category}:{int(effective_ts)}:{hash(clean_detail) & 0xFFFF:04x}"
-        return LogEvent(
-            timestamp=effective_ts,
-            category=category,
-            summary=summary,
-            event_key=event_key,
-            duration_sec=parsed_dur_sec,
-            is_verify_challenge_403=is_verify_challenge_403,
+        return (
+            LogEvent(
+                timestamp=effective_ts,
+                category=category,
+                summary=summary,
+                event_key=event_key,
+                duration_sec=parsed_dur_sec,
+                is_proxy_outage_timeout=is_proxy_outage_timeout,
+                is_verify_challenge_403=is_verify_challenge_403,
+                is_verified_inference_503=(category == "503" and source_class == SourceClass.VERIFIED_INFERENCE),
+                is_stage1_bound=False,
+                timeout_kind=timeout_kind,
+            ),
+            timeout_kind,
         )
+
+    def query_window_with_meta(self, since_ts: float, until_ts: float) -> List[Tuple[LogEvent, str]]:
+        """Return `(LogEvent, timeout_kind)` pairs within `[since_ts, until_ts + 2.0]`."""
+        hi = until_ts + 2.0
+        return [
+            (ev, tk)
+            for ev, tk in zip(self._events, self._event_timeout_kinds)
+            if since_ts <= ev.timestamp <= hi
+        ]
+
+    def timeout_kind_for_key(self, event_key: str) -> str:
+        for ev, tk in zip(self._events, self._event_timeout_kinds):
+            if ev.event_key == event_key:
+                return tk
+        return TimeoutKind.UNVERIFIED_SOURCE
 
     @staticmethod
     def _split_header_meta(line: str, fallback_ts: float, is_cold_start: bool = False) -> Tuple[Optional[float], str, str, str, str]:

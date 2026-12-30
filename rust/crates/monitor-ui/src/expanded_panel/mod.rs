@@ -110,8 +110,8 @@ impl ExpandedPanelView {
             PanelHit::AccountDropdown | PanelHit::PoolSwitch(_) => Some(build_account_tooltip(snap, t)),
             PanelHit::StepsBar => Some(build_steps_tooltip(snap, t)),
             PanelHit::SlotsBar => Some(build_slots_tooltip(snap, t)),
-            PanelHit::SpeedCard => Some(build_speed_tooltip(snap, t)),
-            PanelHit::FreshnessCard => Some(build_freshness_tooltip(snap, t)),
+            PanelHit::SpeedCard => Some(build_speed_tooltip(snap, state.pinned_conv_id.as_deref(), t)),
+            PanelHit::FreshnessCard => Some(build_freshness_tooltip(snap, state.pinned_conv_id.as_deref(), t)),
             PanelHit::LogCell(cat) => Some(build_log_cell_tooltip(snap, cat, t)),
             PanelHit::ConvRow(cid) => {
                 let conv = snap

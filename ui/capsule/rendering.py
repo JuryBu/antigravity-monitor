@@ -26,8 +26,15 @@ from ui.capsule.formatters import (
     _format_duration_short,
     _resolve_reset_remaining_sec,
     compute_steps_color,
+    focus_cache_display,
+    focus_freshness_bar,
+    focus_freshness_card,
+    focus_freshness_header,
+    focus_speed_card_title,
+    focus_speed_display,
     format_freshness_status,
     resolve_cache_visual_tier,
+    resolve_focus,
     resolve_tier_display,
 )
 from ui.themes import is_light_theme
@@ -96,116 +103,35 @@ class CapsuleRenderingMixin:
             short_grade += "(历)"
         self._lbl_bar_status.configure(text=short_grade, fg=level_color)
 
-        # Resolve pinned conversation focus (for multi-main-conversation workflows)
-        pinned_conv = None
-        if self._pinned_conv_id:
-            pinned_conv = next(
-                (c for c in snap.active_conversations if c.conversation_id == self._pinned_conv_id),
-                None,
-            )
-            if pinned_conv is None:
-                self._pinned_conv_id = None
+        # Single focus source (pinned > sticky primary > first main), shared with the speed card and tooltips
+        focus = resolve_focus(snap, self._pinned_conv_id)
+        if self._pinned_conv_id and not focus.is_pinned:
+            self._pinned_conv_id = None
+        pinned_conv = focus.conv if focus.is_pinned else None
 
-        disp_hit = pinned_conv.latest_hit_rate if pinned_conv is not None else snap.primary_hit_rate
-        pinned_last_step = (
-            pinned_conv.recent_steps[-1]
-            if (pinned_conv is not None and pinned_conv.recent_steps)
-            else None
-        )
-        if pinned_conv is not None:
-            disp_hit_cls = pinned_last_step.classification if pinned_last_step is not None else ""
-            disp_hit_reason = pinned_conv.latest_cache_reason or (
-                pinned_last_step.reason if pinned_last_step is not None else ""
-            )
-            disp_hit_is_compact = (
-                bool(getattr(pinned_last_step, "is_compact", False))
-                if pinned_last_step is not None
-                else False
-            )
-            disp_hit_is_revert = (
-                bool(getattr(pinned_last_step, "is_revert", False))
-                if pinned_last_step is not None
-                else False
-            )
-        else:
-            disp_hit_cls = snap.primary_hit_classification
-            disp_hit_reason = (
-                getattr(snap, "primary_hit_reason", "")
-                or (
-                    next((c.recent_steps[-1].reason for c in snap.active_conversations if not c.is_subagent and c.recent_steps), "")
-                    if snap.active_conversations
-                    else ""
-                )
-            )
-            disp_hit_is_compact = bool(getattr(snap, "primary_hit_is_compact", False))
-            disp_hit_is_revert = bool(getattr(snap, "primary_hit_is_revert", False))
-        disp_tps = pinned_conv.tps if pinned_conv is not None else snap.primary_tps
-        disp_ttft = pinned_conv.ttft_sec if pinned_conv is not None else snap.primary_ttft
-        disp_ttft_avg = pinned_conv.ttft_avg_sec if pinned_conv is not None else snap.primary_ttft_avg
-        disp_ttft_max = pinned_conv.ttft_max_sec if pinned_conv is not None else snap.primary_ttft_max
-        disp_speed = pinned_conv.speed_status if pinned_conv is not None else snap.primary_speed_status
+        # Cache: 10-step cacheable average, color follows the latest step tier
+        hit_disp_txt, hit_col_key = focus_cache_display(focus, COLD_SHORT_BADGE_MAP)
+        self._lbl_bar_cache_v.configure(text=hit_disp_txt, fg=t.get(hit_col_key, t["text_secondary"]))
 
-        if disp_hit is not None:
-            eff_is_rev = bool(disp_hit_is_revert or disp_hit_reason == "revert_reset")
-            eff_is_cmp = bool((disp_hit_is_compact or disp_hit_reason == "compact_reset") and not eff_is_rev)
-            hit_tier = resolve_cache_visual_tier(
-                disp_hit_cls,
-                disp_hit_reason,
-                is_compact=eff_is_cmp,
-                is_revert=eff_is_rev,
-            )
-            hit_color = t[hit_tier]
-            if hit_tier == "purple":
-                if disp_hit < 0.05:
-                    hit_disp_txt = COLD_SHORT_BADGE_MAP.get(
-                        disp_hit_reason,
-                        _COLD_SHORT_BADGE_FALLBACK.get(disp_hit_reason, "压缩冷"),
-                    )
-                else:
-                    hit_disp_txt = f"压缩{disp_hit:.0f}%"
-            elif hit_tier == "orange":
-                if disp_hit < 0.05:
-                    hit_disp_txt = COLD_SHORT_BADGE_MAP.get(
-                        disp_hit_reason,
-                        _COLD_SHORT_BADGE_FALLBACK.get(disp_hit_reason, "回溯冷" if eff_is_rev else "冷启"),
-                    )
-                else:
-                    hit_disp_txt = f"{disp_hit:.1f}%"
-            else:
-                hit_disp_txt = f"{disp_hit:.1f}%"
-            self._lbl_bar_cache_v.configure(text=hit_disp_txt, fg=hit_color)
-        else:
-            self._lbl_bar_cache_v.configure(text="—", fg=t["text_secondary"])
+        # Speed: robust 10-step average, orange when the per-step status is slow
+        disp_tps = focus.tps_avg10
+        disp_ttft = focus.ttft
+        disp_ttft_avg = focus.ttft_avg
+        disp_ttft_max = focus.ttft_max
+        disp_speed = focus.speed_status
+        tps_bar_txt, tps_bar_key = focus_speed_display(focus)
+        self._lbl_bar_tps.configure(text=tps_bar_txt, fg=t.get(tps_bar_key, t["text_muted"]))
 
-        if disp_tps is not None:
-            tps_color = t["orange"] if disp_speed == "slow" else t["cyan"]
-            self._lbl_bar_tps.configure(text=f"{disp_tps:.0f} t/s", fg=tps_color)
-        else:
-            self._lbl_bar_tps.configure(text="— t/s", fg=t["text_muted"])
+        # Freshness: focus conversation if large-context, otherwise the most urgent one
+        fresh_conv = focus.fresh_conv
+        disp_fresh_sec = focus.freshness_remaining_sec
+        disp_fresh_conv = getattr(fresh_conv, "short_id", "") if fresh_conv is not None else snap.min_freshness_conv
+        disp_fresh_title = getattr(fresh_conv, "title", "") if fresh_conv is not None else snap.min_freshness_title
+        disp_fresh_ctx = getattr(fresh_conv, "context_tokens", 0) if fresh_conv is not None else snap.min_freshness_ctx
+        disp_fresh_invalid = focus.freshness_invalid_reason
+        disp_fresh_consec = focus.consec_miss
+        disp_fresh_window = int(focus.freshness_window_sec or snap.freshness_window_sec)
 
-        # Resolve freshness target (pinned large conv takes priority, otherwise snap's prioritized main conv)
-        if pinned_conv is not None and (pinned_conv.freshness_remaining_sec is not None or pinned_conv.freshness_invalid_reason):
-            disp_fresh_sec = pinned_conv.freshness_remaining_sec
-            disp_fresh_conv = pinned_conv.short_id
-            disp_fresh_title = pinned_conv.title
-            disp_fresh_ctx = pinned_conv.context_tokens
-            disp_fresh_invalid = pinned_conv.freshness_invalid_reason
-            disp_fresh_consec = pinned_conv.consec_miss
-            disp_fresh_window = int(
-                getattr(pinned_conv, "freshness_window_sec", snap.freshness_window_sec) or snap.freshness_window_sec
-            )
-        else:
-            disp_fresh_sec = snap.min_freshness_sec
-            disp_fresh_conv = snap.min_freshness_conv
-            disp_fresh_title = snap.min_freshness_title
-            disp_fresh_ctx = snap.min_freshness_ctx
-            disp_fresh_invalid = snap.min_freshness_invalid_reason
-            disp_fresh_consec = snap.large_freshness_list[0].consec_miss if snap.large_freshness_list else 0
-            disp_fresh_window = int(
-                getattr(snap, "min_freshness_window_sec", snap.freshness_window_sec) or snap.freshness_window_sec
-            )
-
-        # Freshness indicator must never look green when the active large conversation just dropped cache (cr=0)
         is_nonlive_freshness_view = bool(
             snap.is_custom_account_view
             or snap.grade == "IDLE"
@@ -217,16 +143,12 @@ class CapsuleRenderingMixin:
             "red": t["red"],
             "muted": t["text_secondary"],
         }
-        if disp_fresh_invalid:
-            is_severe_fresh = is_severe_freshness_invalid(disp_fresh_invalid, disp_fresh_consec)
-            fresh_color = t["red"] if is_severe_fresh else t["orange"]
-            self._lbl_bar_fresh.configure(text="保鲜 失效", fg=fresh_color)
-        elif disp_fresh_sec is None and is_nonlive_freshness_view:
+        has_fresh_info = bool(fresh_conv is not None or disp_fresh_sec is not None or disp_fresh_invalid)
+        if not has_fresh_info and is_nonlive_freshness_view:
             self._lbl_bar_fresh.configure(text="保鲜 —", fg=t["text_secondary"])
         else:
-            fresh_short, fresh_col_key = facade_attr("format_freshness_status", format_freshness_status)(disp_fresh_sec, invalid_reason="", compact=True)
-            fresh_color = fresh_col_map.get(fresh_col_key, t["text_secondary"])
-            self._lbl_bar_fresh.configure(text=f"保鲜 {fresh_short}", fg=fresh_color)
+            fresh_val, fresh_key = focus_freshness_bar(focus)
+            self._lbl_bar_fresh.configure(text=f"保鲜 {fresh_val}", fg=fresh_col_map.get(fresh_key, t["text_secondary"]))
 
         tier_label, tier_short = self._resolve_account_tier(snap)
         range_short = HISTORY_RANGE_SPECS.get(snap.history_range, ("", ""))[0]
@@ -318,32 +240,8 @@ class CapsuleRenderingMixin:
             self._last_main_risk_alerted = False
 
         if self.tray is not None:
-            if snap.primary_hit_rate is not None:
-                p_reason = getattr(snap, "primary_hit_reason", "")
-                p_is_rev = bool(getattr(snap, "primary_hit_is_revert", False) or p_reason == "revert_reset")
-                p_is_cmp = bool((getattr(snap, "primary_hit_is_compact", False) or p_reason == "compact_reset") and not p_is_rev)
-                p_tier = resolve_cache_visual_tier(
-                    snap.primary_hit_classification,
-                    p_reason,
-                    is_compact=p_is_cmp,
-                    is_revert=p_is_rev,
-                )
-                if p_tier == "purple":
-                    hit_s = (
-                        COLD_SHORT_BADGE_MAP.get(p_reason, _COLD_SHORT_BADGE_FALLBACK.get(p_reason, "压缩冷"))
-                        if snap.primary_hit_rate < 0.05
-                        else f"压缩{snap.primary_hit_rate:.0f}%"
-                    )
-                elif p_tier == "orange" and snap.primary_hit_rate < 0.05:
-                    hit_s = COLD_SHORT_BADGE_MAP.get(
-                        p_reason,
-                        _COLD_SHORT_BADGE_FALLBACK.get(p_reason, "回溯冷" if p_is_rev else "冷启"),
-                    )
-                else:
-                    hit_s = f"{snap.primary_hit_rate:.1f}%"
-            else:
-                hit_s = "—"
-            tps_s = f"{snap.primary_tps:.0f}t/s" if snap.primary_tps is not None else "—"
+            hit_s = focus_cache_display(focus, COLD_SHORT_BADGE_MAP)[0]
+            tps_s = f"{focus.tps_avg10:.0f}t/s" if focus.tps_avg10 is not None else "—"
             slot_tip = (
                 f" | 会话 {inv.total_db}条"
                 if (inv is not None and inv.cap <= 0)
@@ -659,9 +557,9 @@ class CapsuleRenderingMixin:
 
         # Module 2: Speed & Freshness (reflects pinned conversation when active)
         if snap.is_custom_account_view or snap.history_range != "30m":
-            self._lbl_speed_title.configure(text=f"吞吐诊断 ({snap.history_range_label})")
+            self._lbl_speed_title.configure(text=f"平均速度与首字 ({snap.history_range_label})")
         else:
-            self._lbl_speed_title.configure(text="实时吞吐诊断")
+            self._lbl_speed_title.configure(text=focus_speed_card_title(focus))
         if pinned_conv is not None:
             self._lbl_pin_badge.configure(text=f"📌{pinned_conv.short_id} ×")
             self._lbl_pin_badge.pack(side="left", padx=(6, 0))
@@ -677,9 +575,9 @@ class CapsuleRenderingMixin:
         ttft_txt = f"TTFT {disp_ttft:.1f}s" if disp_ttft is not None else "TTFT —"
         self._lbl_ttft.configure(text=ttft_txt, fg=self._ttft_color(disp_ttft))
         if disp_tps is not None:
-            self._lbl_tps_big.configure(text=f"{disp_tps:.1f} tok/s", fg=t["orange"] if disp_speed == "slow" else t["text_primary"])
+            self._lbl_tps_big.configure(text=f"{disp_tps:.0f} t/s", fg=t["orange"] if disp_speed == "slow" else t["text_primary"])
         else:
-            self._lbl_tps_big.configure(text="— tok/s", fg=t["text_muted"])
+            self._lbl_tps_big.configure(text="— t/s", fg=t["text_muted"])
 
         if disp_speed == "slow":
             self._lbl_speed_badge.configure(text="响应偏慢", bg=t["orange_bg"], fg=t["orange"])
@@ -714,13 +612,10 @@ class CapsuleRenderingMixin:
             if disp_fresh_title
             else disp_fresh_conv
         )
-        if disp_fresh_invalid:
-            self._lbl_fresh_sub.configure(text=f"{fresh_label} · {format_tokens(disp_fresh_ctx)}")
-            inv_col = t["red"] if is_severe_freshness_invalid(disp_fresh_invalid, disp_fresh_consec) else t["orange"]
-            self._lbl_fresh_big.configure(text=disp_fresh_invalid, fg=inv_col)
-        elif disp_fresh_sec is not None:
-            self._lbl_fresh_sub.configure(text=f"{fresh_label} · {format_tokens(disp_fresh_ctx)}（{disp_fresh_window}s窗）")
-            big_txt, big_col_key = facade_attr("format_freshness_status", format_freshness_status)(disp_fresh_sec, invalid_reason="", compact=False)
+        if has_fresh_info:
+            win_hint = focus_freshness_header(focus).replace("大上下文缓存保鲜 · ", "")
+            self._lbl_fresh_sub.configure(text=f"{fresh_label} · {format_tokens(disp_fresh_ctx)}（{win_hint}）")
+            big_txt, big_col_key = focus_freshness_card(focus)
             self._lbl_fresh_big.configure(text=big_txt, fg=fresh_col_map.get(big_col_key, t["text_primary"]))
         elif is_nonlive_freshness_view:
             sub_txt = "离线待机" if (snap.grade == "IDLE" and not snap.is_custom_account_view) else "历史回看 (非实时)"
@@ -1259,6 +1154,7 @@ class CapsuleRenderingMixin:
                     None if conv.ttft_avg_sec is None else round(conv.ttft_avg_sec, 1),
                     None if conv.ttft_max_sec is None else round(conv.ttft_max_sec, 1),
                     round(conv.latest_hit_rate, 1),
+                    None if getattr(conv, "hit_avg10", None) is None else round(float(conv.hit_avg10), 1),
                     getattr(conv, "latest_cache_reason", ""),
                     None if conv.tps is None else round(conv.tps, 0),
                     conv.speed_status,
@@ -1400,18 +1296,20 @@ class CapsuleRenderingMixin:
                     is_revert=latest_is_rev,
                 )
                 hit_col = t[hit_tier]
-                if hit_tier == "purple" and conv.latest_hit_rate < 0.05:
-                    hit_txt = COLD_SHORT_BADGE_MAP.get(
-                        latest_reason,
-                        _COLD_SHORT_BADGE_FALLBACK.get(latest_reason, "压缩冷"),
-                    )
-                elif hit_tier == "orange" and conv.latest_hit_rate < 0.05:
-                    hit_txt = COLD_SHORT_BADGE_MAP.get(
-                        latest_reason,
-                        _COLD_SHORT_BADGE_FALLBACK.get(latest_reason, "回溯冷" if latest_is_rev else "冷启"),
-                    )
+                hit_avg = getattr(conv, "hit_avg10", None)
+                if hit_avg is not None:
+                    # 10-step cacheable token-weighted average; color still follows the latest step tier
+                    hit_txt = f"{float(hit_avg):.1f}%"
                 else:
-                    hit_txt = f"{conv.latest_hit_rate:.1f}%"
+                    hit_txt = COLD_SHORT_BADGE_MAP.get(
+                        latest_reason,
+                        _COLD_SHORT_BADGE_FALLBACK.get(
+                            latest_reason,
+                            "压缩冷" if hit_tier == "purple" else ("回溯冷" if latest_is_rev else "冷启"),
+                        ),
+                    )
+                    if hit_tier == "green":
+                        hit_col = t["orange"]
                 row_ui["hit"].configure(text=hit_txt, fg=hit_col)
 
                 if conv.tps is not None:

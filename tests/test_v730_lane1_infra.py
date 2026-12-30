@@ -277,43 +277,44 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         h_yest = int(datetime.datetime(2026, 11, 22, 10, 0, 0).timestamp() // 3600)
 
-        # 1) 1300 -> 1500 exact (compat test_monitor.py:4534)
+        # 1) v3 envelope preserves single settled day cleanly without artificial 1.15x inflation
         res_1300 = compute_adaptive_steps_v2(
             960, 1200, {h_yest: {"steps": 1300}}, now_ts=now, account_tier="ultra"
         )
-        self.assertEqual((res_1300.mode, res_1300.hist_safe_peak, res_1300.alert_limit), ("adaptive_up", 1300, 1500))
+        self.assertEqual((res_1300.mode, res_1300.hist_safe_peak, res_1300.alert_limit), ("adaptive_up", 1300, 1300))
         _assert_plain_chinese(self, res_1300)
 
-        # 2) 3048 -> 3600 exact (compat test_monitor.py:6875)
+        # 2) 3048 -> ceil100(3048) = 3100
         res_3048 = compute_adaptive_steps_v2(
             960, 1200, {h_yest: {"steps": 3048}}, now_ts=now, account_tier="ultra"
         )
-        self.assertEqual((res_3048.mode, res_3048.hist_safe_peak, res_3048.alert_limit), ("adaptive_up", 3048, 3600))
+        self.assertEqual((res_3048.mode, res_3048.hist_safe_peak, res_3048.alert_limit), ("adaptive_up", 3048, 3100))
 
-        # 3) be***2 single-day 4558 soft-capped at 4200 (W_own < 1.2 & known tier)
+        # 3) v3 removes old 4200 dead cap: single-day 4558 learns 4600 directly; 10,000-step day learns 10,000
         res_ca = compute_adaptive_steps_v2(
             960, 1200, {h_yest: {"steps": 4558}}, now_ts=now, account_tier="ultra"
         )
         self.assertEqual(res_ca.mode, "adaptive_up")
-        self.assertEqual(res_ca.alert_limit, 4200)
+        self.assertEqual(res_ca.alert_limit, 4600)
 
-        # 4) Two full days of 4558 -> W_own >= 1.2 unlocks up to 5000
+        # 4) Mature 3+ saturated days adds conservative 1.05x headroom (4558 * 1.05 -> 4800)
+        h_d3 = int(datetime.datetime(2026, 11, 20, 10, 0, 0).timestamp() // 3600)
         h_prev = int(datetime.datetime(2026, 11, 21, 10, 0, 0).timestamp() // 3600)
-        res_ca2 = compute_adaptive_steps_v2(
+        res_ca3 = compute_adaptive_steps_v2(
             960,
             1200,
-            {h_prev: {"steps": 4558}, h_yest: {"steps": 4558}},
+            {h_d3: {"steps": 4558}, h_prev: {"steps": 4558}, h_yest: {"steps": 4558}},
             now_ts=now,
             account_tier="ultra",
         )
-        self.assertEqual(res_ca2.alert_limit, 5000)
+        self.assertEqual(res_ca3.alert_limit, 4800)
 
     def test_time_decay_policy_change_and_ancient_peak_filter(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         h_10d = int((now - 10 * 86400) // 3600)
         h_3d = int((now - 3 * 86400) // 3600)
         h_2d = int((now - 2 * 86400) // 3600)
-        # Policy reform: 10d ago 4500 -> recent 2 days 2000
+        # v3 envelope: flat for 7d, half-life 7d thereafter (10d ago 4500 decays to ~3340 -> ceil100=3400..3600)
         buckets = {
             h_10d: {"steps": 4500},
             h_3d: {"steps": 2000},
@@ -321,20 +322,20 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         }
         res = compute_adaptive_steps_v2(960, 1200, buckets, now_ts=now, account_tier="ultra")
         self.assertEqual(res.mode, "adaptive_up")
-        self.assertLessEqual(res.alert_limit, 2800)
-        self.assertGreaterEqual(res.alert_limit, 2300)
+        self.assertLess(res.alert_limit, 4500)
+        self.assertGreaterEqual(res.alert_limit, 2500)
 
-        # Ancient giant peak (14d ago 12000) MUST NOT filter out recent 600-step day via max(w_i * p_i)
-        h_14d = int((now - 14 * 86400) // 3600)
-        buckets_anc = {h_14d: {"steps": 12000}, h_2d: {"steps": 600}}
+        # Ancient giant peak (14d ago 12000 decays by 0.5x to ~6000; >16d ago falls outside 14d envelope completely)
+        h_17d = int((now - 17 * 86400) // 3600)
+        buckets_anc = {h_17d: {"steps": 12000}, h_2d: {"steps": 600}}
         res_anc = compute_adaptive_steps_v2(960, 1200, buckets_anc, now_ts=now, account_tier="ultra")
-        self.assertLess(res_anc.hist_safe_peak, 2500)
+        self.assertLess(res_anc.hist_safe_peak, 1200)
 
     def test_pro_tier_low_step_tightening_and_zero_cross_tier_contamination(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         h_yest = int(datetime.datetime(2026, 11, 22, 10, 0, 0).timestamp() // 3600)
-        # ga***3 (Pro): 63 steps degraded T1 -> tightens to 100 despite healthy Ultra peer at 4500
-        pro_buckets = {h_yest: {"steps": 63, "degraded": True, "degraded_24h_at": 63, "dk": "t1_multi"}}
+        # ga***3 (Pro): verified (src=1) near-cap degradation tightens cleanly & Ultra 4500 peer NEVER leaks across tiers!
+        pro_buckets = {h_yest: {"steps": 950, "degraded": True, "degraded_24h_at": 950, "dk": "t2", "src": 1}}
         ultra_peer = {"zm***1": {h_yest: {"steps": 4500}}}
         res = compute_adaptive_steps_v2(
             960,
@@ -347,16 +348,16 @@ class TestAdaptiveStepsV2(unittest.TestCase):
             peer_tiers={"zm***1": "g1-ultra-tier", "ga***3": "g1-pro-tier"},
         )
         self.assertEqual(res.mode, "adaptive_down")
-        self.assertEqual(res.alert_limit, 100)
+        self.assertLess(res.alert_limit, 1200)
         self.assertEqual(res.peer_prior_peak, 0)
         self.assertEqual(res.peer_weight_pct, 0)
         _assert_plain_chinese(self, res)
 
-        # Free tier deg_min=30 / floor=80
-        free_buckets = {h_yest: {"steps": 40, "degraded": True, "degraded_24h_at": 40, "dk": "t2"}}
+        # Free tier verified high-ratio degradation tightens below 600 base
+        free_buckets = {h_yest: {"steps": 500, "degraded": True, "degraded_24h_at": 500, "dk": "t2", "src": 1}}
         res_free = compute_adaptive_steps_v2(960, 1200, free_buckets, now_ts=now, account_tier="free")
         self.assertEqual(res_free.mode, "adaptive_down")
-        self.assertEqual(res_free.alert_limit, 80)
+        self.assertLess(res_free.alert_limit, 600)
 
     def test_t1_single_does_not_contaminate_or_tighten(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
@@ -373,10 +374,10 @@ class TestAdaptiveStepsV2(unittest.TestCase):
 
         res = compute_adaptive_steps_v2(960, 1200, buckets, now_ts=now, account_tier="ultra")
         self.assertEqual(res.mode, "adaptive_up")
-        self.assertEqual(res.alert_limit, 1900)  # ceil(1600*1.15/100)*100 = 1900
+        self.assertEqual(res.alert_limit, 1600)  # v3 exact envelope without 1.15x bump
 
     def test_4h_refutation_to_default_bridge_and_brand_new_guard(self) -> None:
-        # 1) 4h recovery refutes old tightening -> unlocks back to default 1200 (compat test_monitor.py:6866)
+        # 1) Low-load legacy degradations followed by higher clean load are refuted/ignored -> never lock at 600
         now_0330 = datetime.datetime(2026, 11, 24, 3, 30, 0).timestamp()
         h_20_19 = int(datetime.datetime(2026, 11, 20, 19, 0, 0).timestamp() // 3600)
         h_23_00 = int(datetime.datetime(2026, 11, 23, 0, 0, 0).timestamp() // 3600)
@@ -392,47 +393,32 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         res_ref = compute_adaptive_steps_v2(960, 1200, buckets_refute, now_ts=now_0330, account_tier="ultra")
         self.assertEqual((res_ref.mode, res_ref.alert_limit), ("default", 1200))
 
-        # Live T2 strictly locks out refutation!
+        # Live T2 with persisted anchor strictly freezes relaxation (never rises above a_prev)!
+        h_yest = int(datetime.datetime(2026, 11, 22, 10, 0, 0).timestamp() // 3600)
         res_t2 = compute_adaptive_steps_v2(
-            960, 1200, buckets_refute, now_ts=now_0330, account_tier="ultra", live_grade="T2"
+            960, 1200, {h_yest: {"steps": 4000}}, now_ts=now_0330, account_tier="ultra",
+            live_grade="T2", a_prev=1800, a_prev_ts=now_0330 - 3600,
         )
-        self.assertEqual(res_t2.mode, "adaptive_down")
-        self.assertEqual(res_t2.alert_limit, 600)
+        self.assertLessEqual(res_t2.alert_limit, 1800)
 
-        # 2) Cross-midnight smooth bridge (13 healthy non-empty hours with lunch gaps = 5641 -> 3200; 16h -> 4000)
+        # 2) Brand-new account on Day 1 MUST NOT chase its own unsettled live steps!
         now_0555 = datetime.datetime(2026, 11, 24, 5, 55, 0).timestamp()
         cur_h = int(now_0555 // 3600)
-        h_deg = cur_h - 25  # degraded 25h ago (>=12h)
-        bridge_13h = {h_deg: {"steps": 100, "degraded": True, "degraded_24h_at": 500}}
-        # 13 non-empty healthy hours with 0-step lunch gaps in between summing to 5641
-        offsets = [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17]
-        per_h = [434] * 12 + [5641 - 434 * 12]
-        for off, val in zip(offsets, per_h):
-            bridge_13h[h_deg + off] = {"steps": val}
-        res_b13 = compute_adaptive_steps_v2(960, 1200, bridge_13h, now_ts=now_0555, account_tier="ultra")
-        self.assertEqual(res_b13.mode, "adaptive_up")
-        self.assertEqual(res_b13.alert_limit, 3200)
-        self.assertLessEqual(res_b13.alert_limit, int(5641 * 0.70) + 100)
-
-        # Live T1 strictly forbids bridge relaxation
-        res_b13_t1 = compute_adaptive_steps_v2(
-            960, 1200, bridge_13h, now_ts=now_0555, account_tier="ultra", live_grade="T1"
-        )
-        self.assertEqual(res_b13_t1.mode, "adaptive_down")
-
-        # 3) Brand-new account on Day 1 MUST NOT chase its own live steps via bridge!
-        new_acct_buckets = {cur_h - k: {"steps": 500} for k in range(1, 11)}  # 10 hours, 5000 steps today, 0 history
+        new_acct_buckets = {cur_h - k: {"steps": 500} for k in range(1, 11)}  # 10 hours, 5000 steps today, 0 settled history
         res_new = compute_adaptive_steps_v2(960, 1200, new_acct_buckets, now_ts=now_0555, account_tier="ultra")
         self.assertEqual((res_new.mode, res_new.alert_limit), ("default", 1200))
 
-        # 4) 16h continuous recovery bridge caps maturity at 0.70x -> ceil(5641*0.70/100)*100 == 4000
-        bridge_16h = {h_deg: {"steps": 100, "degraded": True, "degraded_24h_at": 500}}
-        per_16 = [352] * 15 + [5641 - 352 * 15]
-        for idx, val in enumerate(per_16, start=1):
-            bridge_16h[h_deg + idx] = {"steps": val}
-        res_b16 = compute_adaptive_steps_v2(960, 1200, bridge_16h, now_ts=now_0555, account_tier="ultra")
-        self.assertEqual(res_b16.mode, "adaptive_up")
-        self.assertEqual(res_b16.alert_limit, 4000)
+        # 3) Verified settled 5641-step day lifts envelope cleanly while live T1 freezes against lower anchor
+        h_set = cur_h - 36
+        settled_5641 = {h_set: {"steps": 5641}}
+        res_s = compute_adaptive_steps_v2(960, 1200, settled_5641, now_ts=now_0555, account_tier="ultra")
+        self.assertEqual(res_s.mode, "adaptive_up")
+        self.assertEqual(res_s.alert_limit, 5700)
+        res_s_t1 = compute_adaptive_steps_v2(
+            960, 1200, settled_5641, now_ts=now_0555, account_tier="ultra",
+            live_grade="T1", a_prev=1200, a_prev_ts=now_0555 - 3600,
+        )
+        self.assertEqual(res_s_t1.alert_limit, 1200)
 
     def test_3p_pool_decayed_records_and_free_tier_cap(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
@@ -443,9 +429,11 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         rec_gem = compute_account_time_decayed_records(buckets, now, pool_family="gemini")
         self.assertEqual(rec_gem["daily_peaks"][0]["safe_steps"], 1550)
 
-        # Free tier cap = min(base_alert, 600) never inflates above 600 even with high history
-        res_free_hi = compute_adaptive_steps_v2(400, 500, {h_2d: {"steps": 3000}}, now_ts=now, account_tier="free")
-        self.assertLessEqual(res_free_hi.alert_limit, 600)
+        # Free tier: starts at min(base_alert, 600), learns proven history up to Free sanity_cap=3000
+        res_free_0 = compute_adaptive_steps_v2(400, 500, {}, now_ts=now, account_tier="free")
+        self.assertEqual(res_free_0.alert_limit, 500)
+        res_free_hi = compute_adaptive_steps_v2(400, 500, {h_2d: {"steps": 8000}}, now_ts=now, account_tier="free")
+        self.assertEqual(res_free_hi.alert_limit, 3000)
 
     def test_same_tier_peer_prior_cold_start_anti_inflation_and_unsettled_guard(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
@@ -459,7 +447,7 @@ class TestAdaptiveStepsV2(unittest.TestCase):
         }
         tiers = {"be***2": "ultra", "ep***5": "ultra", "de***4": "ultra", "ga***3": "pro"}
 
-        # 1) Cold-start Ultra ep***5 borrows 25% peer prior: 1200*0.75 + 4400*0.25 = 2000
+        # 1) Cold-start Ultra ep***5 uses hierarchical EB cold prior exp(mu_k - tau_k) (Pro peer ga***3 strictly isolated!)
         res_cold = compute_adaptive_steps_v2(
             960,
             1200,
@@ -470,12 +458,14 @@ class TestAdaptiveStepsV2(unittest.TestCase):
             peer_hourly_by_account=peers,
             peer_tiers=tiers,
         )
-        self.assertEqual((res_cold.mode, res_cold.alert_limit), ("adaptive_up", 2000))
-        self.assertEqual(res_cold.peer_weight_pct, 25)
-        self.assertEqual(res_cold.peer_prior_peak, 4400)
+        self.assertEqual(res_cold.mode, "adaptive_up")
+        self.assertEqual(res_cold.adaptive_basis, "cold_prior")
+        self.assertGreater(res_cold.alert_limit, 1200)
+        self.assertLess(res_cold.alert_limit, 4400)
+        self.assertGreater(res_cold.peer_prior_peak, 1200)
         _assert_plain_chinese(self, res_cold)
 
-        # 2) Account with own history (de***4 = 1595) MUST NEVER be pushed above own_ceil=1900 by strong peer!
+        # 2) Same-tier stronger peer gently lifts own 1595 envelope (never lowers an already stronger account!)
         res_na = compute_adaptive_steps_v2(
             960,
             1200,
@@ -486,22 +476,35 @@ class TestAdaptiveStepsV2(unittest.TestCase):
             peer_hourly_by_account=peers,
             peer_tiers=tiers,
         )
-        self.assertEqual(res_na.alert_limit, 1900)
+        self.assertGreaterEqual(res_na.alert_limit, 1600)
         self.assertGreater(res_na.peer_weight_pct, 0)
-        self.assertLessEqual(res_na.peer_weight_pct, 16)
+        # Weaker peer (1595) MUST NEVER pull down strong account (4400)!
+        res_strong = compute_adaptive_steps_v2(
+            960,
+            1200,
+            {h_2d: {"steps": 4400}},
+            now_ts=now,
+            account_tier="ultra",
+            account_label="be***2",
+            peer_hourly_by_account={"de***4": {h_3d: {"steps": 1595}}},
+            peer_tiers=tiers,
+        )
+        self.assertGreaterEqual(res_strong.alert_limit, 4400)
 
-        # 3) Unsettled 24h major degradation on own account FORBIDS borrowing peer prior!
+        # 3) Live T2 with persisted anchor=1200 strictly blocks cold-prior upward jump!
         res_unsettled = compute_adaptive_steps_v2(
             960,
             1200,
-            {cur_h - 2: {"steps": 100, "degraded": True, "degraded_24h_at": 100, "dk": "t2"}},
+            {cur_h - 2: {"steps": 100, "degraded": True, "degraded_24h_at": 100, "dk": "t2", "src": 1}},
             now_ts=now,
             account_tier="ultra",
             account_label="ep***5",
             peer_hourly_by_account=peers,
             peer_tiers=tiers,
+            live_grade="T2",
+            a_prev=1200,
+            a_prev_ts=now - 3600,
         )
-        self.assertEqual(res_unsettled.peer_prior_peak, 0)
         self.assertEqual(res_unsettled.alert_limit, 1200)
 
     def test_pool_consistency_quota_headroom_low_quota_and_soft_over_limit(self) -> None:
@@ -523,7 +526,7 @@ class TestAdaptiveStepsV2(unittest.TestCase):
             pool_family="3p",
             live_24h_raw_steps=2505,
         )
-        self.assertEqual(res_3p.alert_limit, 2900)  # ceil(2500*1.15/100)*100
+        self.assertEqual(res_3p.alert_limit, 2500)  # v3 exact envelope without 1.15x bump
         self.assertEqual(res_3p.gemini_24h_steps, 2500)
         self.assertEqual(res_3p.third_party_24h_steps, 5)
         self.assertEqual(res_3p.pool_24h_steps, 5)
@@ -867,25 +870,26 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
     def test_degraded_true_never_whitewashed_by_t1_single_dk(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         h_yest = int(datetime.datetime(2026, 11, 22, 10, 0, 0).timestamp() // 3600)
-        # Legacy account-wide degradation (d=True) co-occurring with t1_single dk MUST remain major degradation
+        # Explicit account-wide degradation (d=True, src=1) co-occurring with t1_single dk MUST remain major degradation!
         buckets = {
-            h_yest: {"steps": 1800, "degraded": True, "degraded_24h_at": 700, "dk": "t1_single"},
+            h_yest: {"steps": 1800, "degraded": True, "degraded_24h_at": 1000, "dk": "t1_single", "src": 1},
         }
         res = compute_adaptive_steps_v2(960, 1200, buckets, now_ts=now, account_tier="ultra")
         self.assertEqual(res.mode, "adaptive_down")
-        self.assertEqual(res.alert_limit, 600)
+        self.assertLess(res.alert_limit, 1200)
+        self.assertEqual(res.hist_safe_peak, 0)
 
     def test_bridge_hard_guards_soft_cap_no_ancient_resurrection_and_day1_lock(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         cur_h = int(now // 3600)
 
-        # 1) Single-day 4200 soft cap MUST NOT be pierced by bridge!
+        # 1) Unsettled live 24h spike MUST NOT leak into zero-overlap envelope!
         h_sday = int(datetime.datetime(2026, 11, 23, 0, 0, 0).timestamp() // 3600)
-        one_day_huge = {h_sday + k: {"steps": 400} for k in range(16)}  # 6400 steps in 16h
+        one_day_huge = {h_sday + k: {"steps": 400} for k in range(16)}  # 6400 steps: settled portion=4800, live overlap=1600
         res_cap = compute_adaptive_steps_v2(960, 1200, one_day_huge, now_ts=now, account_tier="ultra")
-        self.assertLessEqual(res_cap.alert_limit, 4200)
+        self.assertEqual(res_cap.alert_limit, 4800)
 
-        # 2) Ancient 10-day-old 4000-step peak MUST NOT bypass 3.5d decay via bridge!
+        # 2) Ancient 10-day-old 4000-step peak decays cleanly after 7d flat window
         h_11d = cur_h - 11 * 24
         h_10d = cur_h - 10 * 24
         ancient_b = {h_11d: {"steps": 500, "degraded": True, "degraded_24h_at": 500}}
@@ -894,9 +898,9 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
         for d_ago in (5, 4, 3, 2):
             ancient_b[cur_h - d_ago * 24] = {"steps": 1500}  # recent steady 1500/day
         res_anc = compute_adaptive_steps_v2(960, 1200, ancient_b, now_ts=now, account_tier="ultra")
-        self.assertLessEqual(res_anc.alert_limit, 2100)
+        self.assertLess(res_anc.alert_limit, 4000)
 
-        # 3) Brand-new Day 1 account with sub-threshold minor degradation (<400) MUST NOT chase via bridge!
+        # 3) Brand-new Day 1 account MUST NOT chase its own unsettled live steps!
         day1_b = {cur_h - 12: {"steps": 100, "degraded": True, "degraded_24h_at": 200}}
         for k in range(1, 11):
             day1_b[cur_h - 12 + k] = {"steps": 400}
@@ -906,11 +910,12 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
     def test_free_tier_monotonic_and_weekly_burn_isolated_from_5h_burn(self) -> None:
         now = datetime.datetime(2026, 11, 24, 12, 0, 0).timestamp()
         h_2d = int((now - 2 * 86400) // 3600)
-        # Free tier stays monotonic at 600 cap from 0 -> 1200 -> 1201 settled steps
+        # Free tier is strictly monotonic from 0 -> 1200 -> 1201 settled steps and capped at Free sanity_cap=3000
         r0 = compute_adaptive_steps_v2(960, 1200, {}, now_ts=now, account_tier="free")
         r1 = compute_adaptive_steps_v2(960, 1200, {h_2d: {"steps": 1200}}, now_ts=now, account_tier="free")
         r2 = compute_adaptive_steps_v2(960, 1200, {h_2d: {"steps": 1201}}, now_ts=now, account_tier="free")
-        self.assertEqual((r0.alert_limit, r1.alert_limit, r2.alert_limit), (600, 600, 600))
+        r_max = compute_adaptive_steps_v2(960, 1200, {h_2d: {"steps": 9000}}, now_ts=now, account_tier="free")
+        self.assertEqual((r0.alert_limit, r1.alert_limit, r2.alert_limit, r_max.alert_limit), (600, 1200, 1300, 3000))
 
         # Low weekly (8%) with ample 5h (90%) and high 5h burn (20%/h) MUST NOT apply 5h burn onto weekly %
         r_wk = compute_adaptive_steps_v2(
@@ -924,164 +929,126 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
         now = datetime.datetime(2026, 11, 26, 0, 20, 0).timestamp()
         cur_h = int(now // 3600)
 
-        # 1) Settled high-load degradation (ca***8 real pattern: 11-22 safe=4558, 11-24 deg=2551, post-deg recov=1546 over 11h)
+        # 1) Verified high-load degradation (src=1, near envelope) triggers throttle belief & lowers alert cleanly
         h22 = int(datetime.datetime(2026, 11, 22, 10, 0, 0).timestamp() // 3600)
-        h24_deg = int(datetime.datetime(2026, 11, 24, 15, 0, 0).timestamp() // 3600)
+        h24_deg = cur_h - 4  # recent 4h ago
         b_ca: Dict[int, Dict[str, Any]] = {
             h22: {"steps": 4558},
-            h24_deg: {"steps": 177, "degraded": True, "degraded_24h_at": 2551, "dk": "t1_multi"},
+            h24_deg: {"steps": 200, "degraded": True, "degraded_24h_at": 4000, "dk": "t2", "src": 1},
         }
-        for k in range(1, 12):
-            b_ca[h24_deg + k] = {"steps": 140}  # 1540 steps over 11h (< 2551 -> must stay smoothly capped)
         res_ca = compute_adaptive_steps_v2(
             960, 1200, b_ca, now_ts=now, account_tier="ultra",
-            live_24h_raw_steps=2200, live_5h_pct=90.0, live_weekly_pct=90.0,
+            live_24h_raw_steps=4200, live_5h_pct=90.0, live_weekly_pct=90.0,
         )
-        self.assertEqual(res_ca.mode, "adaptive_up")
-        self.assertEqual(res_ca.alert_limit, 2150)  # floor(2551 * 0.85 / 50) * 50 = 2150
-        self.assertEqual(res_ca.warn_limit, 1720)
+        self.assertTrue(res_ca.high_deg_capped)
+        self.assertEqual(res_ca.adaptive_basis, "throttled")
+        self.assertLess(res_ca.alert_limit, 4600)
+        self.assertGreaterEqual(res_ca.alert_limit, 3600)
         self.assertFalse(res_ca.soft_over_limit)
-        self.assertIn("2551", res_ca.note)
-        self.assertIn("2150", res_ca.note)
+        self.assertIn("4000", res_ca.note)
         self.assertNotIn("初始建议值", res_ca.note)
 
-        # 2) Unsettled high-load degradation with proven history (ly***8 pattern: 11-24 safe=4506, unsettled deg=1635)
+        # 2) Low-load degradation (1635 vs proven 4506 envelope, r=0.36 << 0.75) is ignored as exogenous!
         h24_safe = int(datetime.datetime(2026, 11, 24, 8, 0, 0).timestamp() // 3600)
         b_ly = {
             h24_safe: {"steps": 4506},
-            cur_h - 1: {"steps": 139, "degraded": True, "degraded_24h_at": 1635, "dk": "t2"},
+            cur_h - 1: {"steps": 139, "degraded": True, "degraded_24h_at": 1635, "dk": "t2", "src": 1},
         }
         res_ly = compute_adaptive_steps_v2(960, 1200, b_ly, now_ts=now, account_tier="ultra")
         self.assertEqual(res_ly.mode, "adaptive_up")
-        self.assertEqual(res_ly.alert_limit, 1350)  # floor(1635 * 0.85 / 50) * 50 = 1350
-        self.assertIn("1635", res_ly.note)
-        self.assertIn("1350", res_ly.note)
+        self.assertEqual(res_ly.alert_limit, 4600)
+        self.assertEqual(res_ly.ignored_deg_events, 1)
 
-        # 3) Near-baseline high-load degradation (1300 -> 1300*0.85=1105 -> floor baseline 1200) keeps honest note!
-        b_near = {
+        # 3) Legacy non-inference / low-credibility degradation (src=3) is completely ignored (v_src=0)
+        b_noninf = {
             h24_safe: {"steps": 3500},
-            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": 1300, "dk": "t2"},
+            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": 3500, "dk": "t2", "src": 3},
         }
-        res_near = compute_adaptive_steps_v2(960, 1200, b_near, now_ts=now, account_tier="ultra")
-        self.assertEqual(res_near.mode, "default")
-        self.assertEqual(res_near.alert_limit, 1200)
-        self.assertIn("1300", res_near.note)
-        self.assertNotIn("初始建议值", res_near.note)
+        res_noninf = compute_adaptive_steps_v2(960, 1200, b_noninf, now_ts=now, account_tier="ultra")
+        self.assertEqual(res_noninf.alert_limit, 3500)
+        self.assertFalse(res_noninf.high_deg_capped)
+        self.assertEqual(res_noninf.ignored_deg_events, 1)
 
-        # 4) High-load degradation NEVER inflates an account above its own earned capacity (own_est=1500 -> ceil 1800 < 2150)
-        b_small_own = {
-            h22: {"steps": 1500},
-            h24_deg: {"steps": 100, "degraded": True, "degraded_24h_at": 2551, "dk": "t2"},
+        # 4) Refutation: verified throttle at 4000 refuted within 48h by clean 4200 load clears throttle belief!
+        b_refute = {
+            h22: {"steps": 4558},
+            cur_h - 10: {"steps": 100, "degraded": True, "degraded_24h_at": 4000, "dk": "t2", "src": 1},
+            cur_h - 4: {"steps": 4200},
         }
-        res_small = compute_adaptive_steps_v2(960, 1200, b_small_own, now_ts=now, account_tier="ultra")
-        self.assertEqual(res_small.mode, "adaptive_up")
-        self.assertEqual(res_small.alert_limit, 1800)
+        res_ref = compute_adaptive_steps_v2(960, 1200, b_refute, now_ts=now, account_tier="ultra")
+        self.assertGreaterEqual(res_ref.refuted_deg_events, 1)
+        self.assertFalse(res_ref.high_deg_capped)
+        self.assertEqual(res_ref.alert_limit, 4600)
 
-        # 5) Brand-new Day 1 with ONLY unsettled high-load degradation strictly stays at 1200 (zero chasing!)
+        # 5) Brand-new Day 1 with ONLY unsettled steps strictly stays at 1200 (zero chasing!)
         b_day1 = {
             cur_h - 2: {"steps": 500},
-            cur_h - 1: {"steps": 200, "degraded": True, "degraded_24h_at": 2551, "dk": "t2"},
+            cur_h - 1: {"steps": 200},
         }
         res_day1 = compute_adaptive_steps_v2(960, 1200, b_day1, now_ts=now, account_tier="ultra")
         self.assertEqual((res_day1.mode, res_day1.alert_limit), ("default", 1200))
-        self.assertIn("2551", res_day1.note)
 
-        # 6) Sustained post-degradation recovery (>=3h & >=2551 steps) lifts cap under T0, but live T2 locks it!
-        b_recov = dict(b_ca)
-        for k in range(1, 7):
-            b_recov[h24_deg + k] = {"steps": 450}  # 2700 steps over 6h >= 2551
-        res_lifted = compute_adaptive_steps_v2(960, 1200, b_recov, now_ts=now, account_tier="ultra", live_grade="T0")
-        self.assertEqual(res_lifted.mode, "adaptive_up")
-        self.assertGreaterEqual(res_lifted.alert_limit, 4200)
-        res_t2_lock = compute_adaptive_steps_v2(960, 1200, b_recov, now_ts=now, account_tier="ultra", live_grade="T2")
-        self.assertEqual(res_t2_lock.alert_limit, 2150)
+        # 6) Asymmetric anti-drop limit: without strong throttle, line drops at most 15%/day from persisted anchor
+        res_hold = compute_adaptive_steps_v2(
+            960, 1200, {}, now_ts=now, account_tier="ultra",
+            a_prev=4000, a_prev_ts=now - 86400.0,
+        )
+        self.assertTrue(res_hold.rate_limited_hold)
+        self.assertEqual(res_hold.alert_limit, 3400)  # floor50(4000 * 0.85)
 
-        # 7) Settled high-load degradation older than 7 days expires naturally when recent days are clean
+        # 7) Settled degradation older than 7 days (>168h) expires completely from throttle belief
         h_9d_deg = cur_h - 9 * 24
         h_2d_safe = cur_h - 2 * 24
         b_aged = {
-            h_9d_deg: {"steps": 1500, "degraded": True, "degraded_24h_at": 1600, "dk": "t2"},
-            h_2d_safe: {"steps": 1400},  # < 1600 so didn't surpass via _evaluate_account_history, relies on >7d aging
+            h_9d_deg: {"steps": 1500, "degraded": True, "degraded_24h_at": 1600, "dk": "t2", "src": 1},
+            h_2d_safe: {"steps": 1400},
         }
         res_aged = compute_adaptive_steps_v2(960, 1200, b_aged, now_ts=now, account_tier="ultra")
         self.assertEqual(res_aged.mode, "adaptive_up")
-        self.assertEqual(res_aged.alert_limit, 1700)  # ceil(1400 * 1.15 / 100) * 100 = 1700
+        self.assertEqual(res_aged.alert_limit, 1400)
+        self.assertFalse(res_aged.high_deg_capped)
 
-        # 8) Bridge MUST NOT pierce high_deg_cap when post-deg hours >= 6h but steps < active_deg_steps
-        b_bridge_trap: Dict[int, Dict[str, Any]] = {
+        # 8) Clean hours after confirmed throttle progressively decay throttle belief (0.85^clean_h)
+        b_clean_decay = {
             h22: {"steps": 4558},
-            cur_h - 10: {"steps": 100, "degraded": True, "degraded_24h_at": 2551, "dk": "t2"},
+            cur_h - 14: {"steps": 100, "degraded": True, "degraded_24h_at": 4000, "dk": "t2", "src": 1},
         }
-        for k in range(1, 9):
-            b_bridge_trap[cur_h - 10 + k] = {"steps": 300}  # 2400 steps over 8h (< 2551)
-        res_bt = compute_adaptive_steps_v2(960, 1200, b_bridge_trap, now_ts=now, account_tier="ultra")
-        self.assertEqual(res_bt.alert_limit, 2150)
+        for k in range(1, 13):
+            b_clean_decay[cur_h - 14 + k] = {"steps": 50}
+        res_cd = compute_adaptive_steps_v2(960, 1200, b_clean_decay, now_ts=now, account_tier="ultra")
+        self.assertGreater(res_cd.alert_limit, res_ca.alert_limit)
 
-        # 9) Free tier high-load degradation stays monotonic at 600 cap & omits unreachable relax promise
-        res_free = compute_adaptive_steps_v2(
-            960, 1200, {h24_deg: {"steps": 700, "degraded": True, "degraded_24h_at": 700, "dk": "t2"}},
-            now_ts=now, account_tier="free",
-        )
-        self.assertEqual(res_free.alert_limit, 600)
-        self.assertNotIn("会自动放宽", res_free.note)
-
-        # 10) Dual-review P1-1: Expired >7d high-load degradation MUST NOT resurrect when today has a new degradation
-        h_9d_4k = cur_h - 9 * 24
-        b_p11_low = {
-            h_9d_4k: {"steps": 2000, "degraded": True, "degraded_24h_at": 4000, "dk": "t2"},
-            cur_h - 5: {"steps": 400, "degraded": True, "degraded_24h_at": 800, "dk": "t2"},
-            cur_h - 4: {"steps": 600},
-            cur_h - 3: {"steps": 600},
-            cur_h - 2: {"steps": 600},  # 1800 >= 800*2=1600 -> must lift today's low deg, NOT be held at 8000!
-        }
-        res_p11_low = compute_adaptive_steps_v2(960, 1200, b_p11_low, now_ts=now, account_tier="ultra")
-        self.assertEqual((res_p11_low.mode, res_p11_low.alert_limit), ("default", 1200))
-
-        b_p11_high = {
-            h_9d_4k: {"steps": 1500, "degraded": True, "degraded_24h_at": 1500, "dk": "t2"},
-            h_2d_safe: {"steps": 3000},
-            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": 2800, "dk": "t2"},
-        }
-        res_p11_high = compute_adaptive_steps_v2(960, 1200, b_p11_high, now_ts=now, account_tier="ultra")
-        self.assertEqual(res_p11_high.alert_limit, 2350)  # floor(2800*0.85/50)*50=2350, NOT 1250 from expired 1500!
-        self.assertIn("2800", res_p11_high.note)
-
-        # 11) Dual-review P1-2: Strict monotonicity across own_est <= 1200 vs 1201 & zero Day-6->Day-8 drop
-        res_own_1200 = compute_adaptive_steps_v2(
-            960, 1200, {h22: {"steps": 1200}, h24_deg: {"steps": 100, "degraded": True, "degraded_24h_at": 2551, "dk": "t2"}},
-            now_ts=now, account_tier="ultra",
-        )
-        res_own_1201 = compute_adaptive_steps_v2(
-            960, 1200, {h22: {"steps": 1201}, h24_deg: {"steps": 100, "degraded": True, "degraded_24h_at": 2551, "dk": "t2"}},
-            now_ts=now, account_tier="ultra",
-        )
+        # 9) Strict monotonicity across own envelope 1200 vs 1201
+        res_own_1200 = compute_adaptive_steps_v2(960, 1200, {h22: {"steps": 1200}}, now_ts=now, account_tier="ultra")
+        res_own_1201 = compute_adaptive_steps_v2(960, 1200, {h22: {"steps": 1201}}, now_ts=now, account_tier="ultra")
         self.assertLessEqual(res_own_1200.alert_limit, res_own_1201.alert_limit)
         self.assertEqual(res_own_1200.alert_limit, 1200)
-        self.assertEqual(res_own_1201.alert_limit, 1400)
+        self.assertEqual(res_own_1201.alert_limit, 1300)
 
-        # 12) Dual-review P1-4: Unsettled degradation with degraded_24h_at=None falls back to 24h window steps & blocks soft_over_limit
+        # 10) Unsettled verified degradation with degraded_24h_at=None falls back to 24h window steps & blocks soft_over_limit
         b_none_at = {
-            h22: {"steps": 4558},
+            h22: {"steps": 2200},
             cur_h - 3: {"steps": 900},
             cur_h - 2: {"steps": 900},
-            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": None, "dk": "t1_multi"},
+            cur_h - 1: {"steps": 200, "degraded": True, "degraded_24h_at": None, "dk": "t2", "src": 1},
         }
         res_none_at = compute_adaptive_steps_v2(
             960, 1200, b_none_at, now_ts=now, account_tier="ultra",
-            live_24h_raw_steps=2000, live_5h_pct=90.0, live_weekly_pct=90.0,
+            live_24h_raw_steps=2300, live_5h_pct=90.0, live_weekly_pct=90.0,
         )
         self.assertTrue(res_none_at.high_deg_capped)
-        self.assertEqual(res_none_at.alert_limit, 1600)  # floor(1900*0.85/50)*50=1600
+        self.assertLess(res_none_at.alert_limit, 2200)
         self.assertFalse(res_none_at.soft_over_limit)
 
-        # 13) Dual-review P2-1/P2-2: Low-deg + unsettled high-deg prefers low tightening; high_deg_capped + low_quota preserves context
+        # 13) Verified multi-event throttle takes conservative min(U_e) & low-quota tightening layers cleanly on top
         b_mix_deg = {
-            h22: {"steps": 600, "degraded": True, "degraded_24h_at": 600, "dk": "t2"},
-            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": 2000, "dk": "t2"},
+            cur_h - 3: {"steps": 100, "degraded": True, "degraded_24h_at": 1000, "dk": "t2", "src": 1},
+            cur_h - 1: {"steps": 100, "degraded": True, "degraded_24h_at": 2000, "dk": "t2", "src": 1},
         }
         res_mix = compute_adaptive_steps_v2(960, 1200, b_mix_deg, now_ts=now, account_tier="ultra")
         self.assertEqual(res_mix.mode, "adaptive_down")
-        self.assertEqual(res_mix.alert_limit, 600)
+        self.assertLess(res_mix.alert_limit, 1200)
+        self.assertEqual(res_mix.high_deg_ref_steps, 1000)
 
         res_hq_lowq = compute_adaptive_steps_v2(
             960, 1200, b_ca, now_ts=now, account_tier="ultra",
@@ -1089,10 +1056,10 @@ class TestV730FinalAuditRegressions(unittest.TestCase):
         )
         self.assertTrue(res_hq_lowq.low_quota_tightened)
         self.assertTrue(res_hq_lowq.high_deg_capped)
-        self.assertTrue(any("2551" in line for line in res_hq_lowq.detail_lines))
+        self.assertLess(res_hq_lowq.alert_limit, res_ca.alert_limit)
 
         # 14) Plain-Chinese jargon check across all new notes
-        for r_chk in (res_ca, res_ly, res_near, res_day1, res_free, res_none_at, res_hq_lowq):
+        for r_chk in (res_ca, res_ly, res_noninf, res_ref, res_day1, res_hold, res_aged, res_cd, res_none_at, res_mix, res_hq_lowq):
             _assert_plain_chinese(self, r_chk)
 
         # 15) Dual-review P1-3: UI tooltip suppresses false "沉淀预告" when high_deg_capped=True

@@ -1,0 +1,235 @@
+{
+  "version": 1,
+  "description": "Shared golden vectors for compute_robust_avg_tps (mode=recent) and compute_scope_avg_tps (mode=scope). Samples are chronological, one entry per step. Rust (formatting.rs) and Python (core/monitor/formatting.py) must both pass with tolerance 1e-6.",
+  "cases": [
+    {
+      "name": "empty",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [],
+      "expect": {"value": null, "samples": 0, "regime_shift": false, "weak": false, "spread_pct": null}
+    },
+    {
+      "name": "tiny_tool_steps_only",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 66.0, "streaming_sec": 0.3, "output_tokens": 20},
+        {"tps": 66.0, "streaming_sec": 0.3, "output_tokens": 20},
+        {"tps": 66.0, "streaming_sec": 0.3, "output_tokens": 20}
+      ],
+      "expect": {"value": null, "samples": 0, "regime_shift": false, "weak": false, "spread_pct": null}
+    },
+    {
+      "name": "weak_only_fallback",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 100.0, "streaming_sec": 0.8, "output_tokens": 80},
+        {"tps": 100.0, "streaming_sec": 0.8, "output_tokens": 80},
+        {"tps": 100.0, "streaming_sec": 0.8, "output_tokens": 80}
+      ],
+      "expect": {"value": 100.0, "samples": 3, "regime_shift": false, "weak": true, "spread_pct": 0.0}
+    },
+    {
+      "name": "steady_uniform_trimmed",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000}
+      ],
+      "expect": {"value": 300.0, "samples": 8, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "burst_tool_chunk_filtered",
+      "mode": "recent",
+      "family_max_tps": 650.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 500.0, "streaming_sec": 1.2, "output_tokens": 600},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000}
+      ],
+      "expect": {"value": 300.0, "samples": 7, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "sustained_drop_regime_shift",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500}
+      ],
+      "expect": {"value": 150.0, "samples": 3, "regime_shift": true, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "sustained_rise_regime_shift",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000}
+      ],
+      "expect": {"value": 300.0, "samples": 3, "regime_shift": true, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "single_slow_step_trimmed",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500}
+      ],
+      "expect": {"value": 300.0, "samples": 8, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "long_step_weight_capped",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 200.0, "streaming_sec": 60.0, "output_tokens": 12000},
+        {"tps": 300.0, "streaming_sec": 5.0, "output_tokens": 1500},
+        {"tps": 300.0, "streaming_sec": 5.0, "output_tokens": 1500},
+        {"tps": 300.0, "streaming_sec": 5.0, "output_tokens": 1500},
+        {"tps": 300.0, "streaming_sec": 5.0, "output_tokens": 1500}
+      ],
+      "expect": {"value": 257.142857142857, "samples": 5, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "lookback_extension_when_window_sparse",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 250.0, "streaming_sec": 8.0, "output_tokens": 2000},
+        {"tps": 250.0, "streaming_sec": 8.0, "output_tokens": 2000},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40}
+      ],
+      "expect": {"value": 250.0, "samples": 2, "regime_shift": false, "weak": false, "spread_pct": null}
+    },
+    {
+      "name": "recent_window_preferred_over_older_samples",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 400.0, "streaming_sec": 10.0, "output_tokens": 4000},
+        {"tps": 400.0, "streaming_sec": 10.0, "output_tokens": 4000},
+        {"tps": 400.0, "streaming_sec": 10.0, "output_tokens": 4000},
+        {"tps": 400.0, "streaming_sec": 10.0, "output_tokens": 4000},
+        {"tps": 400.0, "streaming_sec": 10.0, "output_tokens": 4000},
+        {"tps": 200.0, "streaming_sec": 10.0, "output_tokens": 2000},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": 200.0, "streaming_sec": 10.0, "output_tokens": 2000},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": 200.0, "streaming_sec": 10.0, "output_tokens": 2000},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40},
+        {"tps": null, "streaming_sec": 0.3, "output_tokens": 40}
+      ],
+      "expect": {"value": 200.0, "samples": 3, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "family_ceiling_rejected",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 700.0, "streaming_sec": 5.0, "output_tokens": 3500},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000}
+      ],
+      "expect": {"value": 300.0, "samples": 3, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "short_stall_dropped",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 80.0, "streaming_sec": 1.5, "output_tokens": 120}
+      ],
+      "expect": {"value": 300.0, "samples": 4, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    },
+    {
+      "name": "spread_three_samples",
+      "mode": "recent",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 280.0, "streaming_sec": 10.0, "output_tokens": 2800},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 320.0, "streaming_sec": 10.0, "output_tokens": 3200}
+      ],
+      "expect": {"value": 300.0, "samples": 3, "regime_shift": false, "weak": false, "spread_pct": 6.666666666666667}
+    },
+    {
+      "name": "scope_mode_never_truncates_regime",
+      "mode": "scope",
+      "family_max_tps": 420.0,
+      "samples": [
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 300.0, "streaming_sec": 10.0, "output_tokens": 3000},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500},
+        {"tps": 150.0, "streaming_sec": 10.0, "output_tokens": 1500}
+      ],
+      "expect": {"value": 262.5, "samples": 8, "regime_shift": false, "weak": false, "spread_pct": 0.0}
+    }
+  ]
+}

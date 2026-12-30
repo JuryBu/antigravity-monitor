@@ -123,12 +123,16 @@ _MIN_TPS_STREAMING_SEC: float = 0.50
 # Physical decode-speed ceilings (tok/s) per model family to drop bursty whole-tool-call chunks
 # whose generation time was absorbed into TTFT while streaming_duration only timed final packet recv.
 _MAX_PLAUSIBLE_TPS_CARBON: float = 320.0
+_MAX_PLAUSIBLE_TPS_HELIUM: float = 550.0  # 1:1 aligned with core/monitor/constants.py:HELIUM_MAX_PLAUSIBLE_TPS
 _MAX_PLAUSIBLE_TPS_LIGHT: float = 650.0
 _MAX_PLAUSIBLE_TPS_DEFAULT: float = 420.0
 
 
 _LIGHT_MODEL_RE = re.compile(
     r"(?:hydrogen|flash|(?<![a-z0-9])m(?:528|525|530|526|527|318|319|320)(?![a-z0-9]))"
+)
+_HELIUM_MODEL_RE = re.compile(
+    r"(?:helium|(?<![a-z0-9])m(?:556|557|558|559)(?![a-z0-9]))"
 )
 _CARBON_MODEL_RE = re.compile(
     r"(?:carbon|(?<![a-z0-9])m(?:427|437|438|667)(?![a-z0-9]))"
@@ -141,6 +145,8 @@ def _max_plausible_tps_for_model(model_label: str) -> float:
         return _MAX_PLAUSIBLE_TPS_DEFAULT
     if _LIGHT_MODEL_RE.search(low):
         return _MAX_PLAUSIBLE_TPS_LIGHT
+    if _HELIUM_MODEL_RE.search(low):
+        return _MAX_PLAUSIBLE_TPS_HELIUM
     if _CARBON_MODEL_RE.search(low):
         return _MAX_PLAUSIBLE_TPS_CARBON
     return _MAX_PLAUSIBLE_TPS_DEFAULT

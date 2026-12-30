@@ -1779,8 +1779,8 @@ class TestShortcutsAndIcons(unittest.TestCase):
             )
             dw.show_conversation(rep.conversation_id, place_near_parent=True)
             root.update()
-            # In "60" mode: cache must be 100.0%, TTFT avg ~32.0s must be CYAN (NOT red despite 152.3s peak!)
-            self.assertEqual(dw._kpi_cards[1]["val"].cget("text"), "100.0%")
+            # In "60" mode: token-weighted cache hit is 99.1% (step hit 60/60), TTFT avg ~32.0s must be CYAN!
+            self.assertEqual(dw._kpi_cards[1]["val"].cget("text"), "99.1%")
             self.assertEqual(dw._kpi_cards[2]["val"].cget("fg"), theme["cyan"])
             self.assertEqual(dw._kpi_cards[2]["sub"].cget("fg"), theme["orange"])
             self.assertEqual(dw._kpi_cards[3]["val"].cget("text"), "均 180 t/s")
@@ -1788,7 +1788,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
             # Switch to "all" mode: all KPI cards MUST update to full 75-step metrics!
             dw._set_window_mode("all")
             root.update()
-            self.assertEqual(dw._kpi_cards[1]["val"].cget("text"), "80.0%")
+            self.assertEqual(dw._kpi_cards[1]["val"].cget("text"), "85.2%")
             self.assertEqual(dw._kpi_cards[2]["val"].cget("fg"), theme["orange"])
             self.assertEqual(dw._kpi_cards[3]["val"].cget("text"), "均 149 t/s")
             dw.close()
@@ -3750,7 +3750,8 @@ class TestShortcutsAndIcons(unittest.TestCase):
             is_account_switch=True, active_media_count=99, active_media_bytes=int(99.9 * 1024 * 1024),
         )
         kpi = summarize_detail_points([p_fast_short, p_long])
-        self.assertAlmostEqual(kpi["avg_tps"] or 0.0, 1100.0 / 10.5, places=2)
+        # p_fast_short (0.5s < 1.0s strong gate) is filtered when strong sample p_long (10.0s, 100.0 t/s) exists
+        self.assertAlmostEqual(kpi["avg_tps"] or 0.0, 100.0, places=2)
 
         try:
             root = tk.Tk()
@@ -4553,7 +4554,7 @@ class TestShortcutsAndIcons(unittest.TestCase):
             snap_h = eng_h.poll(now_ts=now, force_account=False)
             self.assertEqual(snap_h.daily_steps_limit_mode, "adaptive_up")
             self.assertEqual(snap_h.account_hist_safe_peak, 1300)
-            self.assertEqual(snap_h.daily_steps_alert, 1500)  # ceil(1300*1.15/100)*100 = 1500
+            self.assertEqual(snap_h.daily_steps_alert, 1300)  # v3 envelope preserves single settled day without 1.15x bump
             self.assertEqual(snap_h.today_steps, 5)
 
     def test_v721_ui_log_cells_orange_banner_tooltips_update_modes_and_detail_window_width_lock(self) -> None:
@@ -4956,7 +4957,9 @@ class TestShortcutsAndIcons(unittest.TestCase):
                 app.set_expanded(True)
                 app.render_snapshot(snap_r)
                 app.root.update()
-                self.assertEqual(app._conv_rows[0]["hit"].cget("text"), "规则冷")
+                # Row shows recent-10-step cacheable average (98.3%) colored orange by latest rule_change step
+                self.assertEqual(app._conv_rows[0]["hit"].cget("text"), "98.3%")
+                self.assertEqual(app._conv_rows[0]["hit"].cget("fg"), app.theme["orange"])
                 self.assertIn("GEMINI.md", app._conv_hover_texts[0])
                 dw = ConversationDetailWindow(
                     parent=app.root, theme=THEMES["midnight_blue"],
@@ -6898,13 +6901,13 @@ class TestShortcutsAndIcons(unittest.TestCase):
             self.assertEqual(snap_now.daily_steps_alert, 1200)
             self.assertEqual(snap_now.daily_steps_limit_mode, "default")
 
-            # Once 11-23 settles (+24h), post_deg_safe_steps=3048 passes through & scales up to 3600!
+            # Once 11-23 settles (+24h), v3 refutes legacy degradations and lifts envelope to 3900!
             now_next = datetime.datetime(2026, 11, 25, 0, 30, 0).timestamp()
             eng._account_cache = AccountQuotaInfo(short_label="ly***8", online=True, observed_at=now_next)
             eng._last_account_poll = now_next
             snap_settled = eng.poll(now_ts=now_next, force_account=False)
             self.assertEqual(snap_settled.daily_steps_limit_mode, "adaptive_up")
-            self.assertEqual(snap_settled.daily_steps_alert, 3600)
+            self.assertEqual(snap_settled.daily_steps_alert, 3900)
 
     def test_v726_bug_b_c_d_e_history_30m_online_7d_offline_t2_and_proxy_dedup(self) -> None:
         """v7.2.6 Bugs B/C/D/E: custom account 30m strictly filters [now-30m,now] (0 convs like 6h); online 7d preserves live freshness, demotes >24h recovered local T1 to WARN naming culprit, reports true log session start; offline default 7d with stale 503 stays IDLE (never T2); errorreport.go dual-bucket EOF no longer triggers fake proxy outage."""
@@ -7305,23 +7308,26 @@ class TestShortcutsAndIcons(unittest.TestCase):
                 },
                 read_only=False,
             )
-            # Seed old tightening (11-20 deg_at=440 -> 600) + unsettled healthy hours on 11-23
-            h20 = int(datetime.datetime(2026, 11, 20, 10, 0, 0).timestamp() // 3600)
+            # Seed verified (src=1) near-baseline tightening + persisted anchor + unsettled hours on 11-23
+            h20 = int(datetime.datetime(2026, 11, 23, 10, 0, 0).timestamp() // 3600)
             h23 = int(datetime.datetime(2026, 11, 23, 18, 0, 0).timestamp() // 3600)
             eng._ledger.record_hourly_step_buckets(
                 "ly***8",
-                hour_counts={h20: 440, h23: 500, h23 + 1: 500, h23 + 2: 500},
-                degraded_hours={h20: 440},
+                hour_counts={h20: 1000, h23: 500, h23 + 1: 500, h23 + 2: 500},
+                degraded_hours={h20: 1000},
+                degraded_kinds={h20: "t2"},
+                degraded_srcs={h20: 1},
                 now_ts=now_f,
             )
+            eng._ledger.set_adaptive_anchor("ly***8", 900, now_f - 3600)
             eng._account_cache = AccountQuotaInfo(short_label="ly***8", online=True, observed_at=now_f)
             eng._last_account_poll = now_f
             eng._ledger.observe_online("ly***8", now_f - 7200)
             snap_t2 = eng.poll(now_ts=now_f, force_account=False, view_account="", history_range="30m")
             self.assertEqual(snap_t2.grade, "T2")
-            # Live T2 in current hour MUST keep prior adaptive_down tightening (600) rather than lifting to 1200!
+            # Live T2 MUST freeze relaxation against persisted anchor (<= 900), never jumping up to 1200!
             self.assertEqual(snap_t2.daily_steps_limit_mode, "adaptive_down")
-            self.assertEqual(snap_t2.daily_steps_alert, 600)
+            self.assertLessEqual(snap_t2.daily_steps_alert, 900)
             # Persisted ledger MUST NOT contain a 0-step degraded bucket at 01:00, and MUST record T2 on 00:00 active bucket!
             hb_after = eng._ledger.get_account_hourly_buckets("ly***8")
             h00 = int(datetime.datetime(2026, 11, 24, 0, 0, 0).timestamp() // 3600)

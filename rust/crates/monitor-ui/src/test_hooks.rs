@@ -446,7 +446,7 @@ pub fn run_self_test_suite(
     settings_view.release_resources();
     slots_view.release_resources();
     panel_view.release_resources(&mut state.wallpaper_mgr);
-    state.detail_reports.clear();
+    state.clear_detail_reports();
     engine.clear_expanded_caches();
 
     // 7. 3-round expand/wallpaper/collapse memory reclamation check

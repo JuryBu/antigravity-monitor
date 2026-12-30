@@ -1,6 +1,7 @@
 # Local runtime config, secrets & private state
 config.json
 account_ledger.json
+fresh_stats_v1.json
 logs/
 .env
 *.local.*

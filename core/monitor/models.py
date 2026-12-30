@@ -196,6 +196,16 @@ class ConversationSummary:
     effective_slow_ttft_th: float = 45.0
     freshness_window_sec: int = 210
     freshness_zone: str = ""  # "" | "invalid" | "rescue" | "warn" | "safe" | "expired"
+    hit_avg10: Optional[float] = None          # Token-weighted cacheable hit ratio over recent 10 steps (0..100)
+    hit_avg10_n: int = 0
+    tps_avg10_n: int = 0
+    tps_spread_pct: Optional[float] = None
+    tps_regime_shift: bool = False
+    last_user_input_ts: float = 0.0
+    freshness_rescue_sec: int = 90            # Dynamic T_exp - T_safe
+    freshness_expire_sec: int = 0             # Dynamic T_exp (seconds since last cache write)
+    freshness_hit_prob_pct: Optional[int] = None
+    freshness_basis: str = ""                 # "" | "measured" | "prior"
     _scoped_steps_all: List[StepRecord] = field(default_factory=list, repr=False, compare=False)
     _scoped_gens_all: List[Optional[Any]] = field(default_factory=list, repr=False, compare=False)
 
@@ -269,9 +279,12 @@ class LogEvent:
     is_heavy_media_timeout: bool = False
     is_proxy_outage_timeout: bool = False
     is_verify_challenge_403: bool = False
+    is_verified_inference_503: bool = False
+    is_stage1_bound: bool = False
     media_count: int = 0
     media_bytes: int = 0
     culprit_cid: str = ""
+    timeout_kind: str = "inference_server"  # inference_server | heavy_media | proxy_outage | network_disconnect | non_inference | unverified_source
 
 
 @dataclass(frozen=True, **_DATACLASS_SLOTS)
@@ -299,6 +312,8 @@ class ModelPerfStats:
     main_media_exempt_post_steps: int = 0
     main_unexempt_ttft_steps_after_last_t2: int = 0
     main_large_ctx_calibrated: bool = False
+    model_key: str = ""
+    main_fast_healthy_post_steps: int = 0
 
 
 @dataclass
@@ -470,3 +485,19 @@ class MonitorSnapshot:
     steps_high_deg_capped: bool = False
     steps_high_deg_ref_steps: int = 0
     account_tier_norm: str = ""
+    primary_conversation_id: str = ""
+    primary_hit_avg10: Optional[float] = None
+    primary_hit_avg10_n: int = 0
+    primary_tps_avg10_n: int = 0
+    primary_tps_spread_pct: Optional[float] = None
+    primary_tps_regime_shift: bool = False
+    min_freshness_rescue_sec: int = 90
+    min_freshness_expire_sec: int = 0
+    min_freshness_hit_prob_pct: Optional[int] = None
+    min_freshness_basis: str = ""
+    steps_capacity_envelope: int = 0
+    steps_adaptive_basis: str = "default"
+    steps_throttle_belief_pct: int = 0
+    steps_ignored_deg_events: int = 0
+    steps_refuted_deg_events: int = 0
+    steps_rate_limited_hold: bool = False

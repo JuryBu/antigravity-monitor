@@ -483,7 +483,7 @@ impl SettingsWindowView {
         place_edit(self.edits[2], pad + dpi.px(470), r1y, dpi.px(106), dpi.px(22));
 
         let r2y = y + dpi.px(68);
-        self.canvas.draw_text_single(pad + dpi.px(12), r2y, dpi.px(146), dpi.px(22), "慢速 TPS 线(tok/s):", f_small, t.text_secondary, false);
+        self.canvas.draw_text_single(pad + dpi.px(12), r2y, dpi.px(146), dpi.px(22), "慢速均速线(t/s):", f_small, t.text_secondary, false);
         place_edit(self.edits[3], pad + dpi.px(162), r2y, dpi.px(96), dpi.px(22));
         self.canvas.draw_text_single(pad + dpi.px(292), r2y, dpi.px(170), dpi.px(22), "慢速 TTFT 线(秒):", f_small, t.text_secondary, true);
         place_edit(self.edits[4], pad + dpi.px(470), r2y, dpi.px(106), dpi.px(22));

@@ -155,9 +155,12 @@ class TestV730CacheCorrections(unittest.TestCase):
         k1 = normalize_model_compare_key("MODEL_PLACEHOLDER_M535")
         k2 = normalize_model_compare_key("Gemini 4 Neon (XHigh)")
         k3 = normalize_model_compare_key("gemini-4-neon-xhigh")
-        self.assertEqual(k1, "gemini-4-neon-xhigh")
+        self.assertEqual(k1, "gemini-neon-xhigh")
         self.assertEqual(k1, k2)
         self.assertEqual(k2, k3)
+        self.assertEqual(format_model_name("MODEL_PLACEHOLDER_M559"), "Helium XHigh")
+        self.assertEqual(format_model_name("gemini-helium-medium"), "Helium Med")
+        self.assertEqual(format_model_name("MODEL_PLACEHOLDER_M537"), "Orch Neon")
         self.assertEqual(
             normalize_model_compare_key("gemini-4-hydrogen-tiered-xhigh"),
             normalize_model_compare_key("Gemini 4 Hydrogen (XHigh)"),
@@ -1739,15 +1742,16 @@ class TestV730AdaptiveStepsAndJsonIntegration(unittest.TestCase):
         g_unlab_hydro = replace(_make_gen(11, 100000, 99000, 500, streaming_sec=1.0, model_label=""), tps=None)
         self.assertAlmostEqual(resolve_gen_clean_tps(g_unlab_hydro, "Gemini 4 Hydrogen (XHigh)") or 0.0, 500.0, places=2)
 
-        # 2) Same-family wavg5 smoothing resists burst outliers & all 5 cross-family edge cases
+        # 2) Same-family robust avg10 smoothing resists sub-1s burst outliers & all 5 cross-family edge cases
         g_neon_1 = _make_gen(1, 100000, 99000, 600, streaming_sec=4.0, tps=150.0, model_label="Gemini 4 Neon (XHigh)")
         g_neon_2 = _make_gen(2, 101000, 100000, 210, streaming_sec=0.6, tps=350.0, model_label="Gemini 4 Neon (XHigh)")
         g_neon_burst = replace(
             _make_gen(3, 102000, 101000, 710, streaming_sec=0.787, model_label="Gemini 4 Neon (XHigh)"),
             tps=None,
         )
+        # g_neon_2 (0.6s < 1.0s strong gate) is filtered out when strong sample g_neon_1 (4.0s, 150.0) exists!
         smoothed = AntigravityMonitorEngine._compute_smoothed_conv_tps([g_neon_1, g_neon_2, g_neon_burst])
-        self.assertAlmostEqual(smoothed or 0.0, 810.0 / 4.6, places=2)
+        self.assertAlmostEqual(smoothed or 0.0, 150.0, places=2)
 
         g_hydro = _make_gen(1, 100000, 99000, 1000, streaming_sec=4.0, tps=250.0, model_label="Gemini 4 Hydrogen (XHigh)")
         g_carb_ok = _make_gen(2, 101000, 100000, 950, streaming_sec=10.0, tps=95.0, model_label="Gemini 4 Carbon (High)")

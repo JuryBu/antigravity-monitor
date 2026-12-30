@@ -4,16 +4,15 @@
 
 use crate::app_state::{SharedUiState, UiAction};
 use crate::canvas::{DibCanvas, DpiScale, FontCache, HitRect};
+use crate::focus::resolve_focus;
 use crate::themes::{compute_steps_color, Rgb, ThemePalette};
 use crate::tooltip_text::{
     build_account_tooltip, build_cache_tooltip, build_freshness_tooltip, build_slots_tooltip,
     build_speed_tooltip, build_status_tooltip, build_steps_tooltip, TipLines,
 };
 use crate::topmost::get_virtual_screen_bounds;
-use monitor_core::constants::{cold_short_badge, history_range_labels};
-use monitor_core::formatting::{
-    format_freshness_status, is_severe_freshness_invalid, resolve_cache_visual_tier,
-};
+use monitor_core::constants::history_range_labels;
+use monitor_core::formatting::FRESHNESS_BAR_PREFIX;
 use monitor_core::models::MonitorSnapshot;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -151,11 +150,12 @@ impl CapsuleBarView {
     pub fn build_tooltip_for(&self, kind: CapsuleHitKind, state: &SharedUiState) -> Option<TipLines> {
         let snap = state.snapshot.as_ref()?;
         let t = &state.theme;
+        let pinned = state.pinned_conv_id.as_deref();
         match kind {
             CapsuleHitKind::Status => Some(build_status_tooltip(snap, t)),
-            CapsuleHitKind::Cache => Some(build_cache_tooltip(snap, t)),
-            CapsuleHitKind::Tps => Some(build_speed_tooltip(snap, t)),
-            CapsuleHitKind::Freshness => Some(build_freshness_tooltip(snap, t)),
+            CapsuleHitKind::Cache => Some(build_cache_tooltip(snap, pinned, t)),
+            CapsuleHitKind::Tps => Some(build_speed_tooltip(snap, pinned, t)),
+            CapsuleHitKind::Freshness => Some(build_freshness_tooltip(snap, pinned, t)),
             CapsuleHitKind::Account => Some(build_account_tooltip(snap, t)),
             CapsuleHitKind::Steps => Some(build_steps_tooltip(snap, t)),
             CapsuleHitKind::Slots => Some(build_slots_tooltip(snap, t)),
@@ -205,62 +205,11 @@ impl CapsuleBarView {
             prefix_label: None,
         });
 
-        // Resolve pinned conversation focus
-        let pinned = state.pinned_conv_id.as_deref().and_then(|pid| {
-            snap.active_conversations
-                .iter()
-                .find(|c| c.conversation_id == pid)
-        });
+        // Single focus source shared with the speed card and tooltips.
+        let focus = resolve_focus(snap, state.pinned_conv_id.as_deref());
 
-        // 2. Cache segment (always shown)
-        let disp_hit = pinned.map(|c| c.latest_hit_rate).or(snap.primary_hit_rate);
-        let (hit_txt, hit_col) = if let Some(hv) = disp_hit {
-            let (cls, reason, is_cmp, is_rev) = if let Some(c) = pinned {
-                let last = c.recent_steps.last();
-                (
-                    last.map(|s| s.classification.as_str()).unwrap_or(""),
-                    if !c.latest_cache_reason.is_empty() {
-                        c.latest_cache_reason.as_str()
-                    } else {
-                        last.map(|s| s.reason.as_str()).unwrap_or("")
-                    },
-                    last.map(|s| s.is_compact).unwrap_or(false),
-                    last.map(|s| s.is_revert).unwrap_or(false),
-                )
-            } else {
-                (
-                    snap.primary_hit_classification.as_str(),
-                    snap.primary_hit_reason.as_str(),
-                    snap.primary_hit_is_compact,
-                    snap.primary_hit_is_revert,
-                )
-            };
-            let eff_rev = is_rev || reason == "revert_reset";
-            let eff_cmp = (is_cmp || reason == "compact_reset") && !eff_rev;
-            let tier = resolve_cache_visual_tier(cls, reason, eff_cmp, eff_rev);
-            let col = match tier {
-                "red" => t.red,
-                "purple" => t.purple,
-                "orange" => t.orange,
-                _ => t.green,
-            };
-            let txt = if tier == "purple" {
-                if hv < 0.05 {
-                    cold_short_badge(reason).unwrap_or("压缩冷").to_string()
-                } else {
-                    format!("压缩{hv:.0}%")
-                }
-            } else if tier == "orange" && hv < 0.05 {
-                cold_short_badge(reason)
-                    .unwrap_or(if eff_rev { "回溯冷" } else { "冷启" })
-                    .to_string()
-            } else {
-                format!("{hv:.1}%")
-            };
-            (txt, col)
-        } else {
-            ("—".to_string(), t.text_secondary)
-        };
+        // 2. Cache segment (always shown): 10-step average, color = latest step tier
+        let (hit_txt, hit_col) = focus.cache_text_and_color(t);
         segs.push(BarSegment {
             kind: CapsuleHitKind::Cache,
             text: hit_txt,
@@ -270,19 +219,9 @@ impl CapsuleBarView {
             prefix_label: Some("缓存 "),
         });
 
-        // 3. TPS segment (optional)
+        // 3. Speed segment (optional): robust 10-step average
         if cfg.bar_show_tps {
-            let disp_tps = pinned.and_then(|c| c.tps).or(snap.primary_tps);
-            let disp_speed = pinned
-                .map(|c| c.speed_status.as_str())
-                .unwrap_or(snap.primary_speed_status.as_str());
-            let (txt, col) = match disp_tps {
-                Some(v) => (
-                    format!("{v:.0} t/s"),
-                    if disp_speed == "slow" { t.orange } else { t.cyan },
-                ),
-                None => ("— t/s".to_string(), t.text_muted),
-            };
+            let (txt, col) = focus.speed_text_and_color(t);
             segs.push(BarSegment {
                 kind: CapsuleHitKind::Tps,
                 text: txt,
@@ -293,46 +232,26 @@ impl CapsuleBarView {
             });
         }
 
-        // 4. Freshness segment (optional)
+        // 4. Freshness segment (optional): grey fixed prefix keeps the bar width stable
         if cfg.bar_show_freshness {
-            let (f_sec, f_inv, f_consec) = if let Some(c) = pinned {
-                if c.freshness_remaining_sec.is_some() || !c.freshness_invalid_reason.is_empty() {
-                    (
-                        c.freshness_remaining_sec,
-                        c.freshness_invalid_reason.as_str(),
-                        c.consec_miss,
-                    )
-                } else {
-                    (
-                        snap.min_freshness_sec,
-                        snap.min_freshness_invalid_reason.as_str(),
-                        snap.large_freshness_list.first().map(|x| x.consec_miss).unwrap_or(0),
-                    )
-                }
-            } else {
-                (
-                    snap.min_freshness_sec,
-                    snap.min_freshness_invalid_reason.as_str(),
-                    snap.large_freshness_list.first().map(|x| x.consec_miss).unwrap_or(0),
-                )
-            };
             let nonlive = snap.is_custom_account_view
                 || snap.grade == "IDLE"
                 || (snap.history_range != "30m" && !snap.account.online);
-            let (txt, col) = if !f_inv.is_empty() {
-                let severe = is_severe_freshness_invalid(f_inv, f_consec);
-                ("保鲜 失效".to_string(), if severe { t.red } else { t.orange })
-            } else if f_sec.is_none() && nonlive {
-                ("保鲜 —".to_string(), t.text_secondary)
+            let (txt, col) = if focus.fresh_conv.is_none()
+                && focus.freshness_remaining_sec.is_none()
+                && focus.freshness_invalid_reason.is_empty()
+                && nonlive
+            {
+                ("—".to_string(), t.text_secondary)
             } else {
-                let (short, ck) = format_freshness_status(f_sec, "", 90, true);
+                let (v, ck) = focus.freshness_bar();
                 let c = match ck {
                     "green" => t.green,
                     "orange" => t.orange,
                     "red" => t.red,
                     _ => t.text_secondary,
                 };
-                (format!("保鲜 {short}"), c)
+                (v, c)
             };
             segs.push(BarSegment {
                 kind: CapsuleHitKind::Freshness,
@@ -340,7 +259,7 @@ impl CapsuleBarView {
                 color: col,
                 bold: false,
                 mono: false,
-                prefix_label: None,
+                prefix_label: Some(FRESHNESS_BAR_PREFIX),
             });
         }
 
@@ -476,6 +395,53 @@ impl CapsuleBarView {
         }
 
         (dot_col, segs)
+    }
+
+    /// Measure required natural `(width, height)` without repainting the DIBSection.
+    pub fn measure_width(&mut self, dpi: DpiScale, state: &SharedUiState) -> (i32, i32) {
+        let h = dpi.px(32);
+        let pad_l = dpi.px(10);
+        let pad_r = dpi.px(8);
+        let dot_r = (dpi.px(4) as f32).max(3.5);
+        let dot_gap = dpi.px(7);
+        let sep_pad = dpi.px(8);
+        let btn_w = dpi.px(22);
+        let btn_gap = dpi.px(4);
+
+        self.canvas.ensure_size(self.last_width.max(dpi.px(320)), h);
+        let (_dot_col, segs) = self.collect_segments(state);
+
+        let f_ui_b = self.fonts.get(dpi, false, 92, true);
+        let f_ui = self.fonts.get(dpi, false, 90, false);
+        let f_mono_b = self.fonts.get(dpi, true, 92, true);
+        let f_mono = self.fonts.get(dpi, true, 90, false);
+
+        let mut content_w = pad_l + (dot_r * 2.0).ceil() as i32 + dot_gap;
+        for (idx, seg) in segs.iter().enumerate() {
+            if idx >= 2 {
+                content_w += sep_pad * 2 + 1;
+            } else if idx == 1 {
+                content_w += dpi.px(10);
+            }
+            let pref_w = seg
+                .prefix_label
+                .map(|p| self.canvas.measure_text(p, f_ui).0)
+                .unwrap_or(0);
+            let font = match (seg.mono, seg.bold) {
+                (true, true) => f_mono_b,
+                (true, false) => f_mono,
+                (false, true) => f_ui_b,
+                (false, false) => f_ui,
+            };
+            content_w += pref_w + self.canvas.measure_text(&seg.text, font).0;
+        }
+        let natural_w = (content_w + dpi.px(10) + btn_w * 2 + btn_gap + pad_r).max(dpi.px(220));
+        (natural_w, h)
+    }
+
+    /// Paint the capsule bar once at `max(natural_width, target_width)`.
+    pub fn render_at_width(&mut self, dpi: DpiScale, state: &SharedUiState, target_width: i32) -> (i32, i32) {
+        self.render(dpi, state, target_width)
     }
 
     /// Measure required physical `(width, height)` and paint entire capsule bar into DIBSection.

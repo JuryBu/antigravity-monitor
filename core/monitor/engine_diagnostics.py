@@ -10,6 +10,7 @@ import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.account_ledger import _merge_deg_src
 from core.monitor.constants import T1_CONSEC_MISS_THRESHOLD
 from core.monitor.formatting import (
     _clean_model_hint,
@@ -17,7 +18,10 @@ from core.monitor.formatting import (
     _format_freshness_invalid_reason,
     _is_light_immune_model,
     classify_speed_model_family,
+    compute_cacheable_hit_avg,
     compute_large_ctx_ttft_allowance,
+    compute_robust_avg_tps,
+    compute_scope_avg_tps,
     compute_weighted_avg_tps,
     format_countdown,
     format_media_size,
@@ -52,6 +56,22 @@ from core.slot_manager import (
     SlotInventorySnapshot,
     format_bytes_human,
 )
+
+
+def _zone_with_rescue(remaining_sec: Optional[int], invalid_reason: str, rescue_sec: int) -> str:
+    """Freshness zone honoring a per-conversation dynamic rescue window (same thresholds as _compute_freshness_zone)."""
+    if invalid_reason:
+        return "invalid"
+    if remaining_sec is None:
+        return ""
+    rw = max(1, int(rescue_sec or 0))
+    if remaining_sec > 60:
+        return "safe"
+    if remaining_sec > 0:
+        return "warn"
+    if remaining_sec >= -rw:
+        return "rescue"
+    return "expired"
 
 
 class DiagnosticsAndEvaluationMixin:
@@ -326,7 +346,9 @@ class DiagnosticsAndEvaluationMixin:
         idle_sec = int(self.config["idle_rewarm_sec"])
         min_cache_tok = int(self.config.get("min_cacheable_tokens", 32000))
         enum_sig = (self._model_enum_map_version, tuple(sorted(self._model_enum_map.items())))
-        cache_sig = (t_stamp, len(raw_steps), sw_sig, rule_sig, idle_sec, min_cache_tok, enum_sig)
+        fresh_store = getattr(self, "_freshness_store", None)
+        fresh_sig = int(getattr(fresh_store, "curve_version", 0) or 0) if fresh_store is not None else -1
+        cache_sig = (t_stamp, len(raw_steps), sw_sig, rule_sig, idle_sec, min_cache_tok, enum_sig, fresh_sig)
         cached_slot = self._classified_cache.get(conv_id)
         if cached_slot is not None and cached_slot[0] == cache_sig:
             self._classified_cache.move_to_end(conv_id)
@@ -339,6 +361,7 @@ class DiagnosticsAndEvaluationMixin:
             rule_change_timestamps=rule_ts,
             enum_map=self._model_enum_map,
             use_model_adaptive_idle=True,
+            freshness_store=fresh_store,
         )
         self._classified_cache[conv_id] = (cache_sig, steps)
         self._classified_cache.move_to_end(conv_id)
@@ -384,7 +407,10 @@ class DiagnosticsAndEvaluationMixin:
                 if s.classification == "hit":
                     tail_hits_after_abn += 1
         _sw = DiagnosticsAndEvaluationMixin._step_wasted_cold
+        hit_avg10, hit_avg10_n = compute_cacheable_hit_avg(eval_recent10)
         return {
+            "hit_avg10": hit_avg10,
+            "hit_avg10_n": hit_avg10_n,
             "consec_miss": consec_miss,
             "consec_miss_start_step": consec_start_step,
             "single_miss": consec_miss == 1,
@@ -416,12 +442,18 @@ class DiagnosticsAndEvaluationMixin:
         c.first_abnormal_step_in_recent10 = st["first_abnormal_step_in_recent10"]
         c.tail_consec_hits_after_abnormal = st["tail_consec_hits_after_abnormal"]
         c.last_abnormal_ts = st["last_abnormal_ts"]
+        c.hit_avg10 = st["hit_avg10"]
+        c.hit_avg10_n = int(st["hit_avg10_n"])
         latest_st = c.recent_steps[-1] if c.recent_steps else (c._scoped_steps_all[-1] if c._scoped_steps_all else None)
         if latest_st is not None and latest_st.classification != "abnormal_miss":
             c.freshness_invalid_reason = ""
         elif c.freshness_invalid_reason:
             c.freshness_invalid_reason = _format_freshness_invalid_reason(c.consec_miss, c.latest_cache_reason)
-        c.freshness_zone = _compute_freshness_zone(c.freshness_remaining_sec, c.freshness_invalid_reason)
+        rescue_w = int(getattr(c, "freshness_rescue_sec", 90) or 90)
+        if rescue_w != 90:
+            c.freshness_zone = _zone_with_rescue(c.freshness_remaining_sec, c.freshness_invalid_reason, rescue_w)
+        else:
+            c.freshness_zone = _compute_freshness_zone(c.freshness_remaining_sec, c.freshness_invalid_reason)
 
     @staticmethod
     def _count_steps_in_window(c: ConversationSummary, lo_ts: float, hi_ts: float) -> Tuple[int, int]:
@@ -650,15 +682,35 @@ class DiagnosticsAndEvaluationMixin:
         max_window: int = 5,
         step_models: Optional[List[str]] = None,
     ) -> Optional[float]:
-        """Compute stream-weighted TPS over up to ``max_window`` recent clean steps of the latest model family.
+        """Robust recent-10-step average speed ("平均速度") of the latest model family.
+
+        Delegates to ``_compute_robust_conv_tps_stats`` (``compute_robust_avg_tps``) and falls back to the
+        legacy stream-weighted mean only when no sample passes even the weak 30 tok / 0.5s gate.
+        """
+        stats, fallback = DiagnosticsAndEvaluationMixin._compute_robust_conv_tps_stats(
+            gens, fallback_model=fallback_model, enum_map=enum_map, step_models=step_models
+        )
+        return stats.value if stats.value is not None else fallback
+
+    @staticmethod
+    def _compute_robust_conv_tps_stats(
+        gens: List[Optional[Any]],
+        fallback_model: str = "",
+        enum_map: Optional[Dict[str, str]] = None,
+        max_window: int = 20,
+        step_models: Optional[List[str]] = None,
+    ) -> Tuple[Any, Optional[float]]:
+        """Collect up to 20 trailing same-family steps (one entry per step) and run the robust estimator.
 
         Stops scanning backward on model-family switch so Hydrogen/Neon/Carbon never mix decode speeds,
         never projects the latest fallback_model onto unlabeled historical steps of another family,
         and anchors on trailing step_models/fallback_model even when the newest step has no DB row yet.
+        Returns ``(RobustTpsStats, legacy_weighted_fallback)``.
         """
+        empty = compute_robust_avg_tps([])
         if not gens:
-            return None
-        limit = max(1, int(max_window))
+            return empty, None
+        limit = max(20, int(max_window))
         has_step_models = bool(step_models is not None and len(step_models) == len(gens))
         fb_clean = _clean_model_hint(fallback_model)
 
@@ -685,7 +737,10 @@ class DiagnosticsAndEvaluationMixin:
             target_fam = ""
 
         samples: List[Tuple[Optional[float], Optional[float], int]] = []
+        scanned = 0
         for i in range(len(gens) - 1, -1, -1):
+            if scanned >= limit:
+                break
             g = gens[i]
             gm = _clean_model_hint(getattr(g, "model_label", "")) if g is not None else ""
             sm = _clean_model_hint(step_models[i]) if has_step_models else ""
@@ -700,7 +755,10 @@ class DiagnosticsAndEvaluationMixin:
                 # Unlabeled historical step in a mixed/labeled stream must NOT inherit the latest model's family
                 continue
             if g is None:
+                scanned += 1
+                samples.append((None, None, 0))
                 continue
+            scanned += 1
             model_for_tps = eff_raw or (fb_clean if not any_explicit_model else "")
             eff_tps = resolve_gen_clean_tps(g, model_for_tps, enum_map=enum_map)
             if eff_tps is not None:
@@ -711,11 +769,13 @@ class DiagnosticsAndEvaluationMixin:
                         int(getattr(g, "output_tokens", 0) or 0),
                     )
                 )
-                if len(samples) >= limit:
-                    break
-        if not samples:
-            return None
-        return compute_weighted_avg_tps(samples)
+            else:
+                samples.append((None, None, 0))
+        valid = [s for s in samples if s[0] is not None]
+        if not valid:
+            return empty, None
+        stats = compute_robust_avg_tps(list(reversed(samples)), 0.0)
+        return stats, compute_weighted_avg_tps(valid)
 
     def _evaluate_conv_speed_window(
         self,
@@ -897,6 +957,7 @@ class DiagnosticsAndEvaluationMixin:
                 max(int(l_rec.get("p3", 0) or 0) if l_rec else 0, int(s_rec.get("p3", 0) or 0) if s_rec else 0),
             )
             uc_v = max(int(l_rec.get("uc", 0) or 0) if l_rec else 0, int(s_rec.get("uc", 0) or 0) if s_rec else 0)
+            src_v = _merge_deg_src(l_rec.get("src", 0) if l_rec else 0, s_rec.get("src", 0) if s_rec else 0) if deg_v else 0
             merged_hourly[hk] = {
                 "steps": steps_v,
                 "degraded": deg_v,
@@ -907,6 +968,7 @@ class DiagnosticsAndEvaluationMixin:
                 "lt": lt_v,
                 "p3": p3_v,
                 "uc": uc_v,
+                "src": src_v,
             }
         return merged_hourly
 
@@ -1058,11 +1120,23 @@ class DiagnosticsAndEvaluationMixin:
         if not events:
             return events
         conv_map = {c.conversation_id: c for c in known_convs}
+        tk_by_key: Dict[str, str] = {}
+        tailer = getattr(self, "_log_tailer", None)
+        if tailer is not None and hasattr(tailer, "query_window_with_meta"):
+            try:
+                lo_ts = min(ev.timestamp for ev in events) - 2.0
+                hi_ts = max(ev.timestamp for ev in events) + 2.0
+                for tev, ttk in tailer.query_window_with_meta(lo_ts, hi_ts):
+                    if tev.category == "timeout":
+                        tk_by_key[tev.event_key] = ttk
+            except Exception:
+                tk_by_key = {}
         out: List[LogEvent] = []
         for ev in events:
             if ev.category not in ("timeout", "503", "403"):
                 out.append(ev)
                 continue
+            cur_tk = tk_by_key.get(ev.event_key, getattr(ev, "timeout_kind", "inference_server")) if ev.category == "timeout" else getattr(ev, "timeout_kind", "inference_server")
             best_cid = ""
             best_snap_mc = 0
             best_snap_mb = 0
@@ -1103,6 +1177,7 @@ class DiagnosticsAndEvaluationMixin:
                         best_snap_mb = s_mb
                         best_snap_ctx = s_ctx
 
+            stage1_matched = bool(best_cid and best_key is not None and best_key[0] < 2)
             # Stage 2: Fallback USER_INPUT / /compact snapshot match (ev.timestamp - dur_sec ±20s) for long >=60s timeouts.
             # Also allow Stage 2 to override an unrelated non-timeout Stage 1 error (rel_rank == 2).
             if (
@@ -1192,6 +1267,17 @@ class DiagnosticsAndEvaluationMixin:
                 else:
                     new_summary = ev.summary if tag in ev.summary else f"{ev.summary} · {tag}"
 
+                if is_heavy_media_to:
+                    new_tk = "heavy_media"
+                elif (
+                    ev.category == "timeout"
+                    and cur_tk == "unverified_source"
+                    and best_key is not None
+                    and best_key[0] <= 1
+                ):
+                    new_tk = "inference_server"
+                else:
+                    new_tk = cur_tk
                 out.append(
                     LogEvent(
                         timestamp=ev.timestamp,
@@ -1203,13 +1289,19 @@ class DiagnosticsAndEvaluationMixin:
                         is_heavy_media_timeout=is_heavy_media_to,
                         is_proxy_outage_timeout=ev.is_proxy_outage_timeout,
                         is_verify_challenge_403=ev.is_verify_challenge_403,
+                        is_verified_inference_503=getattr(ev, "is_verified_inference_503", False),
+                        is_stage1_bound=stage1_matched,
                         media_count=best_snap_mc,
                         media_bytes=best_snap_mb,
                         culprit_cid=best_cid,
+                        timeout_kind=new_tk,
                     )
                 )
             else:
-                out.append(ev)
+                if ev.category == "timeout" and cur_tk != getattr(ev, "timeout_kind", "inference_server"):
+                    out.append(replace(ev, timeout_kind=cur_tk))
+                else:
+                    out.append(ev)
         return out
 
     def _annotate_proxy_outage_timeouts(
@@ -1243,7 +1335,7 @@ class DiagnosticsAndEvaluationMixin:
                     dur_short = self._format_timeout_dur_short(ev.duration_sec)
                     dur_part = f" ({dur_short})" if dur_short else ""
                     new_summary = f"{hm_prefix}代理抖动流超时{dur_part}"
-                out.append(replace(ev, summary=new_summary, is_proxy_outage_timeout=True))
+                out.append(replace(ev, summary=new_summary, is_proxy_outage_timeout=True, timeout_kind="proxy_outage"))
             else:
                 out.append(ev)
         return out
@@ -1313,6 +1405,9 @@ class DiagnosticsAndEvaluationMixin:
                         "main_adj_post_pairs": [],   # (timestamp, calibrated_ttft_sec)
                         "main_media_exempt": 0,
                         "main_large_ctx_cal": False,
+                        "model_key": normalize_model_compare_key(st.model, enum_map=enum_map) if st.model else "",
+                        "tps_ts_samples": [],       # (timestamp, tps, streaming_sec, output_tokens)
+                        "main_fast_post": 0,
                     },
                 )
                 b["steps"] += 1
@@ -1333,6 +1428,9 @@ class DiagnosticsAndEvaluationMixin:
                 if p_val is not None:
                     eff_out = g_out_val if g_out_val > 0 else int(st.output_tokens or 0)
                     b["tps_samples"].append((p_val, s_val, eff_out))
+                    b["tps_ts_samples"].append((st.timestamp, p_val, s_val, eff_out))
+                if not b["model_key"] and st.model:
+                    b["model_key"] = normalize_model_compare_key(st.model, enum_map=enum_map)
                 if st.timestamp >= b["latest_ts"]:
                     b["latest_ts"] = st.timestamp
                     if t_val is not None:
@@ -1362,6 +1460,8 @@ class DiagnosticsAndEvaluationMixin:
                                 and float(p_val) < m_th.slow_tps
                             )
                             ctx_allow = 0.0 if is_low_tps else compute_large_ctx_ttft_allowance(st.total_tokens, max_ctx_cap)
+                            if raw_t < 15.0 and (not is_low_tps) and float(st.hit_rate) >= 80.0:
+                                b["main_fast_post"] += 1
                             # Module 2: Strict heavy-media sustained full-speed upload exemption
                             is_heavy_media = bool(
                                 st.active_media_count >= 3 or st.active_media_bytes >= 1 * 1024 * 1024
@@ -1395,7 +1495,10 @@ class DiagnosticsAndEvaluationMixin:
         out: List[ModelPerfStats] = []
         for mname, b in buckets.items():
             tl = b["ttfts"]
-            tps_avg_val: Optional[float] = compute_weighted_avg_tps(b["tps_samples"])
+            recent_tps_30 = [(p, s, o) for _ts, p, s, o in sorted(b["tps_ts_samples"], key=lambda x: x[0])[-30:]]
+            tps_avg_val: Optional[float] = compute_scope_avg_tps(recent_tps_30, 0.0).value
+            if tps_avg_val is None:
+                tps_avg_val = compute_weighted_avg_tps(b["tps_samples"])
             ptl = b["post_ttfts"]
             ptl_median: Optional[float] = None
             if ptl:
@@ -1448,6 +1551,8 @@ class DiagnosticsAndEvaluationMixin:
                     main_media_exempt_post_steps=int(b["main_media_exempt"]),
                     main_unexempt_ttft_steps_after_last_t2=len(mvals),
                     main_large_ctx_calibrated=bool(b["main_large_ctx_cal"]),
+                    model_key=str(b["model_key"] or ""),
+                    main_fast_healthy_post_steps=int(b["main_fast_post"]),
                 )
             )
         out.sort(key=lambda m: m.latest_timestamp, reverse=True)
@@ -1570,6 +1675,7 @@ class DiagnosticsAndEvaluationMixin:
         t2_affected_model: str = "",
         recent_verify_403: int = 0,
         post_verify_403_main_steps: int = 0,
+        non_server_timeout_count: int = 0,
     ) -> Tuple[str, str, str, str, str]:
         win = self.config["log_sliding_window_min"]
         scope_win_txt = history_range_label if is_historical and history_range_label != "近 30 分钟" else f"近 {win} 分钟"
@@ -1606,7 +1712,12 @@ class DiagnosticsAndEvaluationMixin:
             eff_proxy_timeout_active = (
                 0 if is_historical else min(eff_proxy_timeout, max(0, int(proxy_outage_timeout_active_count)))
             )
-        server_timeout_count = max(0, eff_timeout - eff_heavy_timeout - eff_proxy_timeout)
+        eff_non_server_timeout = (
+            min(max(0, eff_timeout - eff_heavy_timeout - eff_proxy_timeout), max(0, int(non_server_timeout_count)))
+            if is_online
+            else 0
+        )
+        server_timeout_count = max(0, eff_timeout - eff_heavy_timeout - eff_proxy_timeout - eff_non_server_timeout)
         eff_503 = recent_log["503"] if is_online else 0
 
         eff_verify_403 = min(eff_403, max(0, int(recent_verify_403))) if is_online else 0
@@ -1647,6 +1758,7 @@ class DiagnosticsAndEvaluationMixin:
         t2_active = False
         t2_recovering_warn = ""
         t2_recovered_info = ""
+        t2_primary_post_steps = -1
         if (server_timeout_count + eff_503) >= 2:
             stats_list = model_stats or []
             cfg_tps = float(self.config["slow_tps_threshold"])
@@ -1739,7 +1851,12 @@ class DiagnosticsAndEvaluationMixin:
             if server_timeout_count > 0:
                 err_parts.append(f"{server_timeout_count} 次流超时")
             err_desc = " / ".join(err_parts) if err_parts else "限流事件"
-
+            if primary_ms is not None:
+                t2_primary_post_steps = int(primary_ms.main_steps_after_last_t2)
+            # Check standard sustained recovery FIRST so 6+ healthy steps / >=600s always clears to green T0
+            # (matches Rust diagnostics.rs order; pure-timeout fast recovery is an accelerated fallback).
+            pure_timeout_only = eff_503 == 0 and server_timeout_count > 0
+            fast_post_n = int(getattr(primary_ms, "main_fast_healthy_post_steps", 0) or 0) if primary_ms is not None else 0
             if primary_ms is not None and _is_healthy_main_recovery(primary_ms, allow_no_ttft=False):
                 rep = _eff_rep_ttft(primary_ms)
                 cal_tag = "(大上下文校准)" if primary_ms.main_large_ctx_calibrated else ""
@@ -1748,8 +1865,23 @@ class DiagnosticsAndEvaluationMixin:
                 unexempt_n = _unexempt_ttft_steps(primary_ms)
                 if p_steps >= 6 and elapsed_since_err >= 600.0 and unexempt_n >= 2:
                     t2_recovered_info = f"前序 {err_desc} 已平复（{primary_ms.model} 事后连跑 {p_steps} 步正常{ttft_desc}）"
+                elif pure_timeout_only and fast_post_n >= 3 and elapsed_since_err >= 180.0:
+                    t2_recovered_info = (
+                        f"前序 {err_desc} 已平复（{primary_ms.model} 事后 {fast_post_n} 步快速正常响应）"
+                    )
                 else:
                     t2_recovering_warn = f"前序 {err_desc}，{primary_ms.model} 事后已连跑 {p_steps} 步正常{ttft_desc}"
+            elif pure_timeout_only and primary_ms is not None and (not primary_degraded) and fast_post_n >= 1:
+                if fast_post_n >= 3 and elapsed_since_err >= 180.0:
+                    t2_recovered_info = (
+                        f"前序 {err_desc} 已平复（{primary_ms.model} 事后 {fast_post_n} 步快速正常响应）"
+                    )
+                elif fast_post_n == 1:
+                    lat_t = primary_ms.main_ttft_after_last_t2_latest
+                    lat_txt = f"（最新 1 步 TTFT {lat_t:.1f}s，待再跑 1 步确认恢复）" if lat_t is not None else "（待再跑 1 步确认恢复）"
+                    t2_recovering_warn = f"前序 {err_desc}，{primary_ms.model} 事后已快速响应{lat_txt}"
+                else:
+                    t2_recovering_warn = f"前序 {err_desc}，{primary_ms.model} 事后已连续 {fast_post_n} 步快速正常响应"
             elif primary_ms is not None and _is_healthy_main_recovery(primary_ms, allow_no_ttft=True):
                 # Main steps succeeded via heavy-media full-speed steps or without SQLite TTFT yet -> WARN only, never green T0
                 p_steps = primary_ms.main_steps_after_last_t2
@@ -1781,12 +1913,16 @@ class DiagnosticsAndEvaluationMixin:
         if t2_active:
             extra = ""
             if primary is not None and primary.ttft_sec is not None:
-                extra = f"（TTFT {primary.ttft_sec:.1f}s）"
+                if 0 <= t2_primary_post_steps < 2:
+                    extra = f"（最新 1 步 TTFT {primary.ttft_sec:.1f}s，待再跑 1 步确认恢复）"
+                else:
+                    extra = f"（TTFT {primary.ttft_sec:.1f}s）"
+            tail_txt = "事后样本不足" if (0 <= t2_primary_post_steps < 2) else "事后未恢复稳定响应"
             return (
                 "red",
                 "T2",
                 f"T2 限流黑洞{hist_head_tag} · {active_model}",
-                f"{hist_prefix}{scope_win_txt}触发 {eff_503} 次 503 / {server_timeout_count} 次流超时，事后未恢复稳定响应{extra}",
+                f"{hist_prefix}{scope_win_txt}触发 {eff_503} 次 503 / {server_timeout_count} 次流超时，{tail_txt}{extra}",
                 "",
             )
         if max_consec_miss >= T1_CONSEC_MISS_THRESHOLD:

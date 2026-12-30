@@ -1,8 +1,8 @@
 {
-  "version": "8.0.0",
+  "version": "8.1.0",
   "channel": "main",
-  "released_at": "2026-12-09",
+  "released_at": "2026-12-30",
   "repo": "JuryBu/antigravity-monitor",
   "branch": "main",
-  "summary": "纯 Win32 原生 Rust 轻量化引擎与界面大版本升级：新增 monitor-core / monitor-cli / monitor-ui 三模块与 scripts/build_rust.ps1 一键编译部署，零 GPU/独显依赖（纯 GDI/DIBSection CPU 绘制 + 单 HWND 零子窗丝滑拖动），常驻私有内存从 ~136 MB 降至 ~5–15 MB，CLI --json --readonly 提速 ~10x（<1s / <20 MB）且 100% 保持 CLI 1.0 契约、8 主题壁纸工作室与 --python 一键回退"
+  "summary": "六大体验与算法深度升级：过滤非推理后台流超时与网络重试降敏、新一代无重叠包络/外生权重/同档分层贝叶斯自适应步数线 v3、单源 FocusView 与低方差近10步平均速度/平均命中、基于历史生存曲线(Beta-Binomial+PAVA)的动态大上下文保鲜与三门限归因、Helium/Orchestrator 完整短名零截断，以及 Rust 引擎冷/热查询 47x 提速与拖动零重绘丝滑优化"
 }

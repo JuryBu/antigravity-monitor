@@ -5,11 +5,12 @@
 use crate::constants::{history_range_labels, T1_CONSEC_MISS_THRESHOLD};
 use crate::formatting::{
     classify_speed_model_family, clean_model_hint, compute_large_ctx_ttft_allowance,
-    compute_weighted_avg_tps, format_media_size, format_model_name, is_light_immune_model,
-    normalize_model_compare_key, resolve_gen_clean_tps, resolve_model_speed_thresholds,
-    truncate_display_width,
+    compute_robust_avg_tps, format_media_size, format_model_name, is_light_immune_model,
+    max_plausible_tps_for_model, normalize_model_compare_key, resolve_gen_clean_tps,
+    resolve_model_label, resolve_model_speed_thresholds, truncate_display_width, RobustTpsStats,
+    TpsStepSample, ROBUST_TPS_LOOKBACK_STEPS,
 };
-use crate::log_tailer::LanguageServerLogTailer;
+use crate::log_tailer::{LanguageServerLogTailer, TimeoutKind};
 use crate::models::{ConversationSummary, GenMetrics, LogEvent, ModelPerfStats, StepRecord};
 use chrono::{Local, TimeZone};
 use regex::Regex;
@@ -119,16 +120,15 @@ pub fn classify_speed_ex(
     }
 }
 
-/// Compute streaming-duration-weighted smoothed TPS over up to 5 recent clean steps of the latest
-/// model family (stopping backward scan on model-family switch and refusing to project the latest
-/// family onto unlabeled historical rows in mixed streams).
-pub fn compute_smoothed_conv_tps(
+/// Compute robust recent-10-step average TPS (extending up to 20 steps only when <3 strong
+/// samples exist) for the latest model family, stopping backward scan on model-family switch.
+pub fn compute_robust_conv_tps(
     steps: &[StepRecord],
     aligned: &[Option<&GenMetrics>],
     enum_map: Option<&HashMap<String, String>>,
-) -> Option<f64> {
+) -> RobustTpsStats {
     if aligned.is_empty() {
-        return None;
+        return RobustTpsStats::default();
     }
     let n = aligned.len();
     let s_off: isize = (steps.len() as isize) - (n as isize);
@@ -163,9 +163,14 @@ pub fn compute_smoothed_conv_tps(
     } else {
         ""
     };
+    let mut target_model_hint = last_raw;
 
-    let mut samples: Vec<(Option<f64>, Option<f64>, i64)> = Vec::with_capacity(5);
+    let mut rev_samples = [TpsStepSample::default(); ROBUST_TPS_LOOKBACK_STEPS];
+    let mut collected = 0usize;
     for i in (0..n).rev() {
+        if collected >= ROBUST_TPS_LOOKBACK_STEPS {
+            break;
+        }
         let g_opt = aligned[i];
         let gm = g_opt.map_or("", |g| clean_model_hint(&g.model_label));
         let sm = step_model_at(i);
@@ -175,6 +180,7 @@ pub fn compute_smoothed_conv_tps(
             let g_fam = classify_speed_model_family(eff_raw, enum_map);
             if target_fam.is_empty() {
                 target_fam = g_fam;
+                target_model_hint = eff_raw;
             } else if g_fam != target_fam {
                 break;
             }
@@ -183,22 +189,39 @@ pub fn compute_smoothed_conv_tps(
             continue;
         }
 
-        let Some(g) = g_opt else {
-            continue;
-        };
-        if let Some(eff_tps) = resolve_gen_clean_tps(g, eff_raw, enum_map) {
-            samples.push((Some(eff_tps), g.streaming_sec, g.output_tokens));
-            if samples.len() >= 5 {
-                break;
+        let sample = if let Some(g) = g_opt {
+            if let Some(eff_tps) = resolve_gen_clean_tps(g, eff_raw, enum_map) {
+                TpsStepSample {
+                    tps: Some(eff_tps),
+                    streaming_sec: g.streaming_sec,
+                    output_tokens: g.output_tokens,
+                }
+            } else {
+                TpsStepSample::default()
             }
-        }
+        } else {
+            TpsStepSample::default()
+        };
+        rev_samples[collected] = sample;
+        collected += 1;
     }
 
-    if samples.is_empty() {
-        None
-    } else {
-        compute_weighted_avg_tps(&samples)
+    if collected == 0 {
+        return RobustTpsStats::default();
     }
+    rev_samples[..collected].reverse();
+    let resolved_hint = resolve_model_label(target_model_hint, enum_map);
+    let fam_max = max_plausible_tps_for_model(if resolved_hint.is_empty() { target_model_hint } else { &resolved_hint });
+    compute_robust_avg_tps(&rev_samples[..collected], fam_max)
+}
+
+/// Backward-compatible wrapper returning the robust average TPS value.
+pub fn compute_smoothed_conv_tps(
+    steps: &[StepRecord],
+    aligned: &[Option<&GenMetrics>],
+    enum_map: Option<&HashMap<String, String>>,
+) -> Option<f64> {
+    compute_robust_conv_tps(steps, aligned, enum_map).value
 }
 
 struct EvalWindowRow {
@@ -519,6 +542,7 @@ pub fn annotate_log_events_with_conversations(
             }
         }
 
+        let stage1_matched = best_src.is_some() && best_key.is_some_and(|(r, _, _)| r < 2);
         // Stage 2: Fallback USER_INPUT snapshot match (ev.timestamp - dur_sec ±20s) for >=60s timeouts
         if (best_src.is_none() || best_key.is_some_and(|(r, _, _)| r >= 2))
             && ev.category == "timeout"
@@ -606,13 +630,24 @@ pub fn annotate_log_events_with_conversations(
                 let media_part = format!(" [图{}({})]", best_snap_mc, format_media_size(best_snap_mb));
                 ev.summary = format!("{hm_prefix}多图上传超时{dur_part} · {tag}{media_part}");
                 ev.is_heavy_media_timeout = true;
-            } else if !tag.is_empty() && !ev.summary.contains(&tag) {
-                ev.summary = format!("{} · {tag}", ev.summary);
+                ev.timeout_kind = TimeoutKind::HeavyMedia as u8;
+            } else {
+                // Stage 1 empirical ERROR_MESSAGE binding upgrades an unverified-source timeout to InferenceServer
+                if ev.category == "timeout"
+                    && stage1_matched
+                    && ev.timeout_kind == TimeoutKind::UnverifiedSource as u8
+                {
+                    ev.timeout_kind = TimeoutKind::InferenceServer as u8;
+                }
+                if !tag.is_empty() && !ev.summary.contains(&tag) {
+                    ev.summary = format!("{} · {tag}", ev.summary);
+                }
             }
 
             ev.media_count = best_snap_mc;
             ev.media_bytes = best_snap_mb;
             ev.culprit_cid = src.cid.clone();
+            ev.is_stage1_bound = stage1_matched;
         }
 
         // Proxy-outage timeout attribution (never overrides heavy-media timeout)
@@ -639,6 +674,9 @@ pub fn annotate_log_events_with_conversations(
                 ev.summary = format!("{hm_prefix}代理抖动流超时{dur_part}");
             }
             ev.is_proxy_outage_timeout = true;
+            if ev.timeout_kind != TimeoutKind::NetworkDisconnect as u8 {
+                ev.timeout_kind = TimeoutKind::ProxyOutage as u8;
+            }
         }
     }
 }
@@ -661,6 +699,8 @@ pub struct HealthEvalInput<'a> {
     pub heavy_media_timeout_recent: usize,
     pub proxy_outage_timeout_recent: usize,
     pub proxy_outage_timeout_active_count: Option<usize>,
+    pub network_disconnect_timeout_recent: usize,
+    pub unverified_timeout_recent: usize,
     pub recent_403: usize,
     pub recent_verify_403: usize,
     pub post_verify_403_main_steps: usize,
@@ -773,7 +813,7 @@ fn select_cache_health_signals<'a>(
     let eval_subs: Vec<&ConversationSummary> =
         recent_active.iter().filter(|c| c.is_subagent).collect();
 
-    let can_downgrade_stale_severe = is_historical_rating && hr_key == "7d";
+    let can_downgrade_stale_severe = is_historical_rating && hr_key == "7d" && !is_all_accounts_mixed;
     let mut severe_frequent_miss_conv: Option<&ConversationSummary> = None;
     for c in recent_active {
         if !(c.abnormal_in_recent10 >= 4
@@ -1225,6 +1265,25 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
     } else {
         0
     };
+    let eff_net_disconnect_timeout = if eff_online {
+        inp.network_disconnect_timeout_recent.min(
+            eff_timeout
+                .saturating_sub(eff_heavy_timeout)
+                .saturating_sub(eff_proxy_timeout),
+        )
+    } else {
+        0
+    };
+    let eff_unverified_timeout = if eff_online {
+        inp.unverified_timeout_recent.min(
+            eff_timeout
+                .saturating_sub(eff_heavy_timeout)
+                .saturating_sub(eff_proxy_timeout)
+                .saturating_sub(eff_net_disconnect_timeout),
+        )
+    } else {
+        0
+    };
     let eff_proxy_timeout_active = if is_historical {
         0
     } else {
@@ -1233,7 +1292,9 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
     };
     let server_timeout_count = eff_timeout
         .saturating_sub(eff_heavy_timeout)
-        .saturating_sub(eff_proxy_timeout);
+        .saturating_sub(eff_proxy_timeout)
+        .saturating_sub(eff_net_disconnect_timeout)
+        .saturating_sub(eff_unverified_timeout);
     let eff_503 = if eff_online { inp.recent_503 } else { 0 };
 
     // 1. T3 (403 TOS / Ban / Unrecovered or Repeated Verify Challenge)
@@ -1368,6 +1429,9 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         };
 
         let is_same_target_model = |ms: &ModelPerfStats| -> bool {
+            if !target_t2_key.is_empty() && !ms.model_key.is_empty() {
+                return ms.model_key == target_t2_key;
+            }
             if ms.model == target_t2_model {
                 return true;
             }
@@ -1398,7 +1462,23 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
             err_parts.join(" / ")
         };
 
-        if let Some(pms) = primary_ms.filter(|&m| is_healthy_main_recovery(m, false)) {
+        let pure_timeout_no_503 = eff_503 == 0 && server_timeout_count >= 2;
+        if let Some(pms) = primary_ms.filter(|&m| {
+            pure_timeout_no_503
+                && !is_degraded(m)
+                && m.main_fast_healthy_post_steps >= 3
+                && elapsed_since_err >= 180.0
+        }) {
+            let rep = eff_rep_ttft(pms);
+            let ttft_desc = match rep {
+                Some(r) => format!("，TTFT 中位 {r:.1}s"),
+                None => String::new(),
+            };
+            t2_recovered_info = format!(
+                "前序 {err_desc} 已平复（{} 事后连跑 {} 步快回正常{ttft_desc}）",
+                pms.model, pms.main_fast_healthy_post_steps
+            );
+        } else if let Some(pms) = primary_ms.filter(|&m| is_healthy_main_recovery(m, false)) {
             let rep = eff_rep_ttft(pms);
             let cal_tag = if pms.main_large_ctx_calibrated {
                 "(大上下文校准)"
@@ -1422,6 +1502,18 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
                     pms.model
                 );
             }
+        } else if let Some(pms) = primary_ms.filter(|&m| {
+            pure_timeout_no_503 && !is_degraded(m) && m.main_fast_healthy_post_steps >= 1
+        }) {
+            let lat_desc = pms
+                .main_ttft_after_last_t2_latest
+                .or(pms.main_ttft_after_last_t2_median)
+                .map(|r| format!("TTFT {r:.1}s"))
+                .unwrap_or_else(|| "响应正常".to_string());
+            t2_recovering_warn = format!(
+                "前序 {err_desc}，{} 最新 1 步 {lat_desc}，待再跑 1 步确认恢复",
+                pms.model
+            );
         } else if let Some(pms) = primary_ms.filter(|&m| is_healthy_main_recovery(m, true)) {
             let p_steps = pms.main_steps_after_last_t2;
             if pms.main_media_exempt_post_steps >= 2 {
@@ -1587,6 +1679,7 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         || server_timeout_count == 1
         || eff_heavy_timeout >= 1
         || eff_proxy_timeout_active >= 1
+        || (!is_historical && eff_net_disconnect_timeout >= 1)
         || (inp.proxy_outage_active && !inp.proxy_outage_note.is_empty())
         || any_slow;
 
@@ -1614,6 +1707,11 @@ pub fn evaluate_health(inp: &HealthEvalInput<'_>) -> HealthEvalOutput {
         } else if eff_proxy_timeout_active >= 1 {
             reasons.push(format!(
                 "代理抖动流超时 ({eff_proxy_timeout_active}次)，非服务端限流，建议检查代理节点"
+            ));
+        }
+        if !is_historical && eff_net_disconnect_timeout >= 1 {
+            reasons.push(format!(
+                "网络传输断连超时 ({eff_net_disconnect_timeout}次)，非服务端限流，建议检查代理线路"
             ));
         }
         if eff_heavy_timeout >= 1 {
@@ -1817,6 +1915,8 @@ mod tests {
             heavy_media_timeout_recent: 0,
             proxy_outage_timeout_recent: 0,
             proxy_outage_timeout_active_count: None,
+            network_disconnect_timeout_recent: 0,
+            unverified_timeout_recent: 0,
             recent_403: 0,
             recent_verify_403: 0,
             post_verify_403_main_steps: 0,

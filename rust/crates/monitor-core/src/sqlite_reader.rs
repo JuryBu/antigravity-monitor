@@ -15,11 +15,13 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STATS_CACHE_CAP: usize = 96;
-const FULL_CACHE_CAP: usize = 32;
-const DEFAULT_TAIL_ROWS: i64 = 16;
+const FULL_CACHE_CAP: usize = 8;
+const FULL_CACHE_TTL_SEC: f64 = 60.0;
+const DEFAULT_TAIL_ROWS: i64 = 32;
 
 #[derive(Debug, Clone, Default)]
 pub struct SummaryDbRow {
@@ -52,13 +54,14 @@ struct StatsCacheEntry {
 #[derive(Debug, Clone)]
 struct FullCacheEntry {
     access_seq: u64,
+    last_access: Instant,
     combined_key: String,
     db_ino: u128,
     total_row_count: i64,
     min_idx: Option<i64>,
     last_raw_idx: Option<i64>,
     tail_sig: Vec<TailRowSig>,
-    gens: Vec<GenMetrics>,
+    gens: Arc<[GenMetrics]>,
 }
 
 /// Percent-encode a POSIX path identically to Python `urllib.parse.quote(path, safe="/:")`.
@@ -648,10 +651,9 @@ fn is_safe_cid(cid: &str) -> bool {
 }
 
 fn blob_has_subagent_marker(blob: &[u8]) -> bool {
-    let low: Vec<u8> = blob.iter().map(|b| b.to_ascii_lowercase()).collect();
-    low.windows(8).any(|w| w == b"subagent")
-        || low.windows(5).any(|w| w == b"swarm")
-        || low.windows(6).any(|w| w == b"worker")
+    blob.windows(8).any(|w| w.eq_ignore_ascii_case(b"subagent"))
+        || blob.windows(5).any(|w| w.eq_ignore_ascii_case(b"swarm"))
+        || blob.windows(6).any(|w| w.eq_ignore_ascii_case(b"worker"))
 }
 
 /// Read `conversation_summaries.db` strictly read-only with dynamic `PRAGMA table_info` schema compat.
@@ -828,11 +830,20 @@ pub fn read_vscdb_titles_for(
     titles
 }
 
+struct TailExCacheEntry {
+    combined_key: String,
+    eff_limit: usize,
+    gens: Vec<GenMetrics>,
+    access_seq: u64,
+    last_access: Instant,
+}
+
 /// Bounded LRU reader over Antigravity `conversations/<id>.db` files.
 pub struct ConversationDbReader {
     conversations_dir: PathBuf,
     stats_cache: HashMap<String, StatsCacheEntry>,
     full_cache: HashMap<String, FullCacheEntry>,
+    tail_ex_cache: HashMap<String, TailExCacheEntry>,
     access_seq: u64,
 }
 
@@ -842,6 +853,7 @@ impl ConversationDbReader {
             conversations_dir,
             stats_cache: HashMap::new(),
             full_cache: HashMap::new(),
+            tail_ex_cache: HashMap::new(),
             access_seq: 0,
         }
     }
@@ -849,11 +861,35 @@ impl ConversationDbReader {
     pub fn clear_full_cache(&mut self) {
         self.full_cache.clear();
         self.full_cache.shrink_to_fit();
+        self.tail_ex_cache.clear();
+        self.tail_ex_cache.shrink_to_fit();
+    }
+
+    /// Evict full-history DB entries idle longer than `FULL_CACHE_TTL_SEC` (60s) to bound steady RAM.
+    pub fn prune_idle_full_cache(&mut self) {
+        let now = Instant::now();
+        if !self.full_cache.is_empty() {
+            let before = self.full_cache.len();
+            self.full_cache
+                .retain(|_, v| now.duration_since(v.last_access).as_secs_f64() < FULL_CACHE_TTL_SEC);
+            if self.full_cache.len() < before {
+                self.full_cache.shrink_to_fit();
+            }
+        }
+        if !self.tail_ex_cache.is_empty() {
+            let before = self.tail_ex_cache.len();
+            self.tail_ex_cache
+                .retain(|_, v| now.duration_since(v.last_access).as_secs_f64() < FULL_CACHE_TTL_SEC);
+            if self.tail_ex_cache.len() < before {
+                self.tail_ex_cache.shrink_to_fit();
+            }
+        }
     }
 
     pub fn evict_cid(&mut self, cid: &str) {
         self.stats_cache.remove(cid);
         self.full_cache.remove(cid);
+        self.tail_ex_cache.remove(cid);
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -941,57 +977,13 @@ impl ConversationDbReader {
 
     fn read_stats_from_disk(&self, db_path: &Path) -> rusqlite::Result<ConversationDbStats> {
         let conn = open_sqlite_readonly(db_path, 350)?;
-
-        let mut parsed: Vec<GenMetrics> = Vec::with_capacity(DEFAULT_TAIL_ROWS as usize);
-        let mut large_rows: Vec<(usize, i64, i64)> = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT rowid, idx, length(data), CASE WHEN length(data) <= ?2 THEN data ELSE NULL END \
-                 FROM gen_metadata ORDER BY idx DESC LIMIT ?1",
-            )?;
-            let mut rows = stmt.query(params![DEFAULT_TAIL_ROWS, STREAM_BLOB_THRESHOLD])?;
-            while let Some(r) = rows.next()? {
-                let rowid = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
-                let idx = r.get_ref(1).map(value_ref_to_i64).unwrap_or(0);
-                let blob_len = r.get_ref(2).map(value_ref_to_i64).unwrap_or(0);
-                if blob_len > STREAM_BLOB_THRESHOLD {
-                    large_rows.push((parsed.len(), rowid, idx));
-                    parsed.push(GenMetrics::default());
-                } else {
-                    let blob_opt: Option<&[u8]> = match r.get_ref(3).ok() {
-                        Some(ValueRef::Blob(b)) => Some(b),
-                        Some(ValueRef::Text(t)) => Some(t),
-                        _ => None,
-                    };
-                    if let Some(b) = blob_opt {
-                        if let Some(item) = parse_gen_metadata_row(idx, b) {
-                            parsed.push(item);
-                        }
-                    }
-                }
-            }
-        }
-        // Stream-parse any giant (>256 KiB) rows via sqlite3_blob_open AFTER statement completes
-        if !large_rows.is_empty() {
-            let mut drop_slots = Vec::new();
-            for (slot_i, rowid, idx) in large_rows {
-                if let Some(item) = parse_gen_metadata_row_streaming_blob(&conn, rowid, idx) {
-                    parsed[slot_i] = item;
-                } else {
-                    drop_slots.push(slot_i);
-                }
-            }
-            for slot_i in drop_slots.into_iter().rev() {
-                parsed.remove(slot_i);
-            }
-        }
-        parsed.reverse();
-
-        let total_gen_rows: usize = conn
-            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |r| {
-                Ok(r.get_ref(0).map(value_ref_to_i64).unwrap_or(0).max(0) as usize)
-            })
-            .unwrap_or(parsed.len());
+        // Fetch DEFAULT_TAIL_ROWS + 1 rows to detect `has_more` without running a full-table COUNT(*) on 1GB+ DBs.
+        let (parsed, has_more) = query_tail_gen_rows_streaming(&conn, DEFAULT_TAIL_ROWS)?;
+        let total_gen_rows: usize = if has_more {
+            parsed.len().saturating_add(1)
+        } else {
+            parsed.len()
+        };
 
         let last_step_epoch_ms: Option<i64> = conn
             .query_row(
@@ -1015,7 +1007,7 @@ impl ConversationDbReader {
 
         let is_subagent_hint: bool = conn
             .query_row(
-                "SELECT length(data), data FROM trajectory_metadata_blob LIMIT 1",
+                "SELECT length(data), CASE WHEN length(data) > 16384 THEN data ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
                 [],
                 |r| {
                     let len = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
@@ -1049,6 +1041,82 @@ impl ConversationDbReader {
         })
     }
 
+    /// Bounded tail history reader (`ORDER BY idx DESC LIMIT max_rows`, returned in ascending `idx` order)
+    /// with streaming BLOB guard so 30m tail-gap repairs never full-scan 1GB+ `gen_metadata` tables.
+    pub fn read_tail_history_ex(&mut self, cid: &str, max_rows: usize) -> Vec<GenMetrics> {
+        if max_rows == 0 || !is_safe_cid(cid) {
+            return Vec::new();
+        }
+        let eff_limit = max_rows.min(2048);
+        let db_path = self.conversations_dir.join(format!("{cid}.db"));
+        let Some(db_stamp) = file_stamp(&db_path) else {
+            return Vec::new();
+        };
+        let wal_stamp = file_stamp(&wal_path_for(&db_path)).unwrap_or_else(|| "no-wal".to_string());
+        let combined_key = format!("{db_stamp}|{wal_stamp}");
+
+        if let Some(hit) = self.full_cache.get_mut(cid) {
+            if hit.combined_key == combined_key {
+                hit.access_seq = self.access_seq.wrapping_add(1);
+                self.access_seq = hit.access_seq;
+                hit.last_access = Instant::now();
+                let start = hit.gens.len().saturating_sub(eff_limit);
+                return hit.gens[start..].to_vec();
+            }
+        }
+        if eff_limit <= DEFAULT_TAIL_ROWS as usize {
+            if let Some(hit) = self.stats_cache.get_mut(cid) {
+                if hit.combined_key == combined_key {
+                    hit.access_seq = self.access_seq.wrapping_add(1);
+                    self.access_seq = hit.access_seq;
+                    let start = hit.stats.recent_gens.len().saturating_sub(eff_limit);
+                    return hit.stats.recent_gens[start..].to_vec();
+                }
+            }
+        }
+
+        if let Some(hit) = self.tail_ex_cache.get_mut(cid) {
+            if hit.combined_key == combined_key && hit.eff_limit >= eff_limit {
+                hit.access_seq = self.access_seq.wrapping_add(1);
+                self.access_seq = hit.access_seq;
+                hit.last_access = Instant::now();
+                let start = hit.gens.len().saturating_sub(eff_limit);
+                return hit.gens[start..].to_vec();
+            }
+        }
+
+        let Ok(conn) = open_sqlite_readonly(&db_path, 350) else {
+            return Vec::new();
+        };
+        let rows = query_tail_gen_rows_streaming(&conn, eff_limit as i64)
+            .map(|(rows, _)| rows)
+            .unwrap_or_default();
+        let seq = self.next_seq();
+        self.tail_ex_cache.insert(
+            cid.to_string(),
+            TailExCacheEntry {
+                combined_key,
+                eff_limit,
+                gens: rows.clone(),
+                access_seq: seq,
+                last_access: Instant::now(),
+            },
+        );
+        while self.tail_ex_cache.len() > FULL_CACHE_CAP {
+            if let Some(oldest) = self
+                .tail_ex_cache
+                .iter()
+                .min_by_key(|(_, v)| v.access_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.tail_ex_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        rows
+    }
+
     /// Lightweight read-only subagent hint lookup without displacing the stats LRU.
     pub fn check_subagent_hint(&self, cid: &str) -> bool {
         if !is_safe_cid(cid) {
@@ -1065,7 +1133,7 @@ impl ConversationDbReader {
             return false;
         };
         conn.query_row(
-            "SELECT length(data), data FROM trajectory_metadata_blob LIMIT 1",
+            "SELECT length(data), CASE WHEN length(data) > 16384 THEN data ELSE NULL END FROM trajectory_metadata_blob LIMIT 1",
             [],
             |r| {
                 let len = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
@@ -1085,29 +1153,36 @@ impl ConversationDbReader {
     }
 
     /// Bounded (db+wal) stamp-cached incremental read of all `gen_metadata` rows in ascending `idx` order.
-    /// Implements WAL-aware Case 1 / Case 2a / Case 2b / Case 2c + full fallback (LRU <= 32).
+    /// Implements WAL-aware Case 1 / Case 2a / Case 2b / Case 2c + streaming BLOB guard (LRU <= 8, 60s TTL).
     pub fn read_full_history(&mut self, cid: &str) -> Vec<GenMetrics> {
-        self.read_full_history_ex(cid, true)
+        self.read_full_history_arc(cid, true).to_vec()
     }
 
     pub fn read_full_history_ex(&mut self, cid: &str, retain_cache: bool) -> Vec<GenMetrics> {
+        self.read_full_history_arc(cid, retain_cache).to_vec()
+    }
+
+    /// Zero-copy `Arc<[GenMetrics]>` variant for steady-state polling and detail loaders.
+    pub fn read_full_history_arc(&mut self, cid: &str, retain_cache: bool) -> Arc<[GenMetrics]> {
+        self.prune_idle_full_cache();
         if !is_safe_cid(cid) {
-            return Vec::new();
+            return Arc::from(Vec::<GenMetrics>::new());
         }
         let db_path = self.conversations_dir.join(format!("{cid}.db"));
         let Some(db_stamp) = file_stamp(&db_path) else {
             self.full_cache.remove(cid);
-            return Vec::new();
+            return Arc::from(Vec::<GenMetrics>::new());
         };
         let wal_stamp = file_stamp(&wal_path_for(&db_path)).unwrap_or_else(|| "no-wal".to_string());
         let combined_key = format!("{db_stamp}|{wal_stamp}");
 
         if let Some(hit) = self.full_cache.get(cid) {
             if hit.combined_key == combined_key {
-                let res = hit.gens.clone();
+                let res = Arc::clone(&hit.gens);
                 let seq = self.next_seq();
                 if let Some(e) = self.full_cache.get_mut(cid) {
                     e.access_seq = seq;
+                    e.last_access = Instant::now();
                 }
                 return res;
             }
@@ -1117,7 +1192,9 @@ impl ConversationDbReader {
         let cached_opt = self.full_cache.get(cid).cloned();
 
         let Ok(conn) = open_sqlite_readonly(&db_path, 500) else {
-            return cached_opt.map(|c| c.gens).unwrap_or_default();
+            return cached_opt
+                .map(|c| c.gens)
+                .unwrap_or_else(|| Arc::from(Vec::<GenMetrics>::new()));
         };
 
         // Safe incremental path when db inode is unchanged and we have a prior cached snapshot.
@@ -1142,18 +1219,19 @@ impl ConversationDbReader {
                     // Case 1: Empty table remained empty
                     if cnt == 0 && cached.total_row_count == 0 && cached.last_raw_idx.is_none() {
                         let seq = self.next_seq();
-                        let res = cached.gens.clone();
+                        let res = Arc::clone(&cached.gens);
                         self.full_cache.insert(
                             cid.to_string(),
                             FullCacheEntry {
                                 access_seq: seq,
+                                last_access: Instant::now(),
                                 combined_key,
                                 db_ino: cached.db_ino,
                                 total_row_count: 0,
                                 min_idx: None,
                                 last_raw_idx: None,
                                 tail_sig: Vec::new(),
-                                gens: res.clone(),
+                                gens: Arc::clone(&res),
                             },
                         );
                         return res;
@@ -1173,79 +1251,65 @@ impl ConversationDbReader {
                                     && cur_tail_sig == cached.tail_sig
                                 {
                                     let seq = self.next_seq();
-                                    let res = cached.gens.clone();
+                                    let res = Arc::clone(&cached.gens);
                                     self.full_cache.insert(
                                         cid.to_string(),
                                         FullCacheEntry {
                                             access_seq: seq,
+                                            last_access: Instant::now(),
                                             combined_key,
                                             db_ino: cached.db_ino,
                                             total_row_count: cached.total_row_count,
                                             min_idx: cached.min_idx,
                                             last_raw_idx: cached.last_raw_idx,
                                             tail_sig: cached.tail_sig.clone(),
-                                            gens: res.clone(),
+                                            gens: Arc::clone(&res),
                                         },
                                     );
                                     return res;
                                 }
 
-                                // Case 2b: Pure tail append -> deserialize ONLY rows with idx > c_last
+                                // Case 2b: Pure tail append -> stream-deserialize ONLY rows with idx > c_last
                                 if cnt > cached.total_row_count
                                     && mx_val > c_last
                                     && cur_tail_sig == cached.tail_sig
                                 {
-                                    if let Ok(inc_rows) = query_gen_rows_gt(&conn, c_last) {
+                                    if let Ok(inc) = query_gen_rows_range_streaming(&conn, false, c_last) {
                                         let expected_cnt =
                                             (cnt - cached.total_row_count) as usize;
-                                        if inc_rows.len() == expected_cnt
-                                            && !inc_rows.is_empty()
-                                            && inc_rows.last().map(|r| r.0) == Some(mx_val)
+                                        if inc.raw_count == expected_cnt
+                                            && inc.raw_count > 0
+                                            && inc.last_idx == Some(mx_val)
                                         {
-                                            let mut new_gens = cached.gens.clone();
-                                            for (idx, data) in &inc_rows {
-                                                if let Some(item) = parse_gen_metadata_row(
-                                                    *idx,
-                                                    data.as_deref().unwrap_or(&[]),
-                                                ) {
-                                                    if item.total_in > 0 || item.output_tokens > 0 {
-                                                        new_gens.push(item);
-                                                    }
-                                                }
-                                            }
-                                            let new_tail_sig = if inc_rows.len() >= 2 {
-                                                let last1 = &inc_rows[inc_rows.len() - 1];
-                                                let last2 = &inc_rows[inc_rows.len() - 2];
-                                                vec![
-                                                    make_raw_row_sig(last1.0, last1.1.as_deref()),
-                                                    make_raw_row_sig(last2.0, last2.1.as_deref()),
-                                                ]
-                                            } else if let Some(prev_top) = cached.tail_sig.first() {
-                                                let last1 = &inc_rows[0];
-                                                vec![
-                                                    make_raw_row_sig(last1.0, last1.1.as_deref()),
-                                                    prev_top.clone(),
-                                                ]
+                                            let mut new_gens = cached.gens.to_vec();
+                                            new_gens.extend(inc.parsed);
+                                            let new_arc: Arc<[GenMetrics]> = Arc::from(new_gens);
+                                            let new_tail_sig = if inc.last_two_sigs.len() >= 2 {
+                                                inc.last_two_sigs
+                                            } else if let (Some(last1), Some(prev_top)) =
+                                                (inc.last_two_sigs.into_iter().next(), cached.tail_sig.first())
+                                            {
+                                                vec![last1, prev_top.clone()]
                                             } else {
-                                                let last1 = &inc_rows[0];
-                                                vec![make_raw_row_sig(last1.0, last1.1.as_deref())]
+                                                Vec::new()
                                             };
                                             let seq = self.next_seq();
                                             self.full_cache.insert(
                                                 cid.to_string(),
                                                 FullCacheEntry {
                                                     access_seq: seq,
+                                                    last_access: Instant::now(),
                                                     combined_key,
                                                     db_ino: cached.db_ino,
                                                     total_row_count: cnt,
                                                     min_idx: mn,
                                                     last_raw_idx: Some(mx_val),
                                                     tail_sig: new_tail_sig,
-                                                    gens: new_gens.clone(),
+                                                    gens: Arc::clone(&new_arc),
                                                 },
                                             );
                                             self.evict_full_if_needed();
-                                            return new_gens;
+                                            return new_arc;
                                         }
                                     }
                                 }
@@ -1263,58 +1327,43 @@ impl ConversationDbReader {
                                     && penultimate_ok
                                     && cur_tail_sig.first().map(|s| s.idx) == Some(c_last)
                                 {
-                                    if let Ok(inc_rows) = query_gen_rows_ge(&conn, c_last) {
+                                    if let Ok(inc) = query_gen_rows_range_streaming(&conn, true, c_last) {
                                         let expected_len =
                                             ((cnt - cached.total_row_count) + 1) as usize;
-                                        if inc_rows.len() == expected_len
-                                            && !inc_rows.is_empty()
-                                            && inc_rows.first().map(|r| r.0) == Some(c_last)
-                                            && inc_rows.last().map(|r| r.0) == Some(mx_val)
+                                        if inc.raw_count == expected_len
+                                            && inc.raw_count > 0
+                                            && inc.first_idx == Some(c_last)
+                                            && inc.last_idx == Some(mx_val)
                                         {
-                                            let mut new_gens = cached.gens.clone();
-                                            for (idx, data) in &inc_rows {
-                                                if let Some(item) = parse_gen_metadata_row(
-                                                    *idx,
-                                                    data.as_deref().unwrap_or(&[]),
-                                                ) {
-                                                    if item.total_in > 0 || item.output_tokens > 0 {
-                                                        new_gens.push(item);
-                                                    }
-                                                }
-                                            }
-                                            let new_tail_sig = if inc_rows.len() >= 2 {
-                                                let last1 = &inc_rows[inc_rows.len() - 1];
-                                                let last2 = &inc_rows[inc_rows.len() - 2];
-                                                vec![
-                                                    make_raw_row_sig(last1.0, last1.1.as_deref()),
-                                                    make_raw_row_sig(last2.0, last2.1.as_deref()),
-                                                ]
-                                            } else if cached.tail_sig.len() >= 2 {
-                                                let last1 = &inc_rows[0];
-                                                vec![
-                                                    make_raw_row_sig(last1.0, last1.1.as_deref()),
-                                                    cached.tail_sig[1].clone(),
-                                                ]
+                                            let mut new_gens = cached.gens.to_vec();
+                                            new_gens.extend(inc.parsed);
+                                            let new_arc: Arc<[GenMetrics]> = Arc::from(new_gens);
+                                            let new_tail_sig = if inc.last_two_sigs.len() >= 2 {
+                                                inc.last_two_sigs
+                                            } else if let (Some(last1), Some(prev2)) =
+                                                (inc.last_two_sigs.into_iter().next(), cached.tail_sig.get(1))
+                                            {
+                                                vec![last1, prev2.clone()]
                                             } else {
-                                                let last1 = &inc_rows[0];
-                                                vec![make_raw_row_sig(last1.0, last1.1.as_deref())]
+                                                Vec::new()
                                             };
                                             let seq = self.next_seq();
                                             self.full_cache.insert(
                                                 cid.to_string(),
                                                 FullCacheEntry {
                                                     access_seq: seq,
+                                                    last_access: Instant::now(),
                                                     combined_key,
                                                     db_ino: cached.db_ino,
                                                     total_row_count: cnt,
                                                     min_idx: mn,
                                                     last_raw_idx: Some(mx_val),
                                                     tail_sig: new_tail_sig,
-                                                    gens: new_gens.clone(),
+                                                    gens: Arc::clone(&new_arc),
                                                 },
                                             );
                                             self.evict_full_if_needed();
-                                            return new_gens;
+                                            return new_arc;
                                         }
                                     }
                                 }
@@ -1329,26 +1378,32 @@ impl ConversationDbReader {
         let (parsed, total_cnt, f_min, f_last, f_tail_sig) =
             match query_gen_rows_all_streaming(&conn, retain_cache) {
                 Ok(r) => r,
-                Err(_) => return cached_opt.map(|c| c.gens).unwrap_or_default(),
+                Err(_) => {
+                    return cached_opt
+                        .map(|c| c.gens)
+                        .unwrap_or_else(|| Arc::from(Vec::<GenMetrics>::new()));
+                }
             };
+        let parsed_arc: Arc<[GenMetrics]> = Arc::from(parsed);
         if retain_cache {
             let seq = self.next_seq();
             self.full_cache.insert(
                 cid.to_string(),
                 FullCacheEntry {
                     access_seq: seq,
+                    last_access: Instant::now(),
                     combined_key,
                     db_ino,
                     total_row_count: total_cnt,
                     min_idx: f_min,
                     last_raw_idx: f_last,
                     tail_sig: f_tail_sig,
-                    gens: parsed.clone(),
+                    gens: Arc::clone(&parsed_arc),
                 },
             );
             self.evict_full_if_needed();
         }
-        parsed
+        parsed_arc
     }
 
     pub fn read_summaries_db(path: &Path) -> (bool, HashMap<String, SummaryDbRow>) {
@@ -1358,6 +1413,64 @@ impl ConversationDbReader {
     pub fn read_vscdb_titles(path: &Path) -> HashMap<String, String> {
         read_vscdb_titles(path)
     }
+}
+
+fn query_tail_gen_rows_streaming(
+    conn: &Connection,
+    max_rows: i64,
+) -> rusqlite::Result<(Vec<GenMetrics>, bool)> {
+    let fetch_cap = max_rows.saturating_add(1);
+    let mut parsed: Vec<GenMetrics> = Vec::with_capacity(max_rows.max(0) as usize);
+    let mut large_rows: Vec<(usize, i64, i64)> = Vec::new();
+    let mut has_more = false;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT rowid, idx, length(data), CASE WHEN length(data) <= ?2 THEN data ELSE NULL END \
+             FROM gen_metadata ORDER BY idx DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![fetch_cap, STREAM_BLOB_THRESHOLD])?;
+        let mut seen: i64 = 0;
+        while let Some(r) = rows.next()? {
+            if seen >= max_rows {
+                has_more = true;
+                break;
+            }
+            seen += 1;
+            let rowid = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
+            let idx = r.get_ref(1).map(value_ref_to_i64).unwrap_or(0);
+            let blob_len = r.get_ref(2).map(value_ref_to_i64).unwrap_or(0);
+            if blob_len > STREAM_BLOB_THRESHOLD {
+                large_rows.push((parsed.len(), rowid, idx));
+                parsed.push(GenMetrics::default());
+            } else {
+                let blob_opt: Option<&[u8]> = match r.get_ref(3).ok() {
+                    Some(ValueRef::Blob(b)) => Some(b),
+                    Some(ValueRef::Text(t)) => Some(t),
+                    _ => None,
+                };
+                if let Some(b) = blob_opt {
+                    if let Some(item) = parse_gen_metadata_row(idx, b) {
+                        parsed.push(item);
+                    }
+                }
+            }
+        }
+    }
+    if !large_rows.is_empty() {
+        let mut drop_slots = Vec::new();
+        for (slot_i, rowid, idx) in large_rows {
+            if let Some(item) = parse_gen_metadata_row_streaming_blob(conn, rowid, idx) {
+                parsed[slot_i] = item;
+            } else {
+                drop_slots.push(slot_i);
+            }
+        }
+        for slot_i in drop_slots.into_iter().rev() {
+            parsed.remove(slot_i);
+        }
+    }
+    parsed.reverse();
+    Ok((parsed, has_more))
 }
 
 fn query_tail_sig(conn: &Connection, c_last: i64) -> rusqlite::Result<Vec<TailRowSig>> {
@@ -1511,36 +1624,153 @@ fn query_gen_rows_all_streaming(
     Ok((parsed, total_cnt, first_idx, last_idx, tail_sig))
 }
 
-fn query_gen_rows_gt(
-    conn: &Connection,
-    c_last: i64,
-) -> rusqlite::Result<Vec<(i64, Option<Vec<u8>>)>> {
-    let mut stmt =
-        conn.prepare("SELECT idx, data FROM gen_metadata WHERE idx > ?1 ORDER BY idx ASC")?;
-    let mut rows = stmt.query(params![c_last])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let idx = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
-        let data = r.get_ref(1).ok().and_then(value_ref_to_bytes);
-        out.push((idx, data));
-    }
-    Ok(out)
+struct IncRangeResult {
+    parsed: Vec<GenMetrics>,
+    raw_count: usize,
+    first_idx: Option<i64>,
+    last_idx: Option<i64>,
+    /// Up to 2 newest raw row signatures ordered `[newest, penultimate]`.
+    last_two_sigs: Vec<TailRowSig>,
 }
 
-fn query_gen_rows_ge(
+/// Incremental range query strictly guarded by `STREAM_BLOB_THRESHOLD` (256 KiB):
+/// giant BLOB rows are NEVER materialized in full inside SQLite or Rust heap.
+fn query_gen_rows_range_streaming(
     conn: &Connection,
+    inclusive: bool,
     c_last: i64,
-) -> rusqlite::Result<Vec<(i64, Option<Vec<u8>>)>> {
-    let mut stmt =
-        conn.prepare("SELECT idx, data FROM gen_metadata WHERE idx >= ?1 ORDER BY idx ASC")?;
-    let mut rows = stmt.query(params![c_last])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let idx = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
-        let data = r.get_ref(1).ok().and_then(value_ref_to_bytes);
-        out.push((idx, data));
+) -> rusqlite::Result<IncRangeResult> {
+    let sql = if inclusive {
+        "SELECT rowid, idx, length(data), CASE WHEN length(data) <= ?2 THEN data ELSE NULL END \
+         FROM gen_metadata WHERE idx >= ?1 ORDER BY idx ASC"
+    } else {
+        "SELECT rowid, idx, length(data), CASE WHEN length(data) <= ?2 THEN data ELSE NULL END \
+         FROM gen_metadata WHERE idx > ?1 ORDER BY idx ASC"
+    };
+    let mut parsed: Vec<GenMetrics> = Vec::new();
+    let mut large_rows: Vec<(usize, i64, i64)> = Vec::new();
+    let mut raw_count: usize = 0;
+    let mut first_idx: Option<i64> = None;
+    let mut last_idx: Option<i64> = None;
+    let mut last_two_sigs: Vec<TailRowSig> = Vec::with_capacity(2);
+    let mut large_sig_refs: Vec<(usize, i64)> = Vec::new();
+
+    {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(params![c_last, STREAM_BLOB_THRESHOLD])?;
+        while let Some(r) = rows.next()? {
+            let rowid = r.get_ref(0).map(value_ref_to_i64).unwrap_or(0);
+            let idx = r.get_ref(1).map(value_ref_to_i64).unwrap_or(0);
+            let len_ref = r.get_ref(2)?;
+            let is_null = matches!(len_ref, ValueRef::Null);
+            let blob_len = if is_null { -1 } else { value_ref_to_i64(len_ref) };
+            let sig_for_row: TailRowSig;
+            let mut pending_large_sig = false;
+
+            if blob_len > STREAM_BLOB_THRESHOLD {
+                large_rows.push((parsed.len(), rowid, idx));
+                parsed.push(GenMetrics::default());
+                sig_for_row = TailRowSig {
+                    idx,
+                    len: blob_len,
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                };
+                pending_large_sig = true;
+            } else if blob_len > 0 {
+                let blob_opt: Option<&[u8]> = match r.get_ref(3).ok() {
+                    Some(ValueRef::Blob(b)) => Some(b),
+                    Some(ValueRef::Text(t)) => Some(t),
+                    _ => None,
+                };
+                sig_for_row = make_raw_row_sig(idx, blob_opt);
+                if let Some(blob) = blob_opt {
+                    if let Some(item) = parse_gen_metadata_row(idx, blob) {
+                        if item.total_in > 0 || item.output_tokens > 0 {
+                            parsed.push(item);
+                        }
+                    }
+                }
+            } else {
+                sig_for_row = make_raw_row_sig(idx, if is_null { None } else { Some(&[]) });
+            }
+
+            raw_count += 1;
+            if first_idx.is_none() {
+                first_idx = Some(idx);
+            }
+            last_idx = Some(idx);
+
+            // Track newest two raw rows as `[newest, penultimate]`
+            if last_two_sigs.len() == 2 {
+                last_two_sigs.swap(0, 1);
+                last_two_sigs[0] = sig_for_row;
+                large_sig_refs.retain(|(slot, _)| *slot == 0);
+                for (slot, _) in &mut large_sig_refs {
+                    *slot = 1;
+                }
+                if pending_large_sig {
+                    large_sig_refs.push((0, rowid));
+                }
+            } else if last_two_sigs.len() == 1 {
+                let prev = last_two_sigs.pop().unwrap();
+                last_two_sigs.push(sig_for_row);
+                last_two_sigs.push(prev);
+                for (slot, _) in &mut large_sig_refs {
+                    *slot = 1;
+                }
+                if pending_large_sig {
+                    large_sig_refs.push((0, rowid));
+                }
+            } else {
+                last_two_sigs.push(sig_for_row);
+                if pending_large_sig {
+                    large_sig_refs.push((0, rowid));
+                }
+            }
+        }
     }
-    Ok(out)
+
+    if !large_rows.is_empty() {
+        let mut drop_slots = Vec::new();
+        for (slot_i, rowid, idx) in large_rows {
+            if let Some(item) = parse_gen_metadata_row_streaming_blob(conn, rowid, idx) {
+                if item.total_in > 0 || item.output_tokens > 0 {
+                    parsed[slot_i] = item;
+                } else {
+                    drop_slots.push(slot_i);
+                }
+            } else {
+                drop_slots.push(slot_i);
+            }
+        }
+        for slot_i in drop_slots.into_iter().rev() {
+            parsed.remove(slot_i);
+        }
+    }
+    for (slot_i, rowid) in large_sig_refs {
+        if let Some(sig) = last_two_sigs.get_mut(slot_i) {
+            if let Some(reader) = SqliteBlobReader::open(conn, rowid) {
+                let hlen = reader.len.min(32);
+                let mut head = vec![0u8; hlen];
+                let mut tail = vec![0u8; hlen];
+                if reader.read_exact(0, &mut head) {
+                    sig.head = head;
+                }
+                if reader.read_exact(reader.len.saturating_sub(hlen), &mut tail) {
+                    sig.tail = tail;
+                }
+            }
+        }
+    }
+
+    Ok(IncRangeResult {
+        parsed,
+        raw_count,
+        first_idx,
+        last_idx,
+        last_two_sigs,
+    })
 }
 
 #[cfg(test)]
@@ -1769,6 +1999,157 @@ mod tests {
         assert_eq!(map["sub1"].nesting_depth, 1);
         assert_eq!(map["sub1"].not_fully_idle, 0);
 
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn incremental_giant_blob_streaming_cap_and_helium_tps() {
+        let td = env::temp_dir().join(format!(
+            "agy_sqlite_stream_cap_{}_{}",
+            std::process::id(),
+            crate::formatting::now_epoch_f64() as u64
+        ));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let cid = "conv_giant_blob";
+        let db_path = td.join(format!("{cid}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE trajectory_metadata_blob (data BLOB);",
+        )
+        .unwrap();
+        let b1 = build_gen_blob(5000, 40000, 300, 2, 3, 512_000, "Neon", "");
+        conn.execute("INSERT INTO gen_metadata(idx, data) VALUES (1, ?1)", params![b1])
+            .unwrap();
+
+        let mut reader = ConversationDbReader::new(td.clone());
+        assert_eq!(reader.read_full_history_arc(cid, true).len(), 1);
+
+        // Append a giant >300 KiB row containing helium model @ 500 t/s (1500 tok / 3s)
+        let mut usage = Vec::new();
+        usage.extend(pb_varint(2, 2000));
+        usage.extend(pb_varint(3, 1500));
+        usage.extend(pb_varint(5, 50_000));
+        let dur_t = pb_varint(1, 2);
+        let dur_s = pb_varint(1, 3);
+        let mut m1 = Vec::new();
+        m1.extend(pb_bytes(1, &vec![b'X'; 320 * 1024])); // giant payload skipped via sqlite3_blob_open
+        m1.extend(pb_bytes(4, &usage));
+        m1.extend(pb_bytes(11, &dur_t));
+        m1.extend(pb_bytes(12, &dur_s));
+        let mut kv = Vec::new();
+        kv.extend(pb_bytes(1, b"model_enum"));
+        kv.extend(pb_bytes(2, b"gemini-helium-xhigh"));
+        m1.extend(pb_bytes(20, &kv));
+        let b_giant = pb_bytes(1, &m1);
+        assert!(b_giant.len() as i64 > STREAM_BLOB_THRESHOLD);
+
+        conn.execute(
+            "INSERT INTO gen_metadata(idx, data) VALUES (2, ?1)",
+            params![b_giant],
+        )
+        .unwrap();
+        let h2 = reader.read_full_history_arc(cid, true);
+        assert_eq!(h2.len(), 2);
+        assert_eq!(h2[1].idx, 2);
+        assert_eq!(h2[1].output_tokens, 1500);
+        assert!((h2[1].tps.expect("helium 500 tps must be accepted") - 500.0).abs() < 1e-6);
+
+        // Verify FULL_CACHE_CAP == 8 eviction bound
+        for i in 0..12usize {
+            reader.full_cache.insert(
+                format!("cap_{i}"),
+                FullCacheEntry {
+                    access_seq: i as u64,
+                    last_access: Instant::now(),
+                    combined_key: String::new(),
+                    db_ino: 0,
+                    total_row_count: 0,
+                    min_idx: None,
+                    last_raw_idx: None,
+                    tail_sig: Vec::new(),
+                    gens: Arc::from(Vec::<GenMetrics>::new()),
+                },
+            );
+        }
+        reader.evict_full_if_needed();
+        assert!(reader.full_cache.len() <= FULL_CACHE_CAP);
+        assert!(reader.full_cache.contains_key("cap_11"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn tail_history_skips_count_and_handles_has_more_with_giant_blob() {
+        let td = env::temp_dir().join(format!(
+            "agy_sqlite_tail_more_{}_{}",
+            std::process::id(),
+            crate::formatting::now_epoch_f64() as u64
+        ));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let cid = "conv_tail_more";
+        let db_path = td.join(format!("{cid}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE trajectory_metadata_blob (data BLOB);",
+        )
+        .unwrap();
+        for i in 1..=39_i64 {
+            let b = build_gen_blob(1000, 40_000, 200, 1, 2, 512_000, "Neon", "");
+            conn.execute(
+                "INSERT INTO gen_metadata(idx, data) VALUES (?1, ?2)",
+                params![i, b],
+            )
+            .unwrap();
+        }
+        // Row 40: giant BLOB > 256 KiB
+        let mut usage = Vec::new();
+        usage.extend(pb_varint(2, 1500));
+        usage.extend(pb_varint(3, 600));
+        usage.extend(pb_varint(5, 48_000));
+        let dur_t = pb_varint(1, 2);
+        let dur_s = pb_varint(1, 3);
+        let mut m1 = Vec::new();
+        m1.extend(pb_bytes(1, &vec![b'Z'; 300 * 1024]));
+        m1.extend(pb_bytes(4, &usage));
+        m1.extend(pb_bytes(11, &dur_t));
+        m1.extend(pb_bytes(12, &dur_s));
+        let b40 = pb_bytes(1, &m1);
+        conn.execute(
+            "INSERT INTO gen_metadata(idx, data) VALUES (40, ?1)",
+            params![b40],
+        )
+        .unwrap();
+
+        let mut reader = ConversationDbReader::new(td.clone());
+        let st = reader.read_stats_ex(cid, true).unwrap();
+        assert_eq!(st.recent_gens.len(), DEFAULT_TAIL_ROWS as usize);
+        assert!(st.total_gen_rows > st.recent_gens.len());
+        assert_eq!(st.recent_gens.first().unwrap().idx, 9);
+        assert_eq!(st.recent_gens.last().unwrap().idx, 40);
+        assert_eq!(st.recent_gens.last().unwrap().output_tokens, 600);
+
+        let tail36 = reader.read_tail_history_ex(cid, 36);
+        assert_eq!(tail36.len(), 36);
+        assert_eq!(tail36.first().unwrap().idx, 5);
+        assert_eq!(tail36.last().unwrap().idx, 40);
+
+        let tail10_cached = reader.read_tail_history_ex(cid, 10);
+        assert_eq!(tail10_cached.len(), 10);
+        assert_eq!(tail10_cached.first().unwrap().idx, 31);
+        assert_eq!(tail10_cached.last().unwrap().idx, 40);
+
+        drop(conn);
         let _ = fs::remove_dir_all(&td);
     }
 }

@@ -1,11 +1,12 @@
 //! Tooltip text builders covering all 7+ HUD categories and 10-step conversation breakdowns.
 
+use crate::focus::resolve_focus;
 use crate::themes::{Rgb, ThemePalette};
 use monitor_core::constants::{cache_reason_cn, T1_CONSEC_MISS_THRESHOLD};
 use monitor_core::formatting::{
     epoch_to_local_mdhms, format_bytes_human, format_countdown, format_delta_tokens,
-    format_freshness_status, format_media_size, format_relative_age, format_tokens,
-    resolve_cache_visual_tier,
+    format_freshness_card_main, format_media_size, format_relative_age, format_thousands,
+    format_tokens, resolve_cache_visual_tier,
 };
 use monitor_core::models::{ConversationSummary, MonitorSnapshot};
 
@@ -43,16 +44,14 @@ pub fn build_status_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLine
     out
 }
 
-pub fn build_cache_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines {
+pub fn build_cache_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &ThemePalette) -> TipLines {
     let mut out = Vec::new();
-    let hit_s = snap
-        .primary_hit_rate
-        .map(|v| format!("{v:.1}%"))
-        .unwrap_or_else(|| "—".to_string());
-    out.push((format!("主对话最新缓存命中: {hit_s}"), t.text_primary, true));
-    if !snap.primary_hit_reason.is_empty() {
+    let focus = resolve_focus(snap, pinned);
+    let head_col = if focus.hit_avg10.is_some() { t.text_primary } else { t.orange };
+    out.push((focus.cache_tooltip_line(), head_col, true));
+    if !focus.hit_reason.is_empty() {
         out.push((
-            format!("分类说明: {}", cache_reason_cn(&snap.primary_hit_reason)),
+            format!("最新一步分类: {}", cache_reason_cn(focus.hit_reason)),
             t.cyan,
             false,
         ));
@@ -82,51 +81,52 @@ pub fn build_cache_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines
         ));
     }
     out.push((
-        "说明: 首轮/切号/切模/回溯/压缩/闲置/<32K/改规均识别为正常冷启，不误报红灯".to_string(),
+        "口径: 平均命中 = 近10步可缓存步 token 加权；首轮/切号/切模/回溯/压缩/闲置/<32K/改规为正常冷启，不计入也不误报".to_string(),
         t.text_muted,
         false,
     ));
     out
 }
 
-pub fn build_speed_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines {
+pub fn build_speed_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &ThemePalette) -> TipLines {
     let mut out = Vec::new();
-    let tps_s = snap
-        .primary_tps
-        .map(|v| format!("{v:.1} tok/s"))
-        .unwrap_or_else(|| "—".to_string());
-    let ttft_s = snap
-        .primary_ttft
-        .map(|v| format!("{v:.1}s"))
-        .unwrap_or_else(|| "—".to_string());
-    out.push((
-        format!("实时吞吐与首字延迟 ({})", snap.active_model),
-        t.cyan,
-        true,
-    ));
+    let focus = resolve_focus(snap, pinned);
+    let model = if focus.model.is_empty() { snap.active_model.as_str() } else { focus.model };
+    out.push((format!("平均速度与首字延迟 ({model})"), t.cyan, true));
+    for (i, line) in focus.speed_tooltip_lines().into_iter().enumerate() {
+        let col = if i == 0 {
+            if focus.speed_status == "slow" { t.orange } else { t.text_primary }
+        } else if line.contains("偏慢") {
+            t.orange
+        } else {
+            t.text_secondary
+        };
+        out.push((line, col, false));
+    }
     out.push((
         format!(
-            "吞吐: {tps_s} (分模型慢速线 <{:.0} t/s) | 首字 TTFT: {ttft_s} (基线 {:.0}s)",
-            snap.primary_effective_slow_tps_th, snap.primary_effective_slow_ttft_th
+            "分模型慢速线 <{:.0} t/s · 首字基线 {:.0}s",
+            focus.slow_tps_th, focus.slow_ttft_th
         ),
-        t.text_primary,
+        t.text_muted,
         false,
     ));
-    if let (Some(avg), Some(mx)) = (snap.primary_ttft_avg, snap.primary_ttft_max) {
-        out.push((format!("近 10 步 TTFT: 均 {avg:.1}s / 峰 {mx:.1}s"), t.text_secondary, false));
-    }
-    if snap.primary_large_ctx_ttft_allowance_sec > 0.0 {
+    let (allow, media_ex) = match focus.conv {
+        Some(c) => (c.large_ctx_ttft_allowance_sec, c.media_ttft_exempted),
+        None => (snap.primary_large_ctx_ttft_allowance_sec, snap.primary_media_ttft_exempted),
+    };
+    if allow > 0.0 {
         out.push((
-            format!(
-                "大上下文自适应校准: +{:.1}s（真实 TTFT 如实保留）",
-                snap.primary_large_ctx_ttft_allowance_sec
-            ),
+            format!("大上下文自适应校准: +{allow:.1}s（真实 TTFT 如实保留）"),
             t.text_muted,
             false,
         ));
     }
-    if snap.primary_media_ttft_exempted {
+    if media_ex {
         out.push(("多图大包上传已自动豁免 TTFT 暗限速误判".to_string(), t.green, false));
+    }
+    if !snap.model_stats.is_empty() {
+        out.push(("分模型（全对话池化·近30样本）：".to_string(), t.text_secondary, true));
     }
     for ms in snap.model_stats.iter().take(4) {
         let ta = match (ms.ttft_avg_sec, ms.ttft_max_sec) {
@@ -135,7 +135,7 @@ pub fn build_speed_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines
         };
         let tp = ms.tps_avg.map(|v| format!("{v:.0}t/s")).unwrap_or_else(|| "—".to_string());
         out.push((
-            format!("  • {} ({}步): 吞吐 {} | TTFT {}", ms.model, ms.step_count, tp, ta),
+            format!("  • {} ({}步): 平均速度 {} | TTFT {}", ms.model, ms.step_count, tp, ta),
             t.text_secondary,
             false,
         ));
@@ -143,26 +143,24 @@ pub fn build_speed_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines
     out
 }
 
-pub fn build_freshness_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines {
+pub fn build_freshness_tooltip(snap: &MonitorSnapshot, pinned: Option<&str>, t: &ThemePalette) -> TipLines {
     let mut out = Vec::new();
-    out.push((
-        format!(
-            "大上下文缓存保鲜监控（分模型窗: Carbon 180s / Neon 240s / 基准 {}s）",
-            snap.freshness_window_sec
-        ),
-        t.text_primary,
-        true,
-    ));
+    let focus = resolve_focus(snap, pinned);
+    out.push((focus.freshness_header(), t.text_primary, true));
     if snap.large_freshness_list.is_empty() {
         out.push(("当前暂无活跃大上下文主对话（≥100K）".to_string(), t.text_secondary, false));
         return out;
     }
     for fc in snap.large_freshness_list.iter().take(6) {
-        let (st_txt, col_k) = format_freshness_status(
+        let expire_left = fc
+            .freshness_remaining_sec
+            .map(|rem| rem.saturating_add(fc.freshness_rescue_sec.max(0)));
+        let (st_txt, col_k) = format_freshness_card_main(
+            &fc.freshness_zone,
             fc.freshness_remaining_sec,
-            &fc.freshness_invalid_reason,
-            90,
-            false,
+            expire_left,
+            fc.freshness_hit_prob_pct,
+            fc.consec_miss,
         );
         let col = match col_k {
             "green" => t.green,
@@ -175,8 +173,13 @@ pub fn build_freshness_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipL
         } else {
             format!("{} ({})", fc.title, fc.short_id)
         };
+        let st_full = if fc.freshness_zone == "invalid" && !fc.freshness_invalid_reason.is_empty() {
+            format!("{st_txt} · {}", fc.freshness_invalid_reason)
+        } else {
+            st_txt
+        };
         out.push((
-            format!("• {title_s} · {} {} → {st_txt}", fc.model, format_tokens(fc.context_tokens)),
+            format!("• {title_s} · {} {} → {st_full}", fc.model, format_tokens(fc.context_tokens)),
             col,
             false,
         ));
@@ -245,6 +248,47 @@ pub fn build_steps_tooltip(snap: &MonitorSnapshot, t: &ThemePalette) -> TipLines
     if !snap.daily_steps_limit_note.is_empty() {
         out.push((format!("自适应说明: {}", snap.daily_steps_limit_note), t.cyan, false));
     }
+    if snap.steps_capacity_envelope > 0 || !snap.steps_adaptive_basis.is_empty() {
+        let basis = match snap.steps_adaptive_basis.as_str() {
+            "envelope" => "本号已验证包络",
+            "peer_lift" => "同级多号托高",
+            "throttled" => "真限流收紧",
+            "cold_prior" => "冷启先验",
+            "quota_tight" => "低额度收紧",
+            "" | "default" => "默认建议值",
+            other => other,
+        };
+        let env = if snap.steps_capacity_envelope > 0 {
+            format!("本号已验证 {} · ", format_thousands(snap.steps_capacity_envelope as u64))
+        } else {
+            String::new()
+        };
+        out.push((
+            format!("容量包络: {env}依据 {basis} · 上限 {}", format_thousands(snap.daily_steps_alert as u64)),
+            t.text_primary,
+            false,
+        ));
+    }
+    if snap.steps_throttle_belief_pct > 0 {
+        out.push((
+            format!("真限流置信度 {}%（干净运行会逐小时自愈）", snap.steps_throttle_belief_pct),
+            if snap.steps_throttle_belief_pct >= 50 { t.orange } else { t.text_secondary },
+            false,
+        ));
+    }
+    if snap.steps_ignored_deg_events > 0 || snap.steps_refuted_deg_events > 0 {
+        out.push((
+            format!(
+                "已忽略假降级 {} 条 · 事后证伪 {} 条",
+                snap.steps_ignored_deg_events, snap.steps_refuted_deg_events
+            ),
+            t.text_muted,
+            false,
+        ));
+    }
+    if snap.steps_rate_limited_hold {
+        out.push(("平稳保护生效：单日回落上限 15%，保护线暂托稳不骤降".to_string(), t.cyan, false));
+    }
     for dl in snap.steps_detail_lines.iter().take(5) {
         out.push((format!("  {dl}"), t.text_muted, false));
     }
@@ -307,6 +351,19 @@ pub fn build_conversation_tooltip(c: &ConversationSummary, t: &ThemePalette) -> 
         ));
     }
     out.push((meta, t.text_primary, false));
+    let hit_avg_s = c
+        .hit_avg10
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| "冷启".to_string());
+    let tps_avg_s = c
+        .tps
+        .map(|v| format!("{v:.0} t/s"))
+        .unwrap_or_else(|| "—".to_string());
+    out.push((
+        format!("近10步: 平均命中 {hit_avg_s} · 平均速度 {tps_avg_s}"),
+        t.text_primary,
+        false,
+    ));
     if let Some(ref ptitle) = (!c.parent_title.is_empty()).then_some(&c.parent_title) {
         out.push((format!("所属主对话: {ptitle}"), t.text_muted, false));
     }

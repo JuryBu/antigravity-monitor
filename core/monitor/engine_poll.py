@@ -11,15 +11,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.account_ledger import _mask_short
 from core.config_store import sanitize_config
-from core.monitor.constants import HISTORY_RANGE_SPECS, T1_CONSEC_MISS_THRESHOLD
+from core.monitor.constants import FRESHNESS_RESCUE_WINDOW_SEC, HISTORY_RANGE_SPECS, T1_CONSEC_MISS_THRESHOLD
+from core.monitor.engine_diagnostics import _zone_with_rescue
+from core.monitor.freshness_stats import hash_cid as _fresh_hash_cid, iter_step_observations as _iter_fresh_obs
 from core.monitor.formatting import (
     _compute_freshness_zone,
     _format_freshness_invalid_reason,
     _is_light_immune_model,
     _normalize_tier_norm,
+    compute_cacheable_hit_avg,
     format_model_name,
     format_relative_age,
     is_severe_freshness_invalid,
+    is_step_discount_light_model,
     mask_email,
     resolve_model_freshness_window_sec,
     resolve_model_label,
@@ -111,6 +115,176 @@ class PollPipelineMixin:
             )
         finally:
             self._in_poll = False
+
+    def _apply_freshness_pipeline(
+        self,
+        now: float,
+        convs_bundle: List[Tuple[ConversationSummary, List[StepRecord], List[int]]],
+        top_convs: List[ConversationSummary],
+        convs: List[ConversationSummary],
+        target_conv: Optional[ConversationSummary],
+    ) -> None:
+        """Feed survival observations (one-shot 7d backfill, then O(new steps)) and refresh v8.1 per-conv fields."""
+        store = getattr(self, "_freshness_store", None)
+        min_cache_tok = int(self.config.get("min_cacheable_tokens", 32000))
+        if store is not None:
+            fed_map = self._fresh_fed_ts
+            horizon = now - 7.0 * 86400.0
+            if self._freshness_needs_backfill:
+                max_ts = 0.0
+                n_obs = 0
+                for c_b, all_st_b, _sc in convs_bundle:
+                    if not all_st_b:
+                        continue
+                    for fam, ts_o, gap_o, hit_o in _iter_fresh_obs(all_st_b, min_cache_tok, since_ts=horizon):
+                        if store.observe_bulk(fam, ts_o, gap_o, hit_o):
+                            n_obs += 1
+                            if ts_o > max_ts:
+                                max_ts = ts_o
+                    fed_map[c_b.conversation_id] = max(fed_map.get(c_b.conversation_id, 0.0), all_st_b[-1].timestamp)
+                if n_obs > 0:
+                    store.finish_backfill(max_ts)
+                self._freshness_needs_backfill = False
+            else:
+                for c_b, all_st_b, _sc in convs_bundle:
+                    if not all_st_b:
+                        continue
+                    cid = c_b.conversation_id
+                    last_fed = fed_map.get(cid, 0.0)
+                    if all_st_b[-1].timestamp <= last_fed:
+                        continue
+                    start = len(all_st_b) - 1
+                    while start > 0 and all_st_b[start - 1].timestamp > last_fed:
+                        start -= 1
+                    start = max(0, start - 1)
+                    cid_h = _fresh_hash_cid(cid)
+                    since_obs = max(last_fed + 1e-6, horizon)
+                    for fam, ts_o, gap_o, hit_o in _iter_fresh_obs(all_st_b[start:], min_cache_tok, since_ts=since_obs):
+                        store.observe(fam, cid_h, ts_o, gap_o, hit_o)
+                    fed_map[cid] = all_st_b[-1].timestamp
+                    fed_map.move_to_end(cid)
+            while len(fed_map) > 512:
+                fed_map.popitem(last=False)
+
+        large_th = max(32000, int(self.config.get("large_context_threshold", 60000)))
+        ui_getter = getattr(self, "get_last_user_input_ts", None)
+        seen_ids: set = set()
+        pool = list(top_convs) + list(convs) + ([target_conv] if target_conv is not None else [])
+        for c in pool:
+            if id(c) in seen_ids:
+                continue
+            seen_ids.add(id(c))
+            c.hit_avg10, c.hit_avg10_n = compute_cacheable_hit_avg(c.recent_steps)
+            if callable(ui_getter):
+                try:
+                    c.last_user_input_ts = float(ui_getter(c.conversation_id) or 0.0)
+                except Exception:
+                    c.last_user_input_ts = 0.0
+            if store is not None:
+                self._apply_dynamic_freshness(c, now, store, large_th)
+        for c in top_convs:
+            gens = c._scoped_gens_all
+            steps = c._scoped_steps_all
+            if gens and steps:
+                n_pair = min(len(gens), len(steps), 20)
+                stats, _fb = self._compute_robust_conv_tps_stats(
+                    gens[-n_pair:],
+                    fallback_model=c.model_raw or c.model,
+                    enum_map=self._model_enum_map,
+                    step_models=[s.model for s in steps[-n_pair:]],
+                )
+                c.tps_avg10_n = int(stats.samples)
+                c.tps_spread_pct = stats.spread_pct
+                c.tps_regime_shift = bool(stats.regime_shift)
+                if stats.value is not None:
+                    c.tps = stats.value
+
+    @staticmethod
+    def _apply_dynamic_freshness(c: ConversationSummary, now: float, store: Any, large_th: int) -> None:
+        """Overlay measured survival boundaries (T_safe / T_exp / hit probability) onto a large-context conversation."""
+        if c.is_carryover_preview or c.context_tokens < large_th:
+            return
+        curve = store.curve_for_model(c.model_raw or c.model)
+        elapsed = max(0.0, float(now) - float(c.latest_timestamp))
+        c.freshness_hit_prob_pct = curve.hit_prob_pct(elapsed)
+        if curve.is_prior:
+            # Cold start keeps the legacy static window and 90s rescue exactly
+            t_safe_p = int(c.freshness_window_sec or 210)
+            c.freshness_basis = "prior"
+            c.freshness_rescue_sec = FRESHNESS_RESCUE_WINDOW_SEC
+            c.freshness_expire_sec = t_safe_p + FRESHNESS_RESCUE_WINDOW_SEC
+            return
+        t_safe = int(curve.t_safe)
+        t_exp = int(curve.t_exp)
+        c.freshness_window_sec = t_safe
+        c.freshness_expire_sec = t_exp
+        c.freshness_rescue_sec = max(0, t_exp - t_safe)
+        c.freshness_basis = "measured"
+        latest_st = c.recent_steps[-1] if c.recent_steps else None
+        if c.freshness_invalid_reason:
+            c.freshness_zone = "invalid"
+            return
+        if latest_st is not None and latest_st.classification == "abnormal_miss":
+            if elapsed <= (t_exp + 300.0):
+                c.freshness_invalid_reason = _format_freshness_invalid_reason(c.consec_miss, latest_st.reason)
+                c.freshness_remaining_sec = None
+                c.freshness_zone = "invalid"
+            else:
+                c.freshness_remaining_sec = None
+                c.freshness_zone = ""
+            return
+        if elapsed <= (t_exp + 300.0):
+            diff = float(t_safe) - elapsed
+            c.freshness_remaining_sec = max(1, int(math.ceil(diff))) if diff > 0.0 else int(math.floor(diff))
+        else:
+            c.freshness_remaining_sec = None
+        c.freshness_zone = (
+            _zone_with_rescue(c.freshness_remaining_sec, c.freshness_invalid_reason, c.freshness_rescue_sec)
+            if c.freshness_remaining_sec is not None
+            else ""
+        )
+
+    def _select_primary_conversation(
+        self,
+        pool: List[ConversationSummary],
+        now: float,
+        fallback: Optional[ConversationSummary],
+    ) -> Optional[ConversationSummary]:
+        """Pinned focus is resolved in UI; here: latest real user input (<=1800s) among mains active <=600s,
+        otherwise the newest step with a 45s anti-flap hold on the previous primary."""
+        cands = [c for c in pool if (not c.is_subagent) and (now - c.latest_timestamp) <= 600.0]
+        sel: Optional[ConversationSummary]
+        if not cands:
+            sel = fallback
+        else:
+            with_input = [
+                c for c in cands if c.last_user_input_ts > 0.0 and (now - c.last_user_input_ts) <= 1800.0
+            ]
+            if with_input:
+                sel = max(with_input, key=lambda c: (c.last_user_input_ts, c.latest_timestamp))
+            else:
+                newest = max(cands, key=lambda c: c.latest_timestamp)
+                sel = newest
+                prev_cid = getattr(self, "_last_primary_cid", "")
+                if prev_cid and newest.conversation_id != prev_cid:
+                    prev_c = next((c for c in cands if c.conversation_id == prev_cid), None)
+                    if prev_c is not None and (now - prev_c.latest_timestamp) < 45.0:
+                        sel = prev_c
+        self._last_primary_cid = sel.conversation_id if sel is not None else ""
+        return sel
+
+    def _maybe_save_freshness_store(self, now: float) -> None:
+        store = getattr(self, "_freshness_store", None)
+        path = getattr(self, "freshness_stats_path", None)
+        if store is None or path is None or self.read_only or not store.is_dirty():
+            return
+        if self._fresh_last_save_ts > 0.0 and (now - self._fresh_last_save_ts) < 60.0:
+            return
+        self._fresh_last_save_ts = now
+        try:
+            store.save_to_path(str(path))
+        except OSError:
+            pass
 
     def _poll_locked_body(
         self,
@@ -334,11 +508,19 @@ class PollPipelineMixin:
 
         for idx_conv, (conv_id, tp, prefetched_stamp) in enumerate(all_recent):
             self._maybe_yield_for_ui()
-            raw_steps, has_user_explicit, has_subagent_marker = self._read_transcript_cached(
-                conv_id,
-                tp,
-                prefetched_stamp=prefetched_stamp,
-            )
+            try:
+                raw_steps, has_user_explicit, has_subagent_marker = self._read_transcript_cached(
+                    conv_id,
+                    tp,
+                    prefetched_stamp=prefetched_stamp,
+                    lookback_cutoff=lookback_cutoff,
+                )
+            except TypeError:
+                raw_steps, has_user_explicit, has_subagent_marker = self._read_transcript_cached(
+                    conv_id,
+                    tp,
+                    prefetched_stamp=prefetched_stamp,
+                )
             if not raw_steps:
                 continue
 
@@ -522,7 +704,7 @@ class PollPipelineMixin:
                     raw_in_s = max(0, int(s.input_tokens if is_slot_s else (s.get("input_tokens", 0) or 0)))
                     if raw_m_s:
                         res_m_s = resolve_model_label(raw_m_s, enum_map=self._model_enum_map)
-                        is_lt_s = _is_light_immune_model(res_m_s)
+                        is_lt_s = is_step_discount_light_model(res_m_s)
                         is_p3_s = self._classify_model_pool(res_m_s, raw_m_s) == "3p"
                         if is_p3_s:
                             d_total_p3_24h += 1
@@ -769,6 +951,7 @@ class PollPipelineMixin:
 
         top_convs = [b[0] for b in top_bundles]
         convs = [b[0] for b in convs_bundle]
+        self._apply_freshness_pipeline(now, convs_bundle, top_convs, convs, target_conv)
 
         main_convs = [c for c in top_convs if not c.is_subagent]
         primary = main_convs[0] if main_convs else (top_convs[0] if top_convs else None)
@@ -846,6 +1029,10 @@ class PollPipelineMixin:
         min_fresh_invalid = ""
         min_fresh_window_sec = int(self.config.get("freshness_window_sec", 210))
         min_fresh_zone = ""
+        min_fresh_rescue_sec = FRESHNESS_RESCUE_WINDOW_SEC
+        min_fresh_expire_sec = 0
+        min_fresh_hit_prob: Optional[int] = None
+        min_fresh_basis = ""
         expiring_soon_count = 0
         if large_freshness:
             for _fc in large_freshness[:12]:
@@ -859,6 +1046,10 @@ class PollPipelineMixin:
             min_fresh_invalid = head_f.freshness_invalid_reason
             min_fresh_window_sec = head_f.freshness_window_sec
             min_fresh_zone = head_f.freshness_zone
+            min_fresh_rescue_sec = int(head_f.freshness_rescue_sec or FRESHNESS_RESCUE_WINDOW_SEC)
+            min_fresh_expire_sec = int(head_f.freshness_expire_sec or 0)
+            min_fresh_hit_prob = head_f.freshness_hit_prob_pct
+            min_fresh_basis = head_f.freshness_basis
             expiring_soon_count = sum(
                 1 for fc in large_freshness if fc.freshness_zone in ("invalid", "rescue", "warn")
             )
@@ -944,7 +1135,15 @@ class PollPipelineMixin:
                             for ev in p_notable_ann
                             if ev.category == "timeout" and ev.is_proxy_outage_timeout and not ev.is_heavy_media_timeout
                         )
-                        p_server_to = max(0, p_log["timeout"] - p_heavy_to - p_proxy_to)
+                        p_non_srv_to = sum(
+                            1
+                            for ev in p_notable_ann
+                            if ev.category == "timeout"
+                            and (not ev.is_heavy_media_timeout)
+                            and (not ev.is_proxy_outage_timeout)
+                            and getattr(ev, "timeout_kind", "inference_server") != "inference_server"
+                        )
+                        p_server_to = max(0, p_log["timeout"] - p_heavy_to - p_proxy_to - p_non_srv_to)
                         p_consec = 0
                         p_freq_t1 = False
                         for c in top_convs:
@@ -1067,6 +1266,10 @@ class PollPipelineMixin:
             min_fresh_invalid = head_f.freshness_invalid_reason
             min_fresh_window_sec = head_f.freshness_window_sec
             min_fresh_zone = head_f.freshness_zone
+            min_fresh_rescue_sec = int(head_f.freshness_rescue_sec or FRESHNESS_RESCUE_WINDOW_SEC)
+            min_fresh_expire_sec = int(head_f.freshness_expire_sec or 0)
+            min_fresh_hit_prob = head_f.freshness_hit_prob_pct
+            min_fresh_basis = head_f.freshness_basis
             expiring_soon_count = sum(
                 1 for fc in large_freshness if fc.freshness_zone in ("invalid", "rescue", "warn")
             )
@@ -1083,7 +1286,8 @@ class PollPipelineMixin:
             total_matched_sub = max(matched_in_eff_range_sub, len(eval_subs))
             total_matched_conversations = max(matched_in_eff_range_total, total_matched_main + total_matched_sub)
 
-        eval_primary = eval_mains[0] if eval_mains else (recent_active[0] if recent_active else None)
+        fallback_primary = eval_mains[0] if eval_mains else (recent_active[0] if recent_active else None)
+        eval_primary = self._select_primary_conversation(recent_active, now, fallback_primary)
         active_model = eval_primary.model if eval_primary else "等待请求"
         primary_hit = eval_primary.latest_hit_rate if eval_primary else None
         primary_last_step = eval_primary.recent_steps[-1] if (eval_primary and eval_primary.recent_steps) else None
@@ -1107,6 +1311,12 @@ class PollPipelineMixin:
         )
         primary_media_ttft_exempted = bool(eval_primary.media_ttft_exempted) if eval_primary else False
         primary_large_ctx_allow = float(eval_primary.large_ctx_ttft_allowance_sec) if eval_primary else 0.0
+        primary_conversation_id = eval_primary.conversation_id if eval_primary is not None else ""
+        primary_hit_avg10 = eval_primary.hit_avg10 if eval_primary is not None else None
+        primary_hit_avg10_n = int(eval_primary.hit_avg10_n) if eval_primary is not None else 0
+        primary_tps_avg10_n = int(eval_primary.tps_avg10_n) if eval_primary is not None else 0
+        primary_tps_spread_pct = eval_primary.tps_spread_pct if eval_primary is not None else None
+        primary_tps_regime_shift = bool(eval_primary.tps_regime_shift) if eval_primary is not None else False
 
         # Build read-only carryover previews for main windows active in the last 10m under a prior account
         # (strictly excluded from active_conversations, health rating, freshness, steps, and model_stats).
@@ -1204,6 +1414,14 @@ class PollPipelineMixin:
             for ev in annotated_notable
             if ev.category == "timeout" and ev.is_proxy_outage_timeout and not ev.is_heavy_media_timeout
         )
+        non_server_timeout_count = sum(
+            1
+            for ev in annotated_notable
+            if ev.category == "timeout"
+            and (not ev.is_heavy_media_timeout)
+            and (not ev.is_proxy_outage_timeout)
+            and getattr(ev, "timeout_kind", "inference_server") != "inference_server"
+        )
         recent_verify_403 = sum(
             1
             for ev in annotated_notable
@@ -1226,13 +1444,20 @@ class PollPipelineMixin:
                 for s in (c._scoped_steps_all or c.recent_steps)
                 if s.timestamp > last_verify_403_ts + 1.0
             )
-        # Recompute last_t2_error_ts strictly excluding heavy-media & proxy-outage timeouts so they never trigger/reset server T2!
+        def _is_server_inf_timeout(ev: LogEvent) -> bool:
+            return bool(
+                ev.category == "timeout"
+                and (not ev.is_heavy_media_timeout)
+                and (not ev.is_proxy_outage_timeout)
+                and getattr(ev, "timeout_kind", "inference_server") == "inference_server"
+            )
+
+        # Recompute last_t2_error_ts strictly excluding heavy-media, proxy-outage, unverified & network-disconnect timeouts!
         last_t2_error_ts = max(
             (
                 ev.timestamp
                 for ev in annotated_notable
-                if ev.category == "503"
-                or (ev.category == "timeout" and not ev.is_heavy_media_timeout and not ev.is_proxy_outage_timeout)
+                if ev.category == "503" or _is_server_inf_timeout(ev)
             ),
             default=0.0,
         )
@@ -1240,21 +1465,13 @@ class PollPipelineMixin:
             (
                 ev.model
                 for ev in reversed(annotated_notable)
-                if (
-                    ev.category == "503"
-                    or (ev.category == "timeout" and not ev.is_heavy_media_timeout and not ev.is_proxy_outage_timeout)
-                )
-                and ev.model
+                if (ev.category == "503" or _is_server_inf_timeout(ev)) and ev.model
             ),
             "",
         )
         notable_events = annotated_notable[-3:]
         latest_server_timeout_ev = next(
-            (
-                ev
-                for ev in reversed(annotated_notable)
-                if ev.category == "timeout" and not ev.is_heavy_media_timeout and not ev.is_proxy_outage_timeout
-            ),
+            (ev for ev in reversed(annotated_notable) if _is_server_inf_timeout(ev)),
             None,
         )
         latest_heavy_timeout_ev = next(
@@ -1426,6 +1643,18 @@ class PollPipelineMixin:
         steps_high_deg_capped = False
         steps_high_deg_ref_steps = 0
         account_tier_norm = ""
+        steps_capacity_envelope = 0
+        steps_adaptive_basis = "default"
+        steps_throttle_belief_pct = 0
+        steps_ignored_deg_events = 0
+        steps_refuted_deg_events = 0
+        steps_rate_limited_hold = False
+        steps_anchor_alert = 0
+        anchor_prev_v3: Optional[Tuple[int, float]] = (
+            self._ledger.get_adaptive_anchor(resolved_account)
+            if (resolved_account and hasattr(self._ledger, "get_adaptive_anchor"))
+            else None
+        )
 
         def _is_isolated_t1_in_convs(culprit_cid: str, t1_ts_val: float) -> bool:
             """Causal window [t1_ts-120s, t1_ts+600s] check: another main conv has >=1 hit >= t1_ts & (>=10 hits or >=80%)."""
@@ -1509,6 +1738,7 @@ class PollPipelineMixin:
                         "lt": min(cnt_live, llt),
                         "p3": min(cnt_live, lp3),
                         "uc": luc,
+                        "src": 0,
                     }
                 else:
                     merged_s = max(int(prev_r.get("steps", 0) or 0), cnt_live)
@@ -1522,6 +1752,7 @@ class PollPipelineMixin:
                         "lt": min(merged_s, max(int(prev_r.get("lt", 0) or 0), llt)),
                         "p3": min(merged_s, max(int(prev_r.get("p3", 0) or 0), lp3)),
                         "uc": max(int(prev_r.get("uc", 0) or 0), luc),
+                        "src": int(prev_r.get("src", 0) or 0),
                     }
 
             # Reflect today's live T1 degradations with [t1_ts-120s, t1_ts+600s] causal t1_single vs t1_multi classification
@@ -1553,8 +1784,9 @@ class PollPipelineMixin:
                 steps_for_hk = max(
                     int(prev_r.get("steps", 0) or 0) if prev_r else 0,
                     int(account_24h_utc_buckets.get(deg_hk, 0) or 0),
-                    1,
                 )
+                if steps_for_hk <= 0:
+                    continue
                 prev_deg = bool(prev_r.get("degraded", False)) if prev_r else False
                 prev_dk = str(prev_r.get("dk", "") or "") if prev_r else ""
                 if is_single_t1:
@@ -1577,6 +1809,7 @@ class PollPipelineMixin:
                     "lt": int(prev_r.get("lt", 0) or 0) if prev_r else 0,
                     "p3": int(prev_r.get("p3", 0) or 0) if prev_r else 0,
                     "uc": int(prev_r.get("uc", 0) or 0) if prev_r else 0,
+                    "src": int(prev_r.get("src", 0) or 0) if (prev_r and new_deg_v) else 0,
                 }
 
             live_wk_burn_v2: Optional[float] = None
@@ -1618,6 +1851,9 @@ class PollPipelineMixin:
                     nonlocal steps_pool_24h, steps_gemini_24h, steps_3p_24h
                     nonlocal steps_quota_headroom, steps_soft_over_limit, steps_low_quota_tightened
                     nonlocal steps_high_deg_capped, steps_high_deg_ref_steps
+                    nonlocal steps_capacity_envelope, steps_adaptive_basis, steps_throttle_belief_pct
+                    nonlocal steps_ignored_deg_events, steps_refuted_deg_events, steps_rate_limited_hold
+                    nonlocal steps_anchor_alert
                     res_v2 = adaptive_v2_fn(
                         base_steps_warn,
                         base_steps_alert,
@@ -1636,6 +1872,8 @@ class PollPipelineMixin:
                         weekly_burn_pct_per_hour=live_wk_burn_v2,
                         will_exhaust_before_reset=live_quota_for_v2[3],
                         last_1h_steps=last_1h_steps,
+                        a_prev=(anchor_prev_v3[0] if anchor_prev_v3 else None),
+                        a_prev_ts=(anchor_prev_v3[1] if anchor_prev_v3 else None),
                     )
                     eff_steps_warn = res_v2.warn_limit
                     eff_steps_alert = res_v2.alert_limit
@@ -1661,22 +1899,17 @@ class PollPipelineMixin:
                     steps_low_quota_tightened = bool(res_v2.low_quota_tightened)
                     steps_high_deg_capped = bool(getattr(res_v2, "high_deg_capped", False))
                     steps_high_deg_ref_steps = int(getattr(res_v2, "high_deg_ref_steps", 0) or 0)
+                    steps_capacity_envelope = int(getattr(res_v2, "capacity_envelope", 0) or 0)
+                    steps_adaptive_basis = str(getattr(res_v2, "adaptive_basis", "default") or "default")
+                    steps_throttle_belief_pct = int(getattr(res_v2, "throttle_belief_pct", 0) or 0)
+                    steps_ignored_deg_events = int(getattr(res_v2, "ignored_deg_events", 0) or 0)
+                    steps_refuted_deg_events = int(getattr(res_v2, "refuted_deg_events", 0) or 0)
+                    steps_rate_limited_hold = bool(getattr(res_v2, "rate_limited_hold", False))
+                    steps_anchor_alert = int(getattr(res_v2, "anchor_alert", 0) or 0)
 
                 _apply_adaptive_v2("T0")
-                # Fallback to legacy daily_step_profiles ONLY when zero hourly buckets exist yet
-                if (not own_hourly_v2) and hist_days and steps_limit_mode == "default":
-                    (
-                        eff_steps_warn,
-                        eff_steps_alert,
-                        steps_limit_mode,
-                        steps_limit_note,
-                        acct_hist_safe_peak,
-                    ) = compute_adaptive_daily_steps_limits(
-                        base_steps_warn,
-                        base_steps_alert,
-                        hist_days,
-                        recent_recovery_steps=0,
-                    )
+                # v3: never fall back to legacy daily_step_profiles (their degraded_at values carry pre-v3
+                # false T2 pollution); without hourly buckets v3 keeps the configured base line.
             else:
                 recent_recov_steps = self._compute_recent_unsettled_recovery_steps(own_hourly_v2, now)
                 (
@@ -1732,6 +1965,7 @@ class PollPipelineMixin:
             t2_affected_model=t2_affected_model,
             recent_verify_403=recent_verify_403,
             post_verify_403_main_steps=post_verify_403_main_steps,
+            non_server_timeout_count=non_server_timeout_count,
         )
 
         # Lock adaptive thresholds against live non-T0 grades (T1/T2/T3 forbids relaxation/unban; non-T0 clears soft_over_limit)
@@ -1756,6 +1990,17 @@ class PollPipelineMixin:
                     hist_days,
                     recent_recovery_steps=0,
                 )
+
+        # Persist the v3 anchor (never while the daily anti-drop floor is holding the line up)
+        if (
+            resolved_account
+            and adaptive_v2_fn is not None
+            and is_live_30m
+            and steps_anchor_alert > 0
+            and (not steps_rate_limited_hold)
+            and hasattr(self._ledger, "set_adaptive_anchor")
+        ):
+            self._ledger.set_adaptive_anchor(resolved_account, steps_anchor_alert, now)
 
         # Ensure IDLE offline state never leaks stale log/outage/T2 error fields
         if grade == "IDLE" and not is_custom_account_view:
@@ -1796,6 +2041,42 @@ class PollPipelineMixin:
                         deg_ts = t3_ts
 
             is_live_t1_isolated_single = False
+            # Ledger gate (1:1 with Rust engine.rs):
+            # - Verified >=2 inference HTTP 503 immediately enters ledger (deg_src=1, deg_ts=last_verified_503_ts)
+            # - Pure Stage-1 conversation-bound inference timeouts >=2 require >=120s unrecovered & no fast non-light main step (deg_src=2)
+            ledger_confirmed = True
+            deg_src_code = 0
+            if grade == "T2":
+                verified_503_evs = [
+                    ev for ev in annotated_notable
+                    if ev.category == "503" and getattr(ev, "is_verified_inference_503", True)
+                ]
+                stage1_to_evs = [
+                    ev for ev in annotated_notable
+                    if _is_server_inf_timeout(ev) and getattr(ev, "is_stage1_bound", False)
+                ]
+                post_t2_main_ok = any(
+                    (not _is_light_immune_model(m.model)) and int(getattr(m, "main_fast_healthy_post_steps", 0) or 0) >= 1
+                    for m in model_stats
+                )
+                if len(verified_503_evs) >= 2:
+                    ledger_confirmed = True
+                    deg_src_code = 1
+                    deg_ts = max(ev.timestamp for ev in verified_503_evs)
+                elif len(stage1_to_evs) >= 2:
+                    last_s1_to_ts = max(ev.timestamp for ev in stage1_to_evs)
+                    if last_s1_to_ts > 0.0 and (now - last_s1_to_ts) >= 120.0 and (not post_t2_main_ok):
+                        ledger_confirmed = True
+                        deg_src_code = 2
+                        deg_ts = last_s1_to_ts
+                    else:
+                        ledger_confirmed = False
+                        deg_src_code = 0
+                else:
+                    ledger_confirmed = False
+                    deg_src_code = 0
+            elif grade == "T3":
+                deg_src_code = 1
             if grade == "T1" and deg_ts > 0.0:
                 deg_h_chk = int(deg_ts // 3600)
                 same_hour_t1_cids = {
@@ -1825,6 +2106,7 @@ class PollPipelineMixin:
             persist_buckets = {hk: cnt for hk, cnt in account_24h_utc_buckets.items() if hk > left_edge_h and cnt > 0}
             degraded_hours: Optional[Dict[int, Optional[int]]] = None
             degraded_kinds: Optional[Dict[int, str]] = None
+            degraded_srcs: Optional[Dict[int, int]] = None
             target_deg_h: Optional[int] = None
             if is_deg_grade and deg_ts > 0.0:
                 deg_h = int(deg_ts // 3600)
@@ -1859,6 +2141,7 @@ class PollPipelineMixin:
                 # Never attribute a prior-day lingering degradation, isolated t1_single, or idle-period unanchored T2 to today's daily profile!
                 is_today_degraded = (
                     is_deg_grade
+                    and ledger_confirmed
                     and (not is_live_t1_isolated_single)
                     and (deg_ts > 0.0)
                     and (deg_ts >= today_start)
@@ -1872,7 +2155,7 @@ class PollPipelineMixin:
                     is_degraded=is_today_degraded,
                 )
 
-            if is_deg_grade and deg_ts > 0.0 and target_deg_h is not None:
+            if is_deg_grade and deg_ts > 0.0 and target_deg_h is not None and ledger_confirmed:
                 if target_deg_h not in persist_buckets and account_24h_utc_buckets.get(target_deg_h, 0) > 0:
                     persist_buckets[target_deg_h] = account_24h_utc_buckets[target_deg_h]
                 if grade == "T1" and is_live_t1_isolated_single:
@@ -1898,6 +2181,8 @@ class PollPipelineMixin:
                     degraded_hours = {target_deg_h: frozen_at}
                     dk_code = "t3" if grade == "T3" else ("t2" if grade == "T2" else "t1_multi")
                     degraded_kinds = {target_deg_h: dk_code}
+                    if deg_src_code > 0:
+                        degraded_srcs = {target_deg_h: deg_src_code}
 
             persist_meta: Dict[int, Dict[str, Any]] = {}
             for hk_p in persist_buckets:
@@ -1920,6 +2205,7 @@ class PollPipelineMixin:
                         hour_meta=persist_meta or None,
                         degraded_kinds=degraded_kinds,
                         deg_min=_tier_deg_min(account_tier_norm),
+                        degraded_srcs=degraded_srcs,
                     )
                 except TypeError:
                     self._ledger.record_hourly_step_buckets(
@@ -1979,6 +2265,8 @@ class PollPipelineMixin:
         primary_ttft_avg = eval_primary.ttft_avg_sec if eval_primary else None
         primary_ttft_max = eval_primary.ttft_max_sec if eval_primary else None
         primary_recent_ttfts = list(eval_primary.recent_ttfts) if eval_primary else []
+
+        self._maybe_save_freshness_store(now)
 
         # Release temporary per-poll full step/gen lists before crossing thread boundary into UI snapshot
         for _c in convs:
@@ -2125,4 +2413,20 @@ class PollPipelineMixin:
             steps_high_deg_capped=steps_high_deg_capped,
             steps_high_deg_ref_steps=steps_high_deg_ref_steps,
             account_tier_norm=account_tier_norm,
+            primary_conversation_id=primary_conversation_id,
+            primary_hit_avg10=primary_hit_avg10,
+            primary_hit_avg10_n=primary_hit_avg10_n,
+            primary_tps_avg10_n=primary_tps_avg10_n,
+            primary_tps_spread_pct=primary_tps_spread_pct,
+            primary_tps_regime_shift=primary_tps_regime_shift,
+            min_freshness_rescue_sec=min_fresh_rescue_sec,
+            min_freshness_expire_sec=min_fresh_expire_sec,
+            min_freshness_hit_prob_pct=min_fresh_hit_prob,
+            min_freshness_basis=min_fresh_basis,
+            steps_capacity_envelope=steps_capacity_envelope,
+            steps_adaptive_basis=steps_adaptive_basis,
+            steps_throttle_belief_pct=steps_throttle_belief_pct,
+            steps_ignored_deg_events=steps_ignored_deg_events,
+            steps_refuted_deg_events=steps_refuted_deg_events,
+            steps_rate_limited_hold=steps_rate_limited_hold,
         )

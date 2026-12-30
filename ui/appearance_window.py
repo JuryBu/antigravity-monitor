@@ -1154,7 +1154,7 @@ class AppearanceStudioWindow:
         rem_h = max(40, h - row2_y - pad)
         mid_x = w // 2
         cv.create_rectangle(pad, row2_y, mid_x - 3, row2_y + rem_h, fill=t["card_bg"], outline=t["border_soft"])
-        cv.create_text(pad + 8, row2_y + 13, text="实时吞吐诊断", anchor="w", fill=t["text_secondary"], font=(UI_FONT, 7))
+        cv.create_text(pad + 8, row2_y + 13, text="平均速度诊断", anchor="w", fill=t["text_secondary"], font=(UI_FONT, 7))
         cv.create_text(pad + 8, row2_y + 31, text="152.4 tok/s", anchor="w", fill=t["text_primary"], font=(MONO_FONT, 9, "bold"))
 
         cv.create_rectangle(mid_x + 3, row2_y, w - pad, row2_y + rem_h, fill=t["card_bg"], outline=t["border_soft"])

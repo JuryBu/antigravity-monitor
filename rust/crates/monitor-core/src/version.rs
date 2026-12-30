@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::Path;
 
-pub const APP_VERSION: &str = "8.0.0";
+pub const APP_VERSION: &str = "8.1.0";
 pub const DEFAULT_UPDATE_REPO: &str = "JuryBu/antigravity-monitor";
 pub const DEFAULT_UPDATE_BRANCH: &str = "main";
 

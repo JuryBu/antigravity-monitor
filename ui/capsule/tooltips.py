@@ -28,8 +28,13 @@ from ui.capsule.formatters import (
     _format_beijing_reset_clock,
     _format_duration_short,
     _resolve_reset_remaining_sec,
+    focus_cache_tooltip_line,
+    focus_freshness_header,
+    focus_speed_tooltip_lines,
     format_freshness_status,
+    resolve_focus,
 )
+from core.monitor.formatting import format_freshness_card_main
 from ui.detail_window import ConversationDetailWindow
 from ui.win32_topmost import _apply_win11_rounded_corners, _get_virtual_screen_bounds
 
@@ -155,20 +160,14 @@ class CapsuleTooltipsMixin:
             self._show_text_tooltip(text, event)
 
     def _build_cache_tooltip_text(self, snap: MonitorSnapshot) -> str:
-        pinned = None
-        if self._pinned_conv_id:
-            pinned = next((c for c in snap.active_conversations if c.conversation_id == self._pinned_conv_id), None)
-        if pinned is not None:
-            hit = pinned.latest_hit_rate
-            reason = pinned.latest_cache_reason or (pinned.recent_steps[-1].reason if pinned.recent_steps else "")
-            target_s = f"已聚焦对话 {pinned.short_id}" + (f" ({truncate_display_width(pinned.title, 18)})" if pinned.title else "")
+        focus = resolve_focus(snap, self._pinned_conv_id)
+        conv = focus.conv
+        reason = focus.hit_reason
+        if focus.is_pinned and conv is not None:
+            target_s = f"已聚焦对话 {conv.short_id}" + (f" ({truncate_display_width(conv.title, 18)})" if conv.title else "")
+        elif conv is not None:
+            target_s = f"当前主对话 {conv.short_id} ({focus.model})" if focus.model else f"当前主对话 {conv.short_id}"
         else:
-            hit = snap.primary_hit_rate
-            reason = getattr(snap, "primary_hit_reason", "") or (
-                next((c.recent_steps[-1].reason for c in snap.active_conversations if not c.is_subagent and c.recent_steps), "")
-                if snap.active_conversations
-                else ""
-            )
             target_s = f"当前主对话 ({snap.active_model})" if snap.active_model else "当前主对话"
         reason_cn = CACHE_REASON_CN_MAP.get(reason, _CACHE_REASON_CN_FALLBACK.get(reason, reason or "待采样"))
         explain_map = {
@@ -185,15 +184,16 @@ class CapsuleTooltipsMixin:
             "partial_miss": "只命中了一小部分前缀，大部分历史缓存丢失，属于异常掉缓存。",
             "abnormal_zero": "本应命中的历史缓存完全没用上，属于异常掉缓存。",
         }
-        hit_txt = f"{hit:.1f}%" if hit is not None else "暂无采样"
         lines = [
-            f"主对话缓存状态（{target_s}）:",
-            f"  最新命中: {hit_txt} · {reason_cn}",
+            f"缓存状态（{target_s}）:",
+            f"  {focus_cache_tooltip_line(focus)}",
+            f"  最新一步分类: {reason_cn}",
         ]
         if reason in explain_map:
             lines.append(f"  说明: {explain_map[reason]}")
         if snap.wasted_cold_tokens_total > 0:
             lines.append(f"  冷算损耗: 近期异常掉缓存额外多耗约 {format_tokens(snap.wasted_cold_tokens_total)} 输入")
+        lines.append("  口径: 平均命中 = 近10步可缓存步 token 加权，预期冷启不计入；颜色跟随最新一步")
         return "\n".join(lines)
 
     def _show_cache_tooltip(self, event: tk.Event) -> None:
@@ -390,6 +390,28 @@ class CapsuleTooltipsMixin:
 
         if gem_24h > 0 or p3_24h > 0:
             lines.append(f"  分池统计: Gemini {gem_24h} 步 / Claude·GPT {p3_24h} 步")
+        cap_env = int(getattr(snap, "steps_capacity_envelope", 0) or 0)
+        ad_basis = str(getattr(snap, "steps_adaptive_basis", "") or "")
+        if cap_env > 0 or ad_basis:
+            basis_cn = {
+                "envelope": "本号已验证包络",
+                "peer_lift": "同级多号托高",
+                "throttled": "真限流收紧",
+                "cold_prior": "冷启先验",
+                "quota_tight": "低额度收紧",
+                "default": "默认建议值",
+            }.get(ad_basis, ad_basis or "默认建议值")
+            env_part = f"本号已验证 {cap_env:,} · " if cap_env > 0 else ""
+            lines.append(f"  容量包络: {env_part}依据 {basis_cn} · 上限 {int(snap.daily_steps_alert):,}")
+        belief_pct = int(getattr(snap, "steps_throttle_belief_pct", 0) or 0)
+        if belief_pct > 0:
+            lines.append(f"  真限流置信度: {belief_pct}%（干净运行会逐小时自愈）")
+        ign_n = int(getattr(snap, "steps_ignored_deg_events", 0) or 0)
+        ref_n = int(getattr(snap, "steps_refuted_deg_events", 0) or 0)
+        if ign_n > 0 or ref_n > 0:
+            lines.append(f"  降级自愈: 已忽略假降级 {ign_n} 条 · 事后证伪 {ref_n} 条")
+        if bool(getattr(snap, "steps_rate_limited_hold", False)):
+            lines.append("  平稳保护生效: 单日回落上限 15%，保护线暂托稳不骤降")
         lines.append(f"  近24h拆解: 主对话 {eff_main} 步 / 子代理 {eff_sub} 步 │ 近 1h {snap.last_1h_steps} 步")
         if eff_pk_steps > 0 and eff_pk_label:
             lines.append(f"  峰值时段: {eff_pk_label} ({eff_pk_steps} 步)")
@@ -504,24 +526,37 @@ class CapsuleTooltipsMixin:
 
     def _build_model_stats_tooltip_text(self, snap: MonitorSnapshot) -> str:
         lines: List[str] = []
-        if snap.primary_speed_status == "slow":
+        focus = resolve_focus(snap, self._pinned_conv_id)
+        lines.append(f"平均速度与首字延迟 ({focus.model or snap.active_model or '—'}):")
+        for fl in focus_speed_tooltip_lines(focus):
+            lines.append(f"  {fl}")
+        if focus.speed_status == "slow":
             lines.append("响应偏慢: 首字等待偏久或生成变慢，可能正在排队或限速（已自动按模型基线校准）")
-        elif snap.primary_speed_status == "ok":
+        elif focus.speed_status == "ok":
             lines.append("速度正常: 首字等待与生成速度均在当前模型正常范围内")
-        if bool(getattr(snap, "primary_media_ttft_exempted", False)):
+        fc = focus.conv
+        media_exempt = (
+            bool(getattr(fc, "media_ttft_exempted", False))
+            if fc is not None
+            else bool(getattr(snap, "primary_media_ttft_exempted", False))
+        )
+        if media_exempt:
             lines.append("  多模态说明: 当前对话含图片/附件上传耗时，已自动放宽首字判定")
-        large_allow = float(getattr(snap, "primary_large_ctx_ttft_allowance_sec", 0.0) or 0.0)
+        large_allow = float(
+            (getattr(fc, "large_ctx_ttft_allowance_sec", 0.0) if fc is not None else getattr(snap, "primary_large_ctx_ttft_allowance_sec", 0.0))
+            or 0.0
+        )
         if large_allow >= 10.0:
             lines.append(f"  大上下文校准: 上下文偏大，首字判定基线已自动放宽 +{large_allow:.0f}s")
         if snap.model_stats:
-            lines.append(f"{snap.history_range_label}分模型实测 ({snap.log_scope_label}):")
+            lines.append(f"{snap.history_range_label}分模型实测（全对话池化·近30样本，{snap.log_scope_label}）:")
             for ms in snap.model_stats[:6]:
                 ttft_s = (
                     f"均 {ms.ttft_avg_sec:4.1f}s / 峰 {ms.ttft_max_sec:4.1f}s"
                     if (ms.ttft_avg_sec is not None and ms.ttft_max_sec is not None)
                     else "TTFT 待采样"
                 )
-                tps_s = f"{ms.tps_avg:3.0f}t/s" if ms.tps_avg is not None else "  — "
+                tps_s = f"均速 {ms.tps_avg:3.0f}t/s" if ms.tps_avg is not None else "均速  — "
                 cacheable = ms.hit_count + ms.abnormal_miss_count
                 hit_s = f"{(ms.hit_count / cacheable) * 100:4.0f}%" if cacheable > 0 else "  — "
                 post_s = f" │ 503后+{ms.steps_after_last_t2}步" if ms.steps_after_last_t2 > 0 else ""
@@ -534,7 +569,7 @@ class CapsuleTooltipsMixin:
         if not lines:
             lines.append("实时速度与首字等待: 正在等待下一轮采样")
         else:
-            lines.append("口径说明: 主吞吐为同模型近 5 步流时长加权平滑（已过滤断流与工具突刺），逐拍明细为单步实测")
+            lines.append("口径说明: 平均速度为同模型近 10 步稳健均值（滤除工具突刺与短停顿、截尾并限制超长步权重），颜色跟随逐步慢速判定，逐拍明细为单步实测")
         return "\n".join(lines)
 
     def _show_speed_tooltip(self, event: tk.Event) -> None:
@@ -547,22 +582,37 @@ class CapsuleTooltipsMixin:
     def _build_freshness_tooltip_text(self, fresh_list: List[Any], window_sec: int) -> str:
         if not fresh_list:
             return "大上下文保鲜监控:\n  当前没有活跃的大上下文主对话，无需担心缓存冷却。"
-        lines = [f"全部活跃大上下文主对话 (共 {len(fresh_list)} 个 · 基准 {window_sec}s 保鲜窗):"]
+        head = ""
+        if self._latest_snapshot is not None:
+            head = focus_freshness_header(resolve_focus(self._latest_snapshot, self._pinned_conv_id))
+        lines = [head or f"大上下文缓存保鲜 · 安全 {window_sec}s", f"全部活跃大上下文主对话 (共 {len(fresh_list)} 个):"]
         has_rescue = False
         has_expired = False
         for c in fresh_list:
             c_win = int(getattr(c, "freshness_window_sec", window_sec) or window_sec)
-            st_txt, _col_key = facade_attr("format_freshness_status", format_freshness_status)(
-                c.freshness_remaining_sec,
-                invalid_reason=c.freshness_invalid_reason,
-                compact=False,
-            )
             c_zone = str(getattr(c, "freshness_zone", "") or "")
             if not c_zone and not c.freshness_invalid_reason and c.freshness_remaining_sec is not None:
                 if -FRESHNESS_RESCUE_WINDOW_SEC <= c.freshness_remaining_sec <= 0:
                     c_zone = "rescue"
                 elif c.freshness_remaining_sec < -FRESHNESS_RESCUE_WINDOW_SEC:
                     c_zone = "expired"
+                elif c.freshness_remaining_sec > 60:
+                    c_zone = "safe"
+                else:
+                    c_zone = "warn"
+            if c.freshness_invalid_reason and not c_zone:
+                c_zone = "invalid"
+            rescue_s = int(getattr(c, "freshness_rescue_sec", 0) or 0)
+            rem = c.freshness_remaining_sec
+            st_txt, _col_key = format_freshness_card_main(
+                c_zone,
+                rem,
+                (int(rem) + max(0, rescue_s)) if rem is not None else None,
+                getattr(c, "freshness_hit_prob_pct", None),
+                int(getattr(c, "consec_miss", 0) or 0),
+            )
+            if c_zone == "invalid" and c.freshness_invalid_reason:
+                st_txt = f"{st_txt} · {c.freshness_invalid_reason}"
             if c_zone == "rescue":
                 has_rescue = True
             elif c_zone == "expired":
@@ -571,9 +621,9 @@ class CapsuleTooltipsMixin:
             name_part = f" {truncate_display_width(c.title, 20)}" if getattr(c, "title", "") else ""
             lines.append(f"{pin_mk}{c.short_id}{name_part} · {c.model} ({c_win}s) │ {format_tokens(c.context_tokens):>6} │ {st_txt}")
         if has_rescue:
-            lines.append("临界抢救说明: 缓存刚过安全窗但仍在 90 秒抢救期内，现在发消息大概率还能接上热缓存。")
+            lines.append("抢救区说明: 已过安全窗但仍在实测抢救窗内，现在发消息按上方命中概率大概率还能接上热缓存。")
         if has_expired:
-            lines.append("已冷却说明: 已超过保鲜抢救期，下次发言需重新预热缓存。")
+            lines.append("已冷说明: 已超过实测过期线，下次发言大概率需要重新预热缓存。")
         lines.append("提示: 右键对话行或点进长线详情可切换主面板聚焦目标")
         return "\n".join(lines)
 
@@ -680,6 +730,10 @@ class CapsuleTooltipsMixin:
                 ]
             )
         lines = [f"{head_name} · {conv.model} · {format_tokens(conv.context_tokens)}{delta_s}{total_s}（左键看长线详情）"]
+        hit_avg = getattr(conv, "hit_avg10", None)
+        hit_avg_s = f"{float(hit_avg):.1f}%" if hit_avg is not None else "冷启"
+        tps_avg_s = f"{float(conv.tps):.0f} t/s" if conv.tps is not None else "—"
+        lines.append(f"近10步: 平均命中 {hit_avg_s}  │  平均速度 {tps_avg_s}")
         if conv.ttft_avg_sec is not None and conv.ttft_max_sec is not None:
             cur_t = f"{conv.ttft_sec:.1f}s" if conv.ttft_sec is not None else "—"
             lines.append(f"TTFT: 新 {cur_t}  │  均 {conv.ttft_avg_sec:.1f}s  │  峰 {conv.ttft_max_sec:.1f}s")

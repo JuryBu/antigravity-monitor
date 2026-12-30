@@ -11,6 +11,13 @@ pub const MIN_PROTECT_AGE_MIN: i32 = 30;
 pub const DEFAULT_SLOT_CAP: i32 = 0;
 pub const LEGACY_SLOT_CAP: i32 = 500;
 
+/// Independent `helium` model family prior constants (1:1 with `core/monitor/constants.py`).
+pub const HELIUM_MAX_PLAUSIBLE_TPS: f64 = 550.0;
+pub const HELIUM_DEFAULT_SLOW_TPS: f64 = 50.0;
+pub const HELIUM_DEFAULT_SLOW_TTFT_SEC: f64 = 40.0;
+pub const HELIUM_DEFAULT_FULL_SPEED_TPS: f64 = 100.0;
+pub const HELIUM_DEFAULT_FRESHNESS_WINDOW_SEC: i64 = 150;
+
 /// Exact cross-version Win32 kernel object names (100% compatible with Python v7.4.3).
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AntigravityMonitorSingleInstanceMutex_v1";
 pub const SINGLE_INSTANCE_WAKE_EVENT_NAME: &str = "Local\\AntigravityMonitorWakeupEvent_v1";
@@ -54,6 +61,15 @@ pub const LOG_FAST_KEYWORDS: &[&str] = &[
     "suspended",
     "disabled",
     "banned",
+    "bad gateway",
+    "gateway timeout",
+    "dial tcp",
+    "proxyconnect",
+    "no such host",
+    "wsarecv",
+    "wsasend",
+    "502",
+    "504",
     "error",
     "failed",
 ];
@@ -80,6 +96,59 @@ pub const NON_INFERENCE_IGNORED_SOURCES: &[&str] = &[
     "remote_control.go",
     "remote_control_v2.go",
     "generate_image.go",
+    "remote_plugin_watch.go",
+    "remote_plugin.go",
+    "plugin_watch.go",
+    "plugin_manager.go",
+    "marketplace.go",
+    "cloud_sync.go",
+    "watcher.go",
+    "file_watch.go",
+    "sync_client.go",
+    "notification.go",
+    "updater.go",
+    "ls_client.go",
+    "analytics.go",
+];
+
+/// Canonical alias for Wave A+ diagnostics/tailer modules.
+pub const NON_INFERENCE_SOURCES: &[&str] = NON_INFERENCE_IGNORED_SOURCES;
+
+/// Verified LLM inference call-stack sources. Note: `machine_generate.go` / `run.go` / `retry.go`
+/// still NEVER bypass `NON_INFERENCE_RPC_MARKERS` (e.g. `loadCodeAssist: EOF`).
+pub const VERIFIED_INFERENCE_SOURCES: &[&str] = &[
+    "run.go",
+    "retry.go",
+    "machine_generate.go",
+    "http_helpers.go",
+    "chat_client.go",
+    "stream_client.go",
+    "model_client.go",
+    "agent_executor.go",
+    "executor.go",
+];
+
+/// Transport/network disconnect markers that must never promote a retry or timeout into server T2.
+pub const NETWORK_DISCONNECT_MARKERS: &[&str] = &[
+    "unexpected eof",
+    ": eof",
+    "(eof)",
+    "eof)",
+    "eof,",
+    "forcibly closed",
+    "connection reset",
+    "broken pipe",
+    "wsarecv",
+    "wsasend",
+    "tls handshake timeout",
+    "i/o timeout",
+    "dial tcp",
+    "no such host",
+    "proxyconnect",
+    "502 bad gateway",
+    "504 gateway timeout",
+    "bad gateway",
+    "gateway timeout",
 ];
 
 pub const NON_INFERENCE_RPC_MARKERS: &[&str] = &[
@@ -115,6 +184,29 @@ pub const NON_INFERENCE_RPC_MARKERS: &[&str] = &[
     "getconversationmetadata",
     "oauth2.googleapis.com/token",
     "failed to get oauth token",
+    "remote plugin watch",
+    "remotepluginwatch",
+    "watchplugins",
+    "streampluginupdates",
+    "plugin watch",
+    "remote_plugin",
+    "watchconversations",
+    "watchprojects",
+    "watchsummaries",
+    "watchworkspaces",
+    "watchtrajectories",
+    "watchstate",
+    "streamchanges",
+    "eventsubscription",
+    "keepalive",
+    "heartbeat",
+    "getchangelog",
+    "checkforupdate",
+    "fetchprompts",
+    "listplugins",
+    "getplugin",
+    "listmcpservers",
+    "listworkspace",
 ];
 
 pub const NON_INFERENCE_403_POLL_MARKERS: &[&str] = &[
@@ -124,6 +216,10 @@ pub const NON_INFERENCE_403_POLL_MARKERS: &[&str] = &[
 ];
 
 pub const MODEL_ENUM_FALLBACK_MAP: &[(&str, &str)] = &[
+    ("MODEL_PLACEHOLDER_M559", "Gemini Helium (XHigh)"),
+    ("MODEL_PLACEHOLDER_M556", "Gemini Helium (High)"),
+    ("MODEL_PLACEHOLDER_M557", "Gemini Helium (Medium)"),
+    ("MODEL_PLACEHOLDER_M558", "Gemini Helium (Low)"),
     ("MODEL_PLACEHOLDER_M535", "Gemini 4 Neon (XHigh)"),
     ("MODEL_PLACEHOLDER_M532", "Gemini 4 Neon (High)"),
     ("MODEL_PLACEHOLDER_M533", "Gemini 4 Neon (Medium)"),
@@ -157,33 +253,73 @@ pub const MODEL_ENUM_FALLBACK_MAP: &[(&str, &str)] = &[
 ];
 
 pub const MODEL_SHORT_MAP: &[(&str, &str)] = &[
+    ("gemini-4-helium-xhigh", "Helium XHigh"),
+    ("gemini-helium-xhigh", "Helium XHigh"),
+    ("gemini-4-helium-high", "Helium High"),
+    ("gemini-helium-high", "Helium High"),
+    ("gemini-4-helium-medium", "Helium Med"),
+    ("gemini-helium-medium", "Helium Med"),
+    ("gemini-4-helium-low", "Helium Low"),
+    ("gemini-helium-low", "Helium Low"),
+    ("gemini-4-helium", "Helium"),
+    ("gemini-helium", "Helium"),
     ("gemini-4-neon-xhigh", "Neon XHigh"),
+    ("gemini-neon-xhigh", "Neon XHigh"),
     ("gemini-4-neon-high", "Neon High"),
+    ("gemini-neon-high", "Neon High"),
     ("gemini-4-neon-medium", "Neon Med"),
+    ("gemini-neon-medium", "Neon Med"),
     ("gemini-4-neon-low", "Neon Low"),
+    ("gemini-neon-low", "Neon Low"),
     ("gemini-4-neon", "Neon"),
+    ("gemini-neon", "Neon"),
     ("gemini-4-carbon-high", "Carbon High"),
+    ("gemini-carbon-high", "Carbon High"),
     ("gemini-4-carbon-medium", "Carbon Med"),
+    ("gemini-carbon-medium", "Carbon Med"),
     ("gemini-4-carbon-low", "Carbon Low"),
+    ("gemini-carbon-low", "Carbon Low"),
     ("gemini-4-carbon", "Carbon"),
-    ("gemini-4-hydrogen-xhigh", "Hydrogen XH"),
+    ("gemini-carbon", "Carbon"),
     ("gemini-4-hydrogen-tiered-xhigh", "Hydrogen XH"),
-    ("gemini-4-hydrogen-high", "Hydrogen H"),
+    ("gemini-hydrogen-tiered-xhigh", "Hydrogen XH"),
+    ("gemini-4-hydrogen-xhigh", "Hydrogen XH"),
+    ("gemini-hydrogen-xhigh", "Hydrogen XH"),
     ("gemini-4-hydrogen-tiered-high", "Hydrogen H"),
+    ("gemini-hydrogen-tiered-high", "Hydrogen H"),
+    ("gemini-4-hydrogen-high", "Hydrogen H"),
+    ("gemini-hydrogen-high", "Hydrogen H"),
+    ("gemini-4-hydrogen-tiered-medium", "Hydrogen M"),
+    ("gemini-hydrogen-tiered-medium", "Hydrogen M"),
     ("gemini-4-hydrogen-medium", "Hydrogen M"),
+    ("gemini-hydrogen-medium", "Hydrogen M"),
+    ("gemini-4-hydrogen-tiered-low", "Hydrogen L"),
+    ("gemini-hydrogen-tiered-low", "Hydrogen L"),
     ("gemini-4-hydrogen-low", "Hydrogen L"),
+    ("gemini-hydrogen-low", "Hydrogen L"),
     ("gemini-4-hydrogen", "Hydrogen"),
+    ("gemini-hydrogen", "Hydrogen"),
     ("gemini-4-argon-high", "Argon High"),
+    ("gemini-argon-high", "Argon High"),
     ("gemini-4-argon-medium", "Argon Med"),
+    ("gemini-argon-medium", "Argon Med"),
     ("gemini-4-argon-low", "Argon Low"),
+    ("gemini-argon-low", "Argon Low"),
     ("gemini-4-argon", "Argon"),
+    ("gemini-argon", "Argon"),
     ("gemini-3-8-flash-high", "3.8 Flash H"),
     ("gemini-3-8-flash-medium", "3.8 Flash M"),
     ("gemini-3-8-flash-low", "3.8 Flash L"),
     ("gemini-3-8-flash", "3.8 Flash"),
+    ("gemini-pro-orchestrator-helium", "Orch Helium"),
+    ("orchestrator-helium", "Orch Helium"),
+    ("gemini-pro-orchestrator-neon", "Orch Neon"),
     ("orchestrator-neon", "Orch Neon"),
+    ("gemini-pro-orchestrator-carbon", "Orch Carbon"),
     ("orchestrator-carbon", "Orch Carbon"),
+    ("gemini-pro-orchestrator-argon", "Orch Argon"),
     ("orchestrator-argon", "Orch Argon"),
+    ("gemini-pro-orchestrator", "Orchestrator"),
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("claude-opus-4-6", "Opus 4.6"),
@@ -259,7 +395,7 @@ pub fn full_ts_re() -> &'static Regex {
 
 pub fn retry_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\s\[/\\])(?:run|retry)\.go:[0-9]+\].*attempt[ \t]+[0-9]+[ \t]+failed").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\s\[/\\])(?:run|retry|machine_generate)\.go:[0-9]+\].*attempt[ \t]+[0-9]+[ \t]+failed").unwrap())
 }
 
 pub fn attempt_num_re() -> &'static Regex {

@@ -5,12 +5,13 @@
 use super::{filtered_conversations, ExpandedPanelView, PanelHit, PanelHitZone};
 use crate::app_state::SharedUiState;
 use crate::canvas::{DpiScale, HitRect};
+use crate::focus::resolve_focus;
 use crate::themes::{compute_steps_color, Rgb, ThemePalette};
 use chrono::{Local, TimeZone};
 use monitor_core::constants::{cold_short_badge, HISTORY_RANGE_SPECS};
 use monitor_core::formatting::{
-    format_bytes_human, format_delta_tokens, format_freshness_status, format_tokens,
-    is_severe_freshness_invalid, resolve_cache_visual_tier, truncate_display_width,
+    format_bytes_human, format_delta_tokens, format_tokens, resolve_cache_visual_tier,
+    truncate_display_width,
 };
 use monitor_core::models::{ConversationSummary, MonitorSnapshot};
 
@@ -525,7 +526,8 @@ pub fn render_expanded_panel(
     let right_x = outer_px + half_w + gap;
     let right_w = inner_w - half_w - gap;
 
-    // Card 2: Speed
+    // Card 2: Speed (single focus source shared with the capsule bar and tooltips)
+    let focus = resolve_focus(snap, state.pinned_conv_id.as_deref());
     view.canvas
         .fill_round_rect(outer_px, y, half_w, mid_h, dpi.px(8), t.card_bg, Some(t.border_soft));
     let scx = outer_px + card_px;
@@ -535,19 +537,15 @@ pub fn render_expanded_panel(
         y + card_py,
         scw,
         dpi.px(16),
-        &format!("实时吞吐与首字 · {}", snap.active_model),
+        &focus.speed_card_title(),
         f_small,
         t.text_muted,
         false,
     );
-    let tps_big = snap
-        .primary_tps
-        .map(|v| format!("{v:.0} t/s"))
-        .unwrap_or_else(|| "— t/s".to_string());
-    let tps_col = if snap.primary_speed_status == "slow" { t.orange } else { t.cyan };
+    let (tps_big, tps_col) = focus.speed_text_and_color(&t);
     view.canvas
         .draw_text_single(scx, y + card_py + dpi.px(20), scw, dpi.px(28), &tps_big, f_big, tps_col, false);
-    let ttft_sub = match (snap.primary_ttft, snap.primary_ttft_avg, snap.primary_ttft_max) {
+    let ttft_sub = match (focus.ttft, focus.ttft_avg, focus.ttft_max) {
         (Some(cur), Some(avg), Some(mx)) => format!("TTFT {cur:.1}s · 近10步均 {avg:.1}s / 峰 {mx:.1}s"),
         (Some(cur), _, _) => format!("首字延迟 TTFT {cur:.1}s"),
         _ => "首字延迟等待采样".to_string(),
@@ -577,19 +575,13 @@ pub fn render_expanded_panel(
         y + card_py,
         fcw,
         dpi.px(16),
-        &format!("大上下文缓存保鲜 (窗 {}s)", snap.min_freshness_window_sec),
+        &focus.freshness_header(),
         f_small,
         t.text_muted,
         false,
     );
-    let (fresh_big, f_col) = if !snap.min_freshness_invalid_reason.is_empty() {
-        let sev = is_severe_freshness_invalid(
-            &snap.min_freshness_invalid_reason,
-            snap.large_freshness_list.first().map(|c| c.consec_miss).unwrap_or(0),
-        );
-        ("缓存失效".to_string(), if sev { t.red } else { t.orange })
-    } else {
-        let (txt, ck) = format_freshness_status(snap.min_freshness_sec, "", 90, false);
+    let (fresh_big, f_col) = {
+        let (txt, ck) = focus.freshness_card();
         let c = match ck {
             "green" => t.green,
             "orange" => t.orange,
@@ -598,9 +590,25 @@ pub fn render_expanded_panel(
         };
         (txt, c)
     };
+    let fresh_font = if view.canvas.measure_text(&fresh_big, f_big).0 <= fcw {
+        f_big
+    } else {
+        f_title
+    };
     view.canvas
-        .draw_text_single(fcx, y + card_py + dpi.px(20), fcw, dpi.px(28), &fresh_big, f_big, f_col, false);
-    let fresh_sub = if !snap.min_freshness_conv.is_empty() {
+        .draw_text_single(fcx, y + card_py + dpi.px(20), fcw, dpi.px(28), &fresh_big, fresh_font, f_col, false);
+    let fresh_sub = if let Some(fc) = focus.fresh_conv {
+        let nm = if fc.title.is_empty() {
+            fc.short_id.clone()
+        } else {
+            truncate_display_width(&fc.title, 18)
+        };
+        format!(
+            "{nm} ({}) · 队列 {} 条",
+            format_tokens(fc.context_tokens),
+            snap.large_freshness_list.len()
+        )
+    } else if !snap.min_freshness_conv.is_empty() {
         let nm = if snap.min_freshness_title.is_empty() {
             snap.min_freshness_conv.clone()
         } else {
@@ -680,10 +688,10 @@ pub fn render_expanded_panel(
     }
     ty += dpi.px(23);
 
-    // Column headers (9-col layout)
+    // Column headers (9-col layout; col_title_w=142 leaves >=48px for "平均速度" even in backdrop+relaxed)
     let col_role_w = dpi.px(26);
-    let col_title_w = dpi.px(164);
-    let col_model_w = dpi.px(78);
+    let col_title_w = dpi.px(142);
+    let col_model_w = dpi.px(92);
     let col_ctx_w = dpi.px(56);
     let col_ttft_bar_w = dpi.px(60);
     let col_ttft_val_w = dpi.px(42);
@@ -699,8 +707,8 @@ pub fn render_expanded_panel(
         (col_role_w + col_title_w + col_model_w + col_ctx_w, col_ttft_bar_w, "TTFT轨"),
         (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w, col_ttft_val_w, "首字"),
         (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w, col_cache_bar_w, "近10步缓存"),
-        (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w + col_cache_bar_w, col_hit_w, "命中率"),
-        (cw - col_tps_w, col_tps_w, "吞吐"),
+        (col_role_w + col_title_w + col_model_w + col_ctx_w + col_ttft_bar_w + col_ttft_val_w + col_cache_bar_w, col_hit_w, "平均命中"),
+        (cw - col_tps_w, col_tps_w, "平均速度"),
     ];
     for &(ox, ow, label) in &hdrs {
         view.canvas
@@ -1025,7 +1033,7 @@ fn draw_conv_row(
     }
     x += cols[6];
 
-    // 8. Hit rate
+    // 8. Hit rate: 10-step cacheable average, color = latest step tier
     let last_st = c.recent_steps.last();
     let tier = resolve_cache_visual_tier(
         last_st.map(|s| s.classification.as_str()).unwrap_or(""),
@@ -1039,17 +1047,28 @@ fn draw_conv_row(
         "orange" => t.orange,
         _ => t.green,
     };
-    let hit_s = if c.latest_hit_rate < 0.05 && matches!(tier, "orange" | "purple") {
-        cold_short_badge(&c.latest_cache_reason).unwrap_or("冷启").to_string()
-    } else {
-        format!("{:.1}%", c.latest_hit_rate)
+    let (hit_s, hit_col) = match c.hit_avg10 {
+        Some(avg) => (format!("{avg:.1}%"), hit_col),
+        None => (
+            cold_short_badge(&c.latest_cache_reason).unwrap_or("冷启").to_string(),
+            if tier == "green" { t.orange } else { hit_col },
+        ),
     };
     view.canvas
         .draw_text_single(x, y, cols[7] - 2, h, &hit_s, f_mono, hit_col, false);
     x += cols[7];
 
-    // 9. TPS
-    let tps_s = c.tps.map(|v| format!("{v:.0}t/s")).unwrap_or_else(|| "—".to_string());
+    // 9. Average speed (robust 10-step)
+    let tps_s = c
+        .tps
+        .map(|v| {
+            if v >= 1000.0 {
+                format!("{:.1}k/s", v / 1000.0)
+            } else {
+                format!("{v:.0}t/s")
+            }
+        })
+        .unwrap_or_else(|| "—".to_string());
     let tps_col = if c.speed_status == "slow" { t.orange } else { t.cyan };
     view.canvas
         .draw_text_single(x, y, cols[8] - 2, h, &tps_s, f_mono, tps_col, true);

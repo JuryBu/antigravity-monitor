@@ -11,15 +11,24 @@
 use crate::formatting::{parse_iso_timestamp, parse_pbtxt_title};
 use crate::models::RawStepSlot;
 use crate::sqlite_reader::SummaryDbRow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const TRANSCRIPT_CACHE_CAP: usize = 320;
-const MEDIA_SIZE_CACHE_CAP: usize = 512;
+const TRANSCRIPT_CACHE_CAP: usize = 64;
+const TRANSCRIPT_CACHE_BYTE_BUDGET: usize = 6 * 1024 * 1024;
+const COMPACT_STEP_SOFT_CAP: usize = 2048;
+const COMPACT_STEP_MIN_TAIL: usize = 64;
+const COMPACT_STEP_RETENTION_SEC: f64 = 25.0 * 3600.0;
+const SEEK_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+const SEEK_PREWARM_BYTES: u64 = 2 * 1024 * 1024;
+const MEDIA_ANCHOR_MAX_BACK_BYTES: u64 = 8 * 1024 * 1024;
+const HEADER_ROLE_PROBE_BYTES: usize = 64 * 1024;
+const HEADER_ROLE_PROBE_MAX_BYTES: usize = 256 * 1024;
+const MEDIA_SIZE_CACHE_CAP: usize = 1024;
 const ANNOTATION_TITLE_CACHE_CAP: usize = 512;
 const MAX_TAIL_EVENTS: usize = 16;
 const MAX_ACTIVE_MEDIA_ENTRIES: usize = 256;
@@ -30,6 +39,243 @@ const MAX_ERROR_LINE_BYTES: usize = 32 * 1024;
 const LONG_LINE_KEEP_HEAD: usize = 1024;
 const LONG_LINE_KEEP_TAIL: usize = 1024;
 const LONG_USER_KEEP_TAIL: usize = 8192;
+
+/// Fixed-capacity byte ring buffer eliminating O(n^2) `Vec::drain(..drop)` on giant JSONL lines.
+struct FixedTailRing {
+    buf: Vec<u8>,
+    cap: usize,
+    pos: usize,
+    full: bool,
+}
+
+impl FixedTailRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0u8; cap.max(1)],
+            cap: cap.max(1),
+            pos: 0,
+            full: false,
+        }
+    }
+
+    #[inline]
+    fn clear_with_cap(&mut self, cap: usize) {
+        let eff = cap.max(1);
+        if self.cap != eff {
+            self.buf.resize(eff, 0);
+            self.cap = eff;
+        }
+        self.pos = 0;
+        self.full = false;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.full && self.pos == 0
+    }
+
+    #[inline]
+    fn push_slice(&mut self, slice: &[u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        let cap = self.cap;
+        if slice.len() >= cap {
+            let tail = &slice[slice.len() - cap..];
+            self.buf[..cap].copy_from_slice(tail);
+            self.pos = 0;
+            self.full = true;
+            return;
+        }
+        let first = (cap - self.pos).min(slice.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&slice[..first]);
+        let rem = slice.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&slice[first..]);
+            self.pos = rem;
+            self.full = true;
+        } else {
+            self.pos += first;
+            if self.pos == cap {
+                self.pos = 0;
+                self.full = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn append_to(&self, out: &mut Vec<u8>) {
+        if self.full {
+            out.extend_from_slice(&self.buf[self.pos..self.cap]);
+            out.extend_from_slice(&self.buf[..self.pos]);
+        } else if self.pos > 0 {
+            out.extend_from_slice(&self.buf[..self.pos]);
+        }
+    }
+}
+
+/// Stack-allocated 64-byte rolling tail signature buffer (zero heap allocation, zero `drain`).
+#[derive(Clone, Copy)]
+struct StackTailSig {
+    buf: [u8; TAIL_SIG_LEN],
+    len: usize,
+}
+
+impl Default for StackTailSig {
+    fn default() -> Self {
+        Self {
+            buf: [0u8; TAIL_SIG_LEN],
+            len: 0,
+        }
+    }
+}
+
+impl StackTailSig {
+    #[inline]
+    fn from_slice(src: &[u8]) -> Self {
+        let mut s = Self::default();
+        s.push_slice(src);
+        s
+    }
+
+    #[inline]
+    fn push_slice(&mut self, slice: &[u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        if slice.len() >= TAIL_SIG_LEN {
+            self.buf.copy_from_slice(&slice[slice.len() - TAIL_SIG_LEN..]);
+            self.len = TAIL_SIG_LEN;
+        } else if self.len + slice.len() <= TAIL_SIG_LEN {
+            self.buf[self.len..self.len + slice.len()].copy_from_slice(slice);
+            self.len += slice.len();
+        } else {
+            let keep = TAIL_SIG_LEN - slice.len();
+            self.buf.copy_within(self.len - keep..self.len, 0);
+            self.buf[keep..TAIL_SIG_LEN].copy_from_slice(slice);
+            self.len = TAIL_SIG_LEN;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn ends_with_newline(&self) -> bool {
+        self.len > 0 && self.buf[self.len - 1] == b'\n'
+    }
+}
+
+/// Pure-byte zero-allocation RFC3339 UTC/offset timestamp fast-path (Howard Hinnant civil-from-days),
+/// falling back to `formatting::parse_iso_timestamp` only for non-standard forms.
+#[inline]
+fn parse_iso_ts_fast(raw: &str) -> Option<f64> {
+    let b = raw.trim().as_bytes();
+    if b.len() >= 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b't' || b[10] == b' ')
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+        && b[11..13].iter().all(|c| c.is_ascii_digit())
+        && b[14..16].iter().all(|c| c.is_ascii_digit())
+        && b[17..19].iter().all(|c| c.is_ascii_digit())
+    {
+        let d2 = |i: usize| -> i64 { ((b[i] - b'0') as i64) * 10 + ((b[i + 1] - b'0') as i64) };
+        let d4 = |i: usize| -> i64 { d2(i) * 100 + d2(i + 2) };
+        let y = d4(0);
+        let mo = d2(5);
+        let d = d2(8);
+        let h = d2(11);
+        let mi = d2(14);
+        let s = d2(17);
+        if (1..=12).contains(&mo) && (1..=31).contains(&d) && h <= 23 && mi <= 59 && s <= 60 {
+            let mut p = 19usize;
+            let mut frac = 0.0_f64;
+            if p < b.len() && b[p] == b'.' {
+                p += 1;
+                let mut scale = 0.1_f64;
+                let fstart = p;
+                while p < b.len() && b[p].is_ascii_digit() {
+                    if p - fstart < 9 {
+                        frac += ((b[p] - b'0') as f64) * scale;
+                        scale *= 0.1;
+                    }
+                    p += 1;
+                }
+            }
+            let tz_offset_sec: Option<i64> = if p + 1 == b.len() && (b[p] == b'Z' || b[p] == b'z') {
+                Some(0)
+            } else if p + 6 == b.len()
+                && (b[p] == b'+' || b[p] == b'-')
+                && b[p + 3] == b':'
+                && b[p + 1..p + 3].iter().all(|c| c.is_ascii_digit())
+                && b[p + 4..p + 6].iter().all(|c| c.is_ascii_digit())
+            {
+                let sign = if b[p] == b'+' { 1i64 } else { -1i64 };
+                Some(sign * (d2(p + 1) * 3600 + d2(p + 4) * 60))
+            } else if p + 5 == b.len()
+                && (b[p] == b'+' || b[p] == b'-')
+                && b[p + 1..p + 5].iter().all(|c| c.is_ascii_digit())
+            {
+                let sign = if b[p] == b'+' { 1i64 } else { -1i64 };
+                Some(sign * (d2(p + 1) * 3600 + d2(p + 3) * 60))
+            } else {
+                None
+            };
+            if let Some(off_s) = tz_offset_sec {
+                // Howard Hinnant days_from_civil
+                let adj_y = if mo <= 2 { y - 1 } else { y };
+                let era = if adj_y >= 0 { adj_y } else { adj_y - 399 } / 400;
+                let yoe = adj_y - era * 400;
+                let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+                let doy = (153 * mp + 2) / 5 + d - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146_097 + doe - 719_468;
+                let secs = days * 86_400 + h * 3600 + mi * 60 + s - off_s;
+                return Some((secs as f64) + frac);
+            }
+        }
+    }
+    parse_iso_timestamp(raw)
+}
+
+/// Strictly distinguish real human USER_INPUT from communication-core / external event envelopes
+/// (which empirically also carry `"source":"USER_EXPLICIT"`).
+#[inline]
+fn is_real_human_user_input(raw_line: &[u8], head_bytes: &[u8]) -> bool {
+    if !contains_bytes(head_bytes, b"\"USER_EXPLICIT\"") {
+        return false;
+    }
+    let probe = if let Some(cpos) = find_bytes(raw_line, b"\"content\"") {
+        let mut i = cpos + 9;
+        while i < raw_line.len() && matches!(raw_line[i], b' ' | b'\t' | b':' | b'"') {
+            i += 1;
+        }
+        &raw_line[i..raw_line.len().min(i + 320)]
+    } else {
+        &raw_line[..raw_line.len().min(640)]
+    };
+    const ENVELOPE_MARKERS: &[&[u8]] = &[
+        "由交流核心转送".as_bytes(),
+        b"[COMMUNICATION_CORE ",
+        "这条消息来自「".as_bytes(),
+        "这条提醒来自外部".as_bytes(),
+        b"<SYSTEM_MESSAGE>",
+        b"[Message] timestamp=",
+    ];
+    !ENVELOPE_MARKERS.iter().any(|m| contains_bytes(probe, m))
+}
 
 #[cfg(windows)]
 fn open_file_sequential(path: &Path) -> std::io::Result<File> {
@@ -70,18 +316,17 @@ fn line_cap_for_head(head: &[u8]) -> (usize, usize) {
 fn read_bounded_jsonl_line(
     reader: &mut BufReader<File>,
     out_buf: &mut Vec<u8>,
-    tail_ring: &mut Vec<u8>,
-    long_tail: &mut Vec<u8>,
+    tail_sig: &mut StackTailSig,
+    long_tail: &mut FixedTailRing,
     track_tail: bool,
 ) -> (u64, bool, bool) {
     out_buf.clear();
-    long_tail.clear();
     let mut total_bytes: u64 = 0;
     let mut ended_nl = false;
     let mut truncated = false;
-    let mut line_tail_buf = [0u8; TAIL_SIG_LEN];
-    let mut line_tail_len: usize = 0;
+    let mut line_tail = StackTailSig::default();
     let mut line_limits: Option<(usize, usize)> = None;
+    let mut long_tail_init = false;
 
     loop {
         let chunk = match reader.fill_buf() {
@@ -98,18 +343,7 @@ fn read_bounded_jsonl_line(
 
         // Stack-only rolling 64-byte tail tracker for THIS line (skipped in one-shot read_only mode!)
         if track_tail {
-            if take >= TAIL_SIG_LEN {
-                line_tail_buf.copy_from_slice(&slice[take - TAIL_SIG_LEN..]);
-                line_tail_len = TAIL_SIG_LEN;
-            } else if line_tail_len + take <= TAIL_SIG_LEN {
-                line_tail_buf[line_tail_len..line_tail_len + take].copy_from_slice(slice);
-                line_tail_len += take;
-            } else {
-                let keep = TAIL_SIG_LEN - take;
-                line_tail_buf.copy_within(line_tail_len - keep..line_tail_len, 0);
-                line_tail_buf[keep..TAIL_SIG_LEN].copy_from_slice(slice);
-                line_tail_len = TAIL_SIG_LEN;
-            }
+            line_tail.push_slice(slice);
         }
 
         let (eff_cap, keep_tail) = match line_limits {
@@ -145,22 +379,16 @@ fn read_bounded_jsonl_line(
                     out_buf.truncate(LONG_LINE_KEEP_HEAD);
                 }
                 truncated = true;
-                if take >= keep_tail {
-                    long_tail.clear();
-                    long_tail.extend_from_slice(&slice[take - keep_tail..]);
-                } else {
-                    long_tail.extend_from_slice(slice);
-                }
+                long_tail.clear_with_cap(keep_tail);
+                long_tail_init = true;
+                long_tail.push_slice(slice);
             }
-        } else if take >= keep_tail {
-            long_tail.clear();
-            long_tail.extend_from_slice(&slice[take - keep_tail..]);
         } else {
-            long_tail.extend_from_slice(slice);
-            if long_tail.len() > keep_tail {
-                let drop = long_tail.len() - keep_tail;
-                long_tail.drain(..drop);
+            if !long_tail_init {
+                long_tail.clear_with_cap(keep_tail);
+                long_tail_init = true;
             }
+            long_tail.push_slice(slice);
         }
 
         reader.consume(take);
@@ -171,36 +399,26 @@ fn read_bounded_jsonl_line(
     }
 
     if track_tail && ended_nl {
-        let lt = &line_tail_buf[..line_tail_len];
-        if line_tail_len >= TAIL_SIG_LEN {
-            tail_ring.clear();
-            tail_ring.extend_from_slice(lt);
-        } else {
-            tail_ring.extend_from_slice(lt);
-            if tail_ring.len() > TAIL_SIG_LEN {
-                let drop = tail_ring.len() - TAIL_SIG_LEN;
-                tail_ring.drain(..drop);
-            }
-        }
+        tail_sig.push_slice(line_tail.as_slice());
     }
 
-    if truncated && !long_tail.is_empty() {
-        out_buf.extend_from_slice(long_tail);
+    if truncated && long_tail_init && !long_tail.is_empty() {
+        long_tail.append_to(out_buf);
     }
     (total_bytes, ended_nl, truncated)
 }
 
 /// Ultra-fast head+tail JSONL line reader (keeps first `max_head` + last `max_tail` bytes,
-/// skipping multi-hundred-KB middle blobs directly in `BufReader` without copying).
+/// skipping multi-hundred-KB middle blobs directly in `BufReader` with O(1) ring tail).
 fn read_head_tail_jsonl_line(
     reader: &mut BufReader<File>,
     out_buf: &mut Vec<u8>,
-    tail_buf: &mut Vec<u8>,
+    tail_ring: &mut FixedTailRing,
     max_head: usize,
     max_tail: usize,
 ) -> (u64, bool) {
     out_buf.clear();
-    tail_buf.clear();
+    tail_ring.clear_with_cap(max_tail);
     let mut total: u64 = 0;
     let mut truncated = false;
     loop {
@@ -223,22 +441,10 @@ fn read_head_tail_jsonl_line(
                     out_buf.extend_from_slice(&slice[..need.min(take)]);
                 }
                 truncated = true;
-                if take >= max_tail {
-                    tail_buf.clear();
-                    tail_buf.extend_from_slice(&slice[take - max_tail..]);
-                } else {
-                    tail_buf.extend_from_slice(slice);
-                }
+                tail_ring.push_slice(slice);
             }
-        } else if take >= max_tail {
-            tail_buf.clear();
-            tail_buf.extend_from_slice(&slice[take - max_tail..]);
         } else {
-            tail_buf.extend_from_slice(slice);
-            if tail_buf.len() > max_tail {
-                let drop = tail_buf.len() - max_tail;
-                tail_buf.drain(..drop);
-            }
+            tail_ring.push_slice(slice);
         }
         total = total.saturating_add(take as u64);
         reader.consume(take);
@@ -342,17 +548,149 @@ pub struct TranscriptUserSnap {
     pub context_tokens: i64,
 }
 
+/// Pure transcript-only cache-TTL observation (zero SQLite I/O).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PureFreshnessObs {
+    pub gap_sec: f64,
+    pub is_hit: bool,
+    pub ts: f64,
+}
+
+/// Extract pure physical cache-TTL observations from raw transcript steps without touching SQLite.
+/// Uses `cr >= 0.5 * prev_total` for physical hits and `min(30s, output_tokens / 150.0)` as a
+/// lightweight streaming-duration approximation when SQLite `streaming_sec` is unavailable.
+pub fn extract_pure_freshness_obs_for_steps(
+    raw_steps: &[RawStepSlot],
+    min_cacheable_tokens: i64,
+    since_ts: f64,
+    out: &mut Vec<(String, PureFreshnessObs)>,
+) {
+    let mut prev_ts = 0.0_f64;
+    let mut prev_tot = 0_i64;
+    let mut prev_out = 0_i64;
+    let mut prev_model = String::new();
+    for s in raw_steps {
+        let tot = s.input_tokens.max(0).saturating_add(s.cache_read_tokens.max(0));
+        if tot <= 0 || s.timestamp <= 0.0 {
+            continue;
+        }
+        if prev_ts > 0.0
+            && s.timestamp >= prev_ts
+            && !s.after_checkpoint
+            && !s.after_revert
+            && prev_tot >= min_cacheable_tokens
+            && tot >= min_cacheable_tokens
+            && !prev_model.is_empty()
+            && (s.model.is_empty() || s.model == prev_model)
+        {
+            let is_compact_shrink = (tot as f64) < (prev_tot as f64) * 0.75;
+            if !is_compact_shrink && s.timestamp >= since_ts {
+                let approx_strm = ((prev_out.max(0) as f64) / 150.0).min(30.0);
+                let gap = (s.timestamp - (prev_ts + approx_strm)).max(0.0);
+                let cr = s.cache_read_tokens.max(0);
+                let is_hit = cr > 0 && (cr as f64) >= (prev_tot as f64) * 0.50;
+                out.push((
+                    prev_model.clone(),
+                    PureFreshnessObs {
+                        gap_sec: gap,
+                        is_hit,
+                        ts: s.timestamp,
+                    },
+                ));
+            }
+        }
+        if s.timestamp >= prev_ts - 5.0 {
+            prev_ts = s.timestamp;
+            prev_tot = tot;
+            prev_out = s.output_tokens.max(0);
+            if !s.model.is_empty() {
+                prev_model = s.model.clone();
+            }
+        }
+    }
+}
+
+/// Lightweight one-shot 7-day pure-transcript freshness backfill scanner (zero SQLite I/O).
+pub fn scan_recent_freshness_obs(
+    brain_dir: &Path,
+    since_ts: f64,
+    min_cacheable_tokens: i64,
+    max_files: usize,
+) -> Vec<(String, Vec<(String, PureFreshnessObs)>)> {
+    if !brain_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(brain_dir) else {
+        return Vec::new();
+    };
+    let mut cands: Vec<(i128, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let cid = ent.file_name().to_string_lossy().into_owned();
+        if !is_safe_cid(&cid) {
+            continue;
+        }
+        let tp = transcript_path_for(brain_dir, &cid);
+        let Ok(meta) = fs::metadata(&tp) else { continue };
+        if meta.len() == 0 {
+            continue;
+        }
+        let mt_ns = meta.modified().map(system_time_to_ns).unwrap_or(0);
+        let mt_sec = (mt_ns as f64) / 1_000_000_000.0;
+        if mt_sec >= since_ts {
+            cands.push((mt_ns, cid, tp));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    cands.truncate(max_files.max(1));
+
+    let mut out = Vec::new();
+    for (_mt, cid, tp) in cands {
+        if let Some((steps, _, _)) =
+            TranscriptScanner::read_history_steps_lightweight(&tp, since_ts - 600.0, 0.0)
+        {
+            let mut obs = Vec::new();
+            extract_pure_freshness_obs_for_steps(&steps, min_cacheable_tokens, since_ts, &mut obs);
+            if !obs.is_empty() {
+                out.push((cid, obs));
+            }
+        }
+    }
+    out
+}
+
+/// Memory-compact interned raw step slot (zero per-step heap `String` allocations at rest).
+#[derive(Debug, Clone, Copy, Default)]
+struct CompactStepSlot {
+    step_index: i64,
+    timestamp: f64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    output_tokens: i64,
+    active_media_bytes: u64,
+    active_media_count: i32,
+    model_id: u16,
+    flags: u8, // 1=has_step_index, 2=after_checkpoint, 4=after_revert, 8=is_error_retry
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptCacheEntry {
     pub cid: String,
     pub mtime_ns: i128,
     pub size: u64,
+    pub base_offset: u64,
     pub offset: u64,
+    pub truncated_head: bool,
+    pub covered_from_ts: f64,
     pub tail_sig: Vec<u8>,
     pub raw_steps: Vec<RawStepSlot>,
     pub has_user_explicit: bool,
     pub has_subagent_marker: bool,
     pub subagent_role: String,
+    pub last_user_input_ts: f64,
     pub error_events: Vec<TranscriptErrorSnap>,
     pub user_input_snaps: Vec<TranscriptUserSnap>,
     pub last_ctx: i64,
@@ -371,12 +709,533 @@ struct IncParseMeta {
     last_error_ts: f64,
     last_user_si: Option<i64>,
     active_media_bytes: u64,
+    saw_media_anchor: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedTranscript {
-    entry: Arc<TranscriptCacheEntry>,
+#[derive(Clone)]
+struct CompactTranscript {
+    cid: String,
+    mtime_ns: i128,
+    size: u64,
+    base_offset: u64,
+    offset: u64,
+    truncated_head: bool,
+    covered_from_ts: f64,
+    tail_sig: StackTailSig,
+    raw_steps: Vec<CompactStepSlot>,
+    model_pool: Vec<String>, // index 0 is always "" (empty, zero alloc)
+    has_user_explicit: bool,
+    has_subagent_marker: bool,
+    subagent_role: String,
+    last_user_input_ts: f64,
+    error_events: Vec<TranscriptErrorSnap>,
+    user_input_snaps: Vec<TranscriptUserSnap>,
+    last_ctx: i64,
+    active_media: HashMap<(i64, String), u64>,
+    pending_checkpoint: bool,
+    pending_revert: bool,
+    seen_max_planner_step: i64,
     inc: IncParseMeta,
+    last_access_seq: u64,
+}
+
+impl Default for CompactTranscript {
+    fn default() -> Self {
+        Self {
+            cid: String::new(),
+            mtime_ns: 0,
+            size: 0,
+            base_offset: 0,
+            offset: 0,
+            truncated_head: false,
+            covered_from_ts: 0.0,
+            tail_sig: StackTailSig::default(),
+            raw_steps: Vec::new(),
+            model_pool: vec![String::new()],
+            has_user_explicit: false,
+            has_subagent_marker: false,
+            subagent_role: String::new(),
+            last_user_input_ts: 0.0,
+            error_events: Vec::new(),
+            user_input_snaps: Vec::new(),
+            last_ctx: 0,
+            active_media: HashMap::new(),
+            pending_checkpoint: false,
+            pending_revert: false,
+            seen_max_planner_step: 0,
+            inc: IncParseMeta::default(),
+            last_access_seq: 0,
+        }
+    }
+}
+
+impl CompactTranscript {
+    #[inline]
+    fn intern_model(&mut self, model: &str) -> u16 {
+        let m = model.trim();
+        if m.is_empty() {
+            return 0;
+        }
+        if self.model_pool.is_empty() {
+            self.model_pool.push(String::new());
+        }
+        for (i, existing) in self.model_pool.iter().enumerate().skip(1) {
+            if existing == m {
+                return i as u16;
+            }
+        }
+        if self.model_pool.len() < u16::MAX as usize && self.model_pool.len() < 128 {
+            let id = self.model_pool.len() as u16;
+            self.model_pool.push(m.to_string());
+            id
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn push_step(&mut self, slot: RawStepSlot) {
+        let mid = self.intern_model(&slot.model);
+        let mut flags = 0u8;
+        let si = match slot.step_index {
+            Some(v) => {
+                flags |= 1;
+                v
+            }
+            None => self.raw_steps.len() as i64,
+        };
+        if slot.after_checkpoint {
+            flags |= 2;
+        }
+        if slot.after_revert {
+            flags |= 4;
+        }
+        if slot.is_error_retry {
+            flags |= 8;
+        }
+        self.raw_steps.push(CompactStepSlot {
+            step_index: si,
+            timestamp: slot.timestamp,
+            input_tokens: slot.input_tokens,
+            cache_read_tokens: slot.cache_read_tokens,
+            output_tokens: slot.output_tokens,
+            active_media_bytes: slot.active_media_bytes,
+            active_media_count: slot.active_media_count,
+            model_id: mid,
+            flags,
+        });
+    }
+
+    fn from_entry(entry: TranscriptCacheEntry, inc: IncParseMeta, seq: u64, trim: bool) -> Self {
+        let tail_sig = StackTailSig::from_slice(&entry.tail_sig);
+        let mut ct = Self {
+            cid: entry.cid,
+            mtime_ns: entry.mtime_ns,
+            size: entry.size,
+            base_offset: entry.base_offset,
+            offset: entry.offset,
+            truncated_head: entry.truncated_head,
+            covered_from_ts: if entry.truncated_head {
+                if entry.covered_from_ts > 0.0 {
+                    entry.covered_from_ts
+                } else {
+                    entry.raw_steps.first().map(|s| s.timestamp).unwrap_or(0.0)
+                }
+            } else {
+                0.0
+            },
+            tail_sig,
+            raw_steps: Vec::with_capacity(entry.raw_steps.len()),
+            model_pool: vec![String::new()],
+            has_user_explicit: entry.has_user_explicit,
+            has_subagent_marker: entry.has_subagent_marker,
+            subagent_role: entry.subagent_role,
+            last_user_input_ts: entry.last_user_input_ts,
+            error_events: entry.error_events,
+            user_input_snaps: entry.user_input_snaps,
+            last_ctx: entry.last_ctx,
+            active_media: entry.active_media,
+            pending_checkpoint: entry.pending_checkpoint,
+            pending_revert: entry.pending_revert,
+            seen_max_planner_step: entry.seen_max_planner_step,
+            inc,
+            last_access_seq: seq,
+        };
+        for s in entry.raw_steps {
+            ct.push_step(s);
+        }
+        if trim {
+            ct.trim_for_steady_cache(0.0);
+        }
+        ct.raw_steps.shrink_to_fit();
+        ct
+    }
+
+    fn trim_for_steady_cache(&mut self, now_ts: f64) {
+        if self.raw_steps.len() > COMPACT_STEP_MIN_TAIL {
+            let keep_cutoff = if now_ts > 0.0 {
+                now_ts - COMPACT_STEP_RETENTION_SEC
+            } else {
+                self.inc.max_step_ts - COMPACT_STEP_RETENTION_SEC
+            };
+            let tail_floor = self.raw_steps.len().saturating_sub(COMPACT_STEP_MIN_TAIL);
+            let mut drop_n = 0usize;
+            if keep_cutoff > 0.0 {
+                let first_recent = self
+                    .raw_steps
+                    .iter()
+                    .position(|s| s.timestamp >= keep_cutoff)
+                    .unwrap_or(tail_floor);
+                drop_n = first_recent.min(tail_floor);
+            }
+            if self.raw_steps.len().saturating_sub(drop_n) > COMPACT_STEP_SOFT_CAP {
+                drop_n = self.raw_steps.len() - COMPACT_STEP_SOFT_CAP;
+            }
+            if drop_n > 0 {
+                self.raw_steps.drain(..drop_n);
+                self.raw_steps.shrink_to_fit();
+                self.truncated_head = true;
+                self.covered_from_ts = self.raw_steps.first().map(|s| s.timestamp).unwrap_or(0.0);
+            }
+        }
+        trim_tail_vec(&mut self.error_events, MAX_TAIL_EVENTS);
+        trim_tail_vec(&mut self.user_input_snaps, MAX_TAIL_EVENTS);
+    }
+
+    fn est_bytes(&self) -> usize {
+        let pool_b: usize = self.model_pool.iter().map(|s| s.capacity() + 24).sum();
+        let err_b: usize = self.error_events.iter().map(|e| e.text_lower.capacity() + 48).sum();
+        let media_b: usize = self.active_media.keys().map(|(_, u)| u.capacity() + 48).sum();
+        std::mem::size_of::<Self>()
+            + self.cid.capacity()
+            + self.subagent_role.capacity()
+            + self.raw_steps.capacity() * std::mem::size_of::<CompactStepSlot>()
+            + pool_b
+            + err_b
+            + self.user_input_snaps.capacity() * std::mem::size_of::<TranscriptUserSnap>()
+            + media_b
+    }
+
+    fn materialize_entry(&self) -> TranscriptCacheEntry {
+        let mut raw_steps = Vec::with_capacity(self.raw_steps.len());
+        for s in &self.raw_steps {
+            let model = self
+                .model_pool
+                .get(s.model_id as usize)
+                .cloned()
+                .unwrap_or_default();
+            raw_steps.push(RawStepSlot {
+                step_index: if (s.flags & 1) != 0 {
+                    Some(s.step_index)
+                } else {
+                    None
+                },
+                timestamp: s.timestamp,
+                model,
+                input_tokens: s.input_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                output_tokens: s.output_tokens,
+                after_checkpoint: (s.flags & 2) != 0,
+                after_revert: (s.flags & 4) != 0,
+                active_media_count: s.active_media_count,
+                active_media_bytes: s.active_media_bytes,
+                is_error_retry: (s.flags & 8) != 0,
+            });
+        }
+        TranscriptCacheEntry {
+            cid: self.cid.clone(),
+            mtime_ns: self.mtime_ns,
+            size: self.size,
+            base_offset: self.base_offset,
+            offset: self.offset,
+            truncated_head: self.truncated_head,
+            covered_from_ts: self.covered_from_ts,
+            tail_sig: self.tail_sig.as_slice().to_vec(),
+            raw_steps,
+            has_user_explicit: self.has_user_explicit,
+            has_subagent_marker: self.has_subagent_marker,
+            subagent_role: self.subagent_role.clone(),
+            last_user_input_ts: self.last_user_input_ts,
+            error_events: self.error_events.clone(),
+            user_input_snaps: self.user_input_snaps.clone(),
+            last_ctx: self.last_ctx,
+            active_media: self.active_media.clone(),
+            pending_checkpoint: self.pending_checkpoint,
+            pending_revert: self.pending_revert,
+            seen_max_planner_step: self.seen_max_planner_step,
+        }
+    }
+}
+
+/// Find the byte offset of the first line starting at or after `pos` (handles giant single lines
+/// up to 16 MiB via exponential block expansion). Returns `None` if EOF reached without `\n`.
+fn find_next_line_start(fh: &mut File, pos: u64, file_size: u64) -> Option<u64> {
+    if pos == 0 {
+        return Some(0);
+    }
+    if pos >= file_size {
+        return None;
+    }
+    let mut cur = pos;
+    let mut step_sz: usize = 64 * 1024;
+    let mut total_scanned: u64 = 0;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    while cur < file_size && total_scanned < 16 * 1024 * 1024 {
+        let to_read = (step_sz as u64).min(file_size - cur) as usize;
+        buf.resize(to_read, 0);
+        if fh.seek(SeekFrom::Start(cur)).is_err() {
+            return None;
+        }
+        let n = fh.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(rel) = memchr::memchr(b'\n', &buf[..n]) {
+            let next = cur + (rel as u64) + 1;
+            return if next < file_size { Some(next) } else { None };
+        }
+        cur += n as u64;
+        total_scanned += n as u64;
+        if step_sz < 1024 * 1024 {
+            step_sz *= 4;
+        }
+    }
+    None
+}
+
+/// Probe the timestamp of the first record containing `"created_at"` starting at `line_start`.
+/// Probes up to 16 consecutive lines (capped at 2 MiB) so metadata-only rows never stall binary search.
+fn probe_line_timestamp(fh: &mut File, mut line_start: u64, file_size: u64) -> Option<(u64, f64)> {
+    let mut head_buf = vec![0u8; 1024];
+    let mut tail_buf = [0u8; 1024];
+    let mut scanned_lines = 0usize;
+    let start_origin = line_start;
+
+    while line_start < file_size && scanned_lines < 16 && line_start - start_origin < 2 * 1024 * 1024 {
+        if fh.seek(SeekFrom::Start(line_start)).is_err() {
+            return None;
+        }
+        let to_read = head_buf.len().min((file_size - line_start) as usize);
+        let n = fh.read(&mut head_buf[..to_read]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let (line_end, ended_in_head) = match memchr::memchr(b'\n', &head_buf[..n]) {
+            Some(rel) => (line_start + rel as u64 + 1, true),
+            None => {
+                let nxt = find_next_line_start(fh, line_start + n as u64, file_size)
+                    .unwrap_or(file_size);
+                (nxt, false)
+            }
+        };
+        let slice = if ended_in_head {
+            &head_buf[..(line_end - line_start - 1) as usize]
+        } else {
+            &head_buf[..n]
+        };
+        if let Some(ts_s) = extract_json_str_fast(slice, b"\"created_at\"") {
+            if let Some(ts) = parse_iso_ts_fast(ts_s) {
+                return Some((line_end, ts));
+            }
+        }
+        // Check trailing 1 KiB if this was a giant line whose `created_at` lives at the end
+        if !ended_in_head && line_end > line_start + n as u64 {
+            let t_pos = line_end.saturating_sub(1024).max(line_start);
+            let t_len = (line_end - t_pos) as usize;
+            if t_len > 0 && fh.seek(SeekFrom::Start(t_pos)).is_ok() {
+                if let Ok(tn) = fh.read(&mut tail_buf[..t_len]) {
+                    if let Some(ts_s) = extract_json_str_fast(&tail_buf[..tn], b"\"created_at\"") {
+                        if let Some(ts) = parse_iso_ts_fast(ts_s) {
+                            return Some((line_end, ts));
+                        }
+                    }
+                }
+            }
+        }
+        line_start = line_end;
+        scanned_lines += 1;
+    }
+    None
+}
+
+/// Binary-search byte offset for `target_cutoff_ts`, then back up `SEEK_PREWARM_BYTES` (2 MiB)
+/// so pre-window context (`prev_total`, `prev_ts`, `prev_model`, `CHECKPOINT`/`USER_INPUT`) stays intact.
+fn binary_seek_cutoff_offset(fh: &mut File, file_size: u64, target_cutoff_ts: f64) -> u64 {
+    if file_size <= SEEK_THRESHOLD_BYTES || target_cutoff_ts <= 0.0 || !target_cutoff_ts.is_finite() {
+        return 0;
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = file_size;
+    let mut iters = 0usize;
+    while hi.saturating_sub(lo) > 256 * 1024 && iters < 24 {
+        iters += 1;
+        let mid = lo + (hi - lo) / 2;
+        let Some(ls) = find_next_line_start(fh, mid, file_size) else {
+            hi = mid;
+            continue;
+        };
+        let Some((next_ls, ts)) = probe_line_timestamp(fh, ls, file_size) else {
+            hi = mid;
+            continue;
+        };
+        if ts < target_cutoff_ts {
+            lo = next_ls.min(file_size);
+        } else {
+            hi = mid;
+        }
+    }
+
+    let mut start = lo.saturating_sub(SEEK_PREWARM_BYTES);
+    if start == 0 {
+        return 0;
+    }
+    start = find_next_line_start(fh, start, file_size).unwrap_or(0);
+    if start == 0 {
+        return 0;
+    }
+    // Verify prewarm start is strictly before `target_cutoff_ts`; otherwise back up one more 2 MiB hop.
+    if let Some((_, start_ts)) = probe_line_timestamp(fh, start, file_size) {
+        if start_ts >= target_cutoff_ts {
+            let back2 = start.saturating_sub(SEEK_PREWARM_BYTES);
+            start = if back2 == 0 {
+                0
+            } else {
+                find_next_line_start(fh, back2, file_size).unwrap_or(0)
+            };
+        }
+    }
+    start
+}
+
+/// Fast header-only role marker probe (reads at most 64 KiB, expanding once to 256 KiB if undetermined).
+fn probe_header_role_markers(fh: &mut File, file_size: u64) -> (bool, bool) {
+    let mut has_ue = false;
+    let mut has_sm = false;
+    let probe_len = (file_size as usize).min(HEADER_ROLE_PROBE_MAX_BYTES);
+    let mut buf = vec![0u8; probe_len.min(HEADER_ROLE_PROBE_BYTES)];
+    if fh.seek(SeekFrom::Start(0)).is_err() {
+        return (false, false);
+    }
+    let n = fh.read(&mut buf).unwrap_or(0);
+    let check_slice = |s: &[u8], hue: &mut bool, hsm: &mut bool| {
+        if !*hue && contains_bytes(s, b"\"USER_EXPLICIT\"") {
+            *hue = true;
+        }
+        if !*hsm
+            && (contains_bytes(s, b"\"SUBAGENT\"")
+                || contains_bytes(s, b"\"SWARM\"")
+                || contains_bytes(s, b"[swarm]")
+                || contains_bytes(s, b"\"source\":\"AGENT\"")
+                || contains_bytes(s, b"\"source\": \"AGENT\"")
+                || contains_bytes(s, b"[Message] timestamp="))
+        {
+            *hsm = true;
+        }
+    };
+    check_slice(&buf[..n], &mut has_ue, &mut has_sm);
+    if !has_ue && !has_sm && probe_len > HEADER_ROLE_PROBE_BYTES {
+        let mut buf2 = vec![0u8; probe_len - HEADER_ROLE_PROBE_BYTES];
+        let n2 = fh.read(&mut buf2).unwrap_or(0);
+        check_slice(&buf2[..n2], &mut has_ue, &mut has_sm);
+    }
+    (has_ue, has_sm)
+}
+
+/// Fast first-PLANNER_RESPONSE timestamp probe at file head (used by 15d `hist` to skip today-only files).
+fn probe_first_planner_ts(fh: &mut File, file_size: u64) -> Option<f64> {
+    if fh.seek(SeekFrom::Start(0)).is_err() {
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, fh.try_clone().ok()?);
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut tail_ring = FixedTailRing::new(256);
+    let mut scanned = 0u64;
+    while scanned < (file_size.min(256 * 1024)) {
+        let (n, _) = read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_ring, 1024, 256);
+        if n == 0 {
+            break;
+        }
+        scanned += n;
+        let head = head_before_blobs_bytes(&line_buf[..line_buf.len().min(640)]);
+        if extract_json_str_fast(head, b"\"type\"") == Some("PLANNER_RESPONSE")
+            || contains_bytes(head, b"\"PLANNER_RESPONSE\"")
+        {
+            if let Some(ts_s) = extract_json_str_fast(head, b"\"created_at\"") {
+                if let Some(ts) = parse_iso_ts_fast(ts_s) {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Optional bounded backward anchor scan (max 8 MiB before `start`) for active media on live slow/error chats.
+/// Scans ONLY `CHECKPOINT` / `USER_INPUT` lines, skipping `PLANNER_RESPONSE` / `TOOL_RESULT`.
+fn backscan_media_anchor(
+    fh: &mut File,
+    seek_start: u64,
+    lookup_media_size: &mut dyn FnMut(&str) -> u64,
+) -> (HashMap<(i64, String), u64>, u64) {
+    let mut active_media: HashMap<(i64, String), u64> = HashMap::new();
+    let mut media_bytes: u64 = 0;
+    if seek_start == 0 {
+        return (active_media, 0);
+    }
+    let back_from = seek_start.saturating_sub(MEDIA_ANCHOR_MAX_BACK_BYTES);
+    let align_start = find_next_line_start(fh, back_from, seek_start).unwrap_or(back_from);
+    if align_start >= seek_start || fh.seek(SeekFrom::Start(align_start)).is_err() {
+        return (active_media, 0);
+    }
+    let Ok(sub_fh) = fh.try_clone() else {
+        return (active_media, 0);
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, sub_fh);
+    let mut line_buf = Vec::with_capacity(2048);
+    let mut tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+    let mut pos = align_start;
+    while pos < seek_start {
+        let (n, ended_nl) =
+            read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_ring, 1024, LONG_USER_KEEP_TAIL);
+        if n == 0 || !ended_nl {
+            break;
+        }
+        pos += n;
+        let head = head_before_blobs_bytes(&line_buf[..line_buf.len().min(640)]);
+        let lt = extract_json_str_fast(head, b"\"type\"");
+        if lt == Some("CHECKPOINT") {
+            active_media.clear();
+            media_bytes = 0;
+        } else if lt == Some("USER_INPUT") {
+            let mut combined = line_buf.clone();
+            tail_ring.append_to(&mut combined);
+            if contains_bytes(&combined, b"\"media\"") {
+                let m_si = extract_json_i64_fast(head, b"\"step_index\"").unwrap_or(0);
+                for uri in extract_media_uris_fast(&combined) {
+                    let key = (m_si, uri.to_string());
+                    if !active_media.contains_key(&key) {
+                        let sz = lookup_media_size(uri);
+                        active_media.insert(key, sz);
+                        media_bytes = media_bytes.saturating_add(sz);
+                        while active_media.len() > MAX_ACTIVE_MEDIA_ENTRIES {
+                            if let Some(oldest_k) = active_media
+                                .keys()
+                                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                                .cloned()
+                            {
+                                if let Some(old_sz) = active_media.remove(&oldest_k) {
+                                    media_bytes = media_bytes.saturating_sub(old_sz);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (active_media, media_bytes)
 }
 
 #[inline]
@@ -458,6 +1317,61 @@ fn extract_json_str_fast<'a>(buf: &'a [u8], key_quoted: &[u8]) -> Option<&'a str
         return None;
     }
     std::str::from_utf8(&buf[start..i]).ok()
+}
+
+/// Zero-DOM prefix extractor handling common JSON escapes (`\"`, `\\`, `\/`, `\n`, `\r`, `\t`)
+/// so `ERROR_MESSAGE` previews containing escaped quotes never fall back to `serde_json`.
+/// Returns `None` only when key is absent or `\u` unicode escapes appear.
+fn extract_json_str_escaped_prefix(buf: &[u8], key_quoted: &[u8], max_chars: usize) -> Option<String> {
+    let pos = find_bytes(buf, key_quoted)?;
+    let mut i = pos + key_quoted.len();
+    while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= buf.len() || buf[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= buf.len() || buf[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let byte_cap = max_chars.saturating_mul(4).max(64);
+    let mut out = Vec::with_capacity(byte_cap.min(256));
+    while i < buf.len() && out.len() < byte_cap {
+        let b = buf[i];
+        if b == b'"' {
+            break;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= buf.len() {
+                break;
+            }
+            match buf[i] {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => return None,
+                other => out.push(other),
+            }
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    Some(
+        String::from_utf8_lossy(&out)
+            .chars()
+            .take(max_chars)
+            .collect(),
+    )
 }
 
 fn system_time_to_ns(t: SystemTime) -> i128 {
@@ -567,11 +1481,11 @@ fn is_safe_cid(cid: &str) -> bool {
     !cid.is_empty() && !cid.contains('/') && !cid.contains('\\') && !cid.contains("..")
 }
 
-/// Incremental transcript scanner and 4-tier title resolver.
+/// Incremental transcript scanner and 4-tier title resolver with byte-budgeted compact cache.
 pub struct TranscriptScanner {
     brain_dir: PathBuf,
     annotations_dir: PathBuf,
-    cache: HashMap<String, CachedTranscript>,
+    cache: HashMap<String, CompactTranscript>,
     media_size_cache: HashMap<String, (u64, u64)>,
     annotation_title_cache: HashMap<String, (u64, (i128, u64), String)>,
     access_seq: u64,
@@ -631,53 +1545,91 @@ impl TranscriptScanner {
     }
 
     fn evict_transcript_cache_if_needed(&mut self) {
-        while self.cache.len() > TRANSCRIPT_CACHE_CAP {
+        let mut total_bytes: usize = self.cache.values().map(|v| v.est_bytes()).sum();
+        while self.cache.len() > TRANSCRIPT_CACHE_CAP || total_bytes > TRANSCRIPT_CACHE_BYTE_BUDGET {
             // Evict strictly by oldest file `mtime_ns` (prevents descending-scan LRU inversion).
-            if let Some(oldest) = self
+            if let Some((oldest, b)) = self
                 .cache
                 .iter()
-                .min_by_key(|(_, v)| v.entry.mtime_ns)
-                .map(|(k, _)| k.clone())
+                .min_by_key(|(_, v)| (v.mtime_ns, v.last_access_seq))
+                .map(|(k, v)| (k.clone(), v.est_bytes()))
             {
                 self.cache.remove(&oldest);
+                total_bytes = total_bytes.saturating_sub(b);
             } else {
                 break;
             }
         }
     }
 
-/// Standalone cold-read parser for parallel worker threads (sequential 256 KiB reader, zero shared mutable state).
+    pub fn last_user_input_ts_of(&self, cid: &str) -> f64 {
+        self.cache.get(cid).map_or(0.0, |c| c.last_user_input_ts)
+    }
+
+/// Standalone cold-read parser for parallel worker threads (binary-search seek for >2 MiB files,
+/// 2 MiB prewarm, zero-O(n^2) ring tail, optional bounded 8 MiB media anchor probe).
 fn parse_transcript_cold_standalone(
     cid: &str,
     tp: &Path,
     mtime_ns: i128,
     size: u64,
     retain_cache: bool,
-) -> Option<CachedTranscript> {
-    let fh = open_file_sequential(tp).ok()?;
+    lookback_cutoff: f64,
+    now_ts: f64,
+) -> Option<CompactTranscript> {
+    let mut fh = open_file_sequential(tp).ok()?;
     let fallback_mtime = (mtime_ns as f64) / 1_000_000_000.0;
-    let mut reader = BufReader::with_capacity(256 * 1024, fh);
+    let seek_start = if lookback_cutoff > 0.0 && size > SEEK_THRESHOLD_BYTES {
+        binary_seek_cutoff_offset(&mut fh, size, (lookback_cutoff - 3600.0).max(1.0))
+    } else {
+        0
+    };
+    let (hdr_ue, hdr_sm) = if seek_start > 0 {
+        probe_header_role_markers(&mut fh, size)
+    } else {
+        (false, false)
+    };
+    if fh.seek(SeekFrom::Start(seek_start)).is_err() {
+        return None;
+    }
+
+    let mut reader = BufReader::with_capacity(128 * 1024, fh);
     let mut full_entry = TranscriptCacheEntry {
         cid: cid.to_string(),
         mtime_ns,
         size,
-        offset: 0,
-        tail_sig: Vec::new(),
+        base_offset: seek_start,
+        offset: seek_start,
+        truncated_head: seek_start > 0,
+        covered_from_ts: if seek_start > 0 {
+            (lookback_cutoff - 3600.0).max(1.0)
+        } else {
+            0.0
+        },
+        has_user_explicit: hdr_ue,
+        has_subagent_marker: hdr_sm,
         ..TranscriptCacheEntry::default()
     };
     let mut full_inc = IncParseMeta::default();
     let mut local_media_cache: HashMap<String, u64> = HashMap::new();
     let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
-    let mut long_tail_buf: Vec<u8> = Vec::with_capacity(LONG_USER_KEEP_TAIL);
-    let mut consumed_offset: u64 = 0;
-    let mut tail_ring: Vec<u8> = Vec::with_capacity(if retain_cache { TAIL_SIG_LEN * 2 } else { 0 });
+    let mut long_tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+    let mut consumed_offset: u64 = seek_start;
+    let mut tail_sig = StackTailSig::default();
+    let media_stat_floor = if now_ts > 0.0 {
+        (now_ts - 3600.0).max(0.0)
+    } else if lookback_cutoff > 0.0 {
+        (lookback_cutoff - 600.0).max(0.0)
+    } else {
+        0.0
+    };
 
     loop {
         let (n, ended_nl, _trunc) = read_bounded_jsonl_line(
             &mut reader,
             &mut line_buf,
-            &mut tail_ring,
-            &mut long_tail_buf,
+            &mut tail_sig,
+            &mut long_tail_ring,
             retain_cache,
         );
         if n == 0 {
@@ -692,11 +1644,12 @@ fn parse_transcript_cold_standalone(
             if end > 0 && line_buf[end - 1] == b'\r' {
                 end -= 1;
             }
-            Self::parse_line_with_media_lookup(
+            Self::parse_line_with_media_lookup_ex(
                 &line_buf[..end],
                 &mut full_entry,
                 &mut full_inc,
                 fallback_mtime,
+                media_stat_floor,
                 &mut |uri| {
                     let raw = uri.trim();
                     if raw.is_empty() {
@@ -710,7 +1663,7 @@ fn parse_transcript_cold_standalone(
                         .filter(|m| m.is_file() && m.len() > 0)
                         .map(|m| m.len())
                         .unwrap_or(0);
-                    if local_media_cache.len() < 256 {
+                    if local_media_cache.len() < MEDIA_SIZE_CACHE_CAP {
                         local_media_cache.insert(raw.to_string(), sz);
                     }
                     sz
@@ -719,11 +1672,12 @@ fn parse_transcript_cold_standalone(
         } else {
             let tr_strip = trim_ascii_whitespace(&line_buf);
             if tr_strip.starts_with(b"{") && tr_strip.ends_with(b"}") {
-                Self::parse_line_with_media_lookup(
+                Self::parse_line_with_media_lookup_ex(
                     tr_strip,
                     &mut full_entry,
                     &mut full_inc,
                     fallback_mtime,
+                    media_stat_floor,
                     &mut |uri| {
                         let raw = uri.trim();
                         if raw.is_empty() {
@@ -737,31 +1691,69 @@ fn parse_transcript_cold_standalone(
                             .filter(|m| m.is_file() && m.len() > 0)
                             .map(|m| m.len())
                             .unwrap_or(0);
-                        if local_media_cache.len() < 256 {
+                        if local_media_cache.len() < MEDIA_SIZE_CACHE_CAP {
                             local_media_cache.insert(raw.to_string(), sz);
                         }
                         sz
                     },
                 );
                 consumed_offset = 0;
-                tail_ring.clear();
+                tail_sig.clear();
             }
         }
     }
 
-    full_entry.raw_steps.shrink_to_fit();
+    // Bounded backward media anchor probe ONLY for active chats with recent errors and no prewarm anchor.
+    let need_anchor = seek_start > 0
+        && !full_inc.saw_media_anchor
+        && !full_entry.error_events.is_empty()
+        && (now_ts <= 0.0 || now_ts - full_inc.max_step_ts <= 1800.0);
+    if need_anchor {
+        let mut fh_back = reader.into_inner();
+        let (anchor_media, anchor_bytes) = backscan_media_anchor(&mut fh_back, seek_start, &mut |uri| {
+            let raw = uri.trim();
+            if raw.is_empty() {
+                return 0;
+            }
+            if let Some(&sz) = local_media_cache.get(raw) {
+                return sz;
+            }
+            let sz = resolve_safe_local_media_path(raw)
+                .and_then(|p| fs::metadata(p).ok())
+                .filter(|m| m.is_file() && m.len() > 0)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if local_media_cache.len() < MEDIA_SIZE_CACHE_CAP {
+                local_media_cache.insert(raw.to_string(), sz);
+            }
+            sz
+        });
+        if !anchor_media.is_empty() {
+            let mc = anchor_media.len() as i32;
+            for rs in &mut full_entry.raw_steps {
+                if rs.active_media_count == 0 {
+                    rs.active_media_count = mc;
+                    rs.active_media_bytes = anchor_bytes;
+                }
+            }
+            full_entry.active_media = anchor_media;
+            full_inc.active_media_bytes = anchor_bytes;
+        }
+    }
+
+    full_entry.offset = consumed_offset;
     if retain_cache {
-        full_entry.offset = consumed_offset;
-        full_entry.tail_sig = tail_ring;
+        full_entry.tail_sig = tail_sig.as_slice().to_vec();
     } else {
         full_entry.active_media = HashMap::new();
     }
     trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
     trim_tail_vec(&mut full_entry.user_input_snaps, MAX_TAIL_EVENTS);
-    Some(CachedTranscript {
-        entry: Arc::new(full_entry),
-        inc: full_inc,
-    })
+    let mut ct = CompactTranscript::from_entry(full_entry, full_inc, 0, retain_cache);
+    if retain_cache {
+        ct.trim_for_steady_cache(now_ts);
+    }
+    Some(ct)
 }
 
 fn append_media_items_with_lookup(
@@ -806,12 +1798,31 @@ fn append_media_items_with_lookup(
     }
 }
 
-/// Core single-line JSONL parser decoupled from `TranscriptScanner` so cold reads can run in parallel.
 fn parse_line_with_media_lookup(
     raw_line: &[u8],
     entry: &mut TranscriptCacheEntry,
     inc: &mut IncParseMeta,
     fallback_mtime: f64,
+    lookup_media_size: &mut dyn FnMut(&str) -> u64,
+) -> bool {
+    Self::parse_line_with_media_lookup_ex(
+        raw_line,
+        entry,
+        inc,
+        fallback_mtime,
+        0.0,
+        lookup_media_size,
+    )
+}
+
+/// Core single-line JSONL parser decoupled from `TranscriptScanner` so cold reads can run in parallel.
+/// Uses zero-alloc RFC3339 fast-path, strict human `last_user_input_ts` filtering, and skips old-window media stats.
+fn parse_line_with_media_lookup_ex(
+    raw_line: &[u8],
+    entry: &mut TranscriptCacheEntry,
+    inc: &mut IncParseMeta,
+    fallback_mtime: f64,
+    media_stat_floor_ts: f64,
     lookup_media_size: &mut dyn FnMut(&str) -> u64,
 ) -> bool {
         let mut did_revert = false;
@@ -852,11 +1863,16 @@ fn parse_line_with_media_lookup(
         // ERROR_MESSAGE handling (fast zero-DOM scalar path first; serde_json fallback only if escaped/unusual)
         if !has_pr && (line_type == Some("ERROR_MESSAGE") || (line_type.is_none() && contains_bytes(head_bytes, b"\"ERROR_MESSAGE\""))) {
             let fast_created = extract_json_str_fast(head_bytes, b"\"created_at\"");
-            let fast_ets = fast_created.and_then(parse_iso_timestamp);
+            let fast_ets = fast_created.and_then(parse_iso_ts_fast);
             if line_type == Some("ERROR_MESSAGE") && fast_created.is_some() {
                 if let Some(ets) = fast_ets {
-                    let content_snip = extract_json_str_fast(&raw_line[..raw_line.len().min(2048)], b"\"content\"")
+                    let err_head = &raw_line[..raw_line.len().min(2048)];
+                    let content_snip = extract_json_str_fast(err_head, b"\"content\"")
                         .map(|s| s.chars().take(160).collect::<String>().to_lowercase())
+                        .or_else(|| {
+                            extract_json_str_escaped_prefix(err_head, b"\"content\"", 160)
+                                .map(|s| s.to_lowercase())
+                        })
                         .unwrap_or_else(|| {
                             serde_json::from_slice::<serde_json::Value>(raw_line)
                                 .ok()
@@ -887,7 +1903,7 @@ fn parse_line_with_media_lookup(
                         .get("created_at")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if let Some(ets) = parse_iso_timestamp(created) {
+                    if let Some(ets) = parse_iso_ts_fast(created) {
                         let content = err_obj
                             .get("content")
                             .and_then(|v| v.as_str())
@@ -926,6 +1942,7 @@ fn parse_line_with_media_lookup(
                 inc.pending_cp_si = extract_json_i64_fast(head_bytes, b"\"step_index\"");
                 entry.pending_revert = false;
                 inc.last_error_ts = 0.0;
+                inc.saw_media_anchor = true;
                 entry.active_media.clear();
                 inc.active_media_bytes = 0;
                 entry.last_ctx = 0;
@@ -937,6 +1954,7 @@ fn parse_line_with_media_lookup(
                     inc.pending_cp_si = json_val_to_i64(chk_obj.get("step_index"));
                     entry.pending_revert = false;
                     inc.last_error_ts = 0.0;
+                    inc.saw_media_anchor = true;
                     entry.active_media.clear();
                     inc.active_media_bytes = 0;
                     entry.last_ctx = 0;
@@ -949,7 +1967,7 @@ fn parse_line_with_media_lookup(
         if !has_pr && (line_type == Some("USER_INPUT") || (line_type.is_none() && contains_bytes(head_bytes, b"\"USER_INPUT\""))) {
             let (u_si, u_ts, fast_ok) = if line_type == Some("USER_INPUT") {
                 let si = extract_json_i64_fast(head_bytes, b"\"step_index\"");
-                let ts = extract_json_str_fast(head_bytes, b"\"created_at\"").and_then(parse_iso_timestamp);
+                let ts = extract_json_str_fast(head_bytes, b"\"created_at\"").and_then(parse_iso_ts_fast);
                 (si, ts, true)
             } else {
                 (None, None, false)
@@ -968,7 +1986,7 @@ fn parse_line_with_media_lookup(
                         u_obj
                             .get("created_at")
                             .and_then(|v| v.as_str())
-                            .and_then(parse_iso_timestamp),
+                            .and_then(parse_iso_ts_fast),
                         true,
                     )
                 } else {
@@ -978,6 +1996,7 @@ fn parse_line_with_media_lookup(
                 (None, None, false)
             };
             if is_user {
+                inc.saw_media_anchor = true;
                 let is_error_resend_user = match (u_si, inc.last_user_si) {
                     (Some(usi), Some(lusi)) if usi == lusi && inc.last_error_ts > 0.0 => {
                         match u_ts {
@@ -1045,7 +2064,9 @@ fn parse_line_with_media_lookup(
                         inc.last_user_si = Some(usi);
                     }
                 }
-                if !is_ooo_user_entry {
+                let allow_media_stat =
+                    media_stat_floor_ts <= 0.0 || u_ts.map_or(true, |t| t >= media_stat_floor_ts);
+                if !is_ooo_user_entry && allow_media_stat {
                     let m_si = u_si.unwrap_or_else(|| inc.seen_planner_idx.unwrap_or(0));
                     if let Some(ref u_obj) = fallback_obj {
                         if u_obj.get("media").is_some() {
@@ -1091,27 +2112,40 @@ fn parse_line_with_media_lookup(
                             media_bytes: inc.active_media_bytes,
                             context_tokens: entry.last_ctx,
                         });
+                        if is_real_human_user_input(raw_line, head_bytes) && uts > entry.last_user_input_ts {
+                            entry.last_user_input_ts = uts;
+                        }
                     }
                 }
                 return did_revert;
             }
         }
 
-        // Other non-PLANNER_RESPONSE lines containing top-level `"media":[`
+        // Non-PLANNER_RESPONSE allowlist: USER_INPUT / CHECKPOINT / ERROR_MESSAGE were handled above.
+        // Skip all known/explicit other types (RUN_COMMAND, CODE_ACTION, MCP_TOOL_RESULT, TOOL_RESULT, etc.)
+        // without triggering `serde_json::from_slice` or NTFS metadata stats.
         if !has_pr {
+            if line_type.is_some() {
+                return false;
+            }
             let tail_start = raw_line.len().saturating_sub(1024);
             let maybe_media = contains_bytes(head_slice, b"\"media\":[")
                 || contains_bytes(head_slice, b"\"media\": [")
                 || contains_bytes(&raw_line[tail_start..], b"\"media\":[")
                 || contains_bytes(&raw_line[tail_start..], b"\"media\": [");
             if maybe_media {
+                let fast_m_ts = extract_json_str_fast(head_bytes, b"\"created_at\"")
+                    .and_then(parse_iso_ts_fast);
+                if media_stat_floor_ts > 0.0 && fast_m_ts.is_some_and(|t| t < media_stat_floor_ts) {
+                    return false;
+                }
                 if let Ok(m_obj) = serde_json::from_slice::<serde_json::Value>(raw_line) {
                     if m_obj.get("media").is_some() {
                         let m_si = json_val_to_i64(m_obj.get("step_index"));
                         let m_ts = m_obj
                             .get("created_at")
                             .and_then(|v| v.as_str())
-                            .and_then(parse_iso_timestamp);
+                            .and_then(parse_iso_ts_fast);
                         let is_ooo_media = match (m_si, inc.seen_planner_idx, m_ts) {
                             (Some(msi), Some(sp), Some(mts)) => {
                                 msi < sp
@@ -1120,7 +2154,10 @@ fn parse_line_with_media_lookup(
                             }
                             _ => false,
                         };
-                        if !is_ooo_media {
+                        if !is_ooo_media
+                            && (media_stat_floor_ts <= 0.0
+                                || m_ts.map_or(true, |t| t >= media_stat_floor_ts))
+                        {
                             let eff_si =
                                 m_si.unwrap_or_else(|| inc.seen_planner_idx.unwrap_or(0));
                             Self::append_media_items_with_lookup(
@@ -1148,7 +2185,7 @@ fn parse_line_with_media_lookup(
 
         if let Some(parsed_in) = extract_json_i64_fast(head_bytes, b"\"input_tokens\"") {
             ts = extract_json_str_fast(head_bytes, b"\"created_at\"")
-                .and_then(parse_iso_timestamp)
+                .and_then(parse_iso_ts_fast)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(fallback_mtime);
             raw_si = extract_json_i64_fast(head_bytes, b"\"step_index\"");
@@ -1182,7 +2219,7 @@ fn parse_line_with_media_lookup(
             ts = obj
                 .get("created_at")
                 .and_then(|v| v.as_str())
-                .and_then(parse_iso_timestamp)
+                .and_then(parse_iso_ts_fast)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(fallback_mtime);
             raw_si = json_val_to_i64(obj.get("step_index"));
@@ -1304,12 +2341,25 @@ fn parse_line_with_media_lookup(
         )
     }
 
+    #[cfg(test)]
     fn read_transcript_cached(
         &mut self,
         cid: &str,
         tp: &Path,
         prefetched_stamp: Option<(i128, u64)>,
         retain_cache: bool,
+    ) -> Option<Arc<TranscriptCacheEntry>> {
+        self.read_transcript_cached_ex(cid, tp, prefetched_stamp, retain_cache, 0.0, 0.0)
+    }
+
+    fn read_transcript_cached_ex(
+        &mut self,
+        cid: &str,
+        tp: &Path,
+        prefetched_stamp: Option<(i128, u64)>,
+        retain_cache: bool,
+        lookback_cutoff: f64,
+        now_ts: f64,
     ) -> Option<Arc<TranscriptCacheEntry>> {
         let (mtime_ns, size) = match prefetched_stamp {
             Some(s) => s,
@@ -1326,56 +2376,101 @@ fn parse_line_with_media_lookup(
         };
         let fallback_mtime = (mtime_ns as f64) / 1_000_000_000.0;
 
-        if let Some(hit) = self.cache.get(cid) {
-            if hit.entry.mtime_ns == mtime_ns && hit.entry.size == size {
-                return Some(Arc::clone(&hit.entry));
+        let cache_covers = |hit: &CompactTranscript| -> bool {
+            if !hit.truncated_head {
+                return true;
+            }
+            if lookback_cutoff <= 0.0 {
+                return false;
+            }
+            hit.covered_from_ts > 0.0 && hit.covered_from_ts <= lookback_cutoff
+        };
+        if let Some(hit) = self.cache.get_mut(cid) {
+            if hit.mtime_ns == mtime_ns && hit.size == size && cache_covers(hit) {
+                let seq = self.access_seq.wrapping_add(1);
+                self.access_seq = seq;
+                hit.last_access_seq = seq;
+                return Some(Arc::new(hit.materialize_entry()));
             }
         }
 
-        let prev_cached = self.cache.get(cid).cloned();
+        // Move existing compact entry out so incremental appends mutate in place with ZERO raw_steps cloning!
+        // Only reuse incremental state when it already covers the requested `lookback_cutoff`.
+        let prev_opt = match self.cache.get(cid) {
+            Some(hit) if cache_covers(hit) => self.cache.remove(cid),
+            _ => None,
+        };
         let Ok(mut fh) = open_file_sequential(tp) else {
-            return prev_cached.map(|c| c.entry);
+            if let Some(prev) = prev_opt {
+                let ret = Arc::new(prev.materialize_entry());
+                if retain_cache {
+                    self.cache.insert(cid.to_string(), prev);
+                }
+                return Some(ret);
+            }
+            return None;
         };
 
         let mut inc_done = false;
-        let mut new_cached: Option<CachedTranscript> = None;
+        let mut final_compact: Option<CompactTranscript> = None;
 
         // 64-byte tail signature incremental guard
-        if let Some(ref prev) = prev_cached {
-            let old_offset = prev.entry.offset;
-            let prev_size = prev.entry.size;
-            let prev_sig = &prev.entry.tail_sig;
+        if let Some(mut prev_ct) = prev_opt {
+            let old_offset = prev_ct.offset;
+            let prev_size = prev_ct.size;
+            let prev_sig = prev_ct.tail_sig;
+            let sig_slice = prev_sig.as_slice();
             if old_offset > 0
-                && !prev_sig.is_empty()
+                && !sig_slice.is_empty()
                 && size > old_offset
                 && (size > prev_size || prev_size > old_offset)
             {
-                let sig_len = prev_sig.len();
+                let sig_len = sig_slice.len();
                 let seek_pos = old_offset.saturating_sub(sig_len as u64);
-                let mut actual_sig = vec![0u8; sig_len];
+                let mut actual_sig = [0u8; TAIL_SIG_LEN];
                 let sig_ok = fh.seek(SeekFrom::Start(seek_pos)).is_ok()
-                    && fh.read_exact(&mut actual_sig).is_ok()
-                    && actual_sig == *prev_sig
-                    && actual_sig.ends_with(b"\n");
+                    && fh.read_exact(&mut actual_sig[..sig_len]).is_ok()
+                    && actual_sig[..sig_len] == *sig_slice
+                    && prev_sig.ends_with_newline();
 
                 if sig_ok {
-                    // Bounded streaming incremental reader (never allocates unbounded read_to_end buffer!)
-                    let mut temp_entry = (*prev.entry).clone();
-                    let mut temp_inc = prev.inc.clone();
-                    let mut inc_tail_ring = prev_sig.clone();
-                    let mut inc_consumed: u64 = 0;
-                    let mut did_rev = false;
-                    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
-                    let mut long_tail_buf: Vec<u8> = Vec::with_capacity(LONG_USER_KEEP_TAIL);
                     let fh_inc = fh.try_clone();
                     if let Ok(fh_stream) = fh_inc {
                         let mut reader = BufReader::with_capacity(64 * 1024, fh_stream);
+                        let mut inc_tail_sig = prev_sig;
+                        let mut inc_consumed: u64 = 0;
+                        let mut did_rev = false;
+                        let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+                        let mut long_tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+
+                        // Extract lightweight delta entry carrying only boundary state (never clones raw_steps!).
+                        let mut delta_entry = TranscriptCacheEntry {
+                            cid: prev_ct.cid.clone(),
+                            mtime_ns,
+                            size,
+                            base_offset: prev_ct.base_offset,
+                            offset: prev_ct.offset,
+                            truncated_head: prev_ct.truncated_head,
+                            has_user_explicit: prev_ct.has_user_explicit,
+                            has_subagent_marker: prev_ct.has_subagent_marker,
+                            subagent_role: std::mem::take(&mut prev_ct.subagent_role),
+                            last_user_input_ts: prev_ct.last_user_input_ts,
+                            last_ctx: prev_ct.last_ctx,
+                            active_media: std::mem::take(&mut prev_ct.active_media),
+                            pending_checkpoint: prev_ct.pending_checkpoint,
+                            pending_revert: prev_ct.pending_revert,
+                            seen_max_planner_step: prev_ct.seen_max_planner_step,
+                            ..TranscriptCacheEntry::default()
+                        };
+                        let mut temp_inc = prev_ct.inc.clone();
+                        let mut delta_steps_added = 0usize;
+
                         loop {
                             let (n, ended_nl, _trunc) = read_bounded_jsonl_line(
                                 &mut reader,
                                 &mut line_buf,
-                                &mut inc_tail_ring,
-                                &mut long_tail_buf,
+                                &mut inc_tail_sig,
+                                &mut long_tail_ring,
                                 true,
                             );
                             if n == 0 || !ended_nl {
@@ -1389,38 +2484,62 @@ fn parse_line_with_media_lookup(
                             if end > 0 && line_buf[end - 1] == b'\r' {
                                 end -= 1;
                             }
+                            let prev_len = delta_entry.raw_steps.len();
                             if self.parse_line_into(
                                 &line_buf[..end],
-                                &mut temp_entry,
+                                &mut delta_entry,
                                 &mut temp_inc,
                                 fallback_mtime,
                             ) {
                                 did_rev = true;
                                 break;
                             }
+                            if delta_entry.raw_steps.len() > prev_len {
+                                delta_steps_added += delta_entry.raw_steps.len() - prev_len;
+                            }
                         }
                         if !did_rev {
                             if inc_consumed == 0 {
                                 // Only a half-written line without trailing '\n': NEVER consume half-line!
-                                if let Some(existing) = self.cache.get_mut(cid) {
-                                    let mut updated = (*existing.entry).clone();
-                                    updated.mtime_ns = mtime_ns;
-                                    updated.size = size;
-                                    existing.entry = Arc::new(updated);
-                                    return Some(Arc::clone(&existing.entry));
+                                prev_ct.mtime_ns = mtime_ns;
+                                prev_ct.size = size;
+                                prev_ct.subagent_role = delta_entry.subagent_role;
+                                prev_ct.active_media = delta_entry.active_media;
+                                prev_ct.last_access_seq = self.next_seq();
+                                let ret = Arc::new(prev_ct.materialize_entry());
+                                if retain_cache {
+                                    self.cache.insert(cid.to_string(), prev_ct);
                                 }
-                                return Some(Arc::clone(&prev.entry));
+                                return Some(ret);
                             }
-                            temp_entry.mtime_ns = mtime_ns;
-                            temp_entry.size = size;
-                            temp_entry.offset = old_offset.saturating_add(inc_consumed);
-                            temp_entry.tail_sig = inc_tail_ring;
-                            trim_tail_vec(&mut temp_entry.error_events, MAX_TAIL_EVENTS);
-                            trim_tail_vec(&mut temp_entry.user_input_snaps, MAX_TAIL_EVENTS);
-                            new_cached = Some(CachedTranscript {
-                                entry: Arc::new(temp_entry),
-                                inc: temp_inc,
-                            });
+                            prev_ct.mtime_ns = mtime_ns;
+                            prev_ct.size = size;
+                            prev_ct.offset = old_offset.saturating_add(inc_consumed);
+                            prev_ct.tail_sig = inc_tail_sig;
+                            prev_ct.has_user_explicit = delta_entry.has_user_explicit;
+                            prev_ct.has_subagent_marker = delta_entry.has_subagent_marker;
+                            prev_ct.subagent_role = delta_entry.subagent_role;
+                            prev_ct.last_user_input_ts = delta_entry.last_user_input_ts;
+                            prev_ct.last_ctx = delta_entry.last_ctx;
+                            prev_ct.active_media = delta_entry.active_media;
+                            prev_ct.pending_checkpoint = delta_entry.pending_checkpoint;
+                            prev_ct.pending_revert = delta_entry.pending_revert;
+                            prev_ct.seen_max_planner_step = delta_entry.seen_max_planner_step;
+                            prev_ct.inc = temp_inc;
+                            if delta_steps_added > 0 {
+                                for s in delta_entry.raw_steps {
+                                    prev_ct.push_step(s);
+                                }
+                            }
+                            if !delta_entry.error_events.is_empty() {
+                                prev_ct.error_events.extend(delta_entry.error_events);
+                            }
+                            if !delta_entry.user_input_snaps.is_empty() {
+                                prev_ct.user_input_snaps.extend(delta_entry.user_input_snaps);
+                            }
+                            prev_ct.trim_for_steady_cache(now_ts);
+                            prev_ct.last_access_seq = self.next_seq();
+                            final_compact = Some(prev_ct);
                             inc_done = true;
                         }
                     }
@@ -1428,32 +2547,57 @@ fn parse_line_with_media_lookup(
             }
         }
 
-        // Full streaming re-read fallback (bounded 64 KiB reader — never buffers 60+ MB files or multi-MB lines!)
+        // Full / binary-seek streaming fallback (bounded reader, zero giant line drain!)
         if !inc_done {
-            if fh.seek(SeekFrom::Start(0)).is_err() {
-                return prev_cached.map(|c| c.entry);
+            let seek_start = if lookback_cutoff > 0.0 && size > SEEK_THRESHOLD_BYTES {
+                binary_seek_cutoff_offset(&mut fh, size, (lookback_cutoff - 3600.0).max(1.0))
+            } else {
+                0
+            };
+            let (hdr_ue, hdr_sm) = if seek_start > 0 {
+                probe_header_role_markers(&mut fh, size)
+            } else {
+                (false, false)
+            };
+            if fh.seek(SeekFrom::Start(seek_start)).is_err() {
+                return None;
             }
             let mut reader = BufReader::with_capacity(64 * 1024, fh);
             let mut full_entry = TranscriptCacheEntry {
                 cid: cid.to_string(),
                 mtime_ns,
                 size,
-                offset: 0,
-                tail_sig: Vec::new(),
+                base_offset: seek_start,
+                offset: seek_start,
+                truncated_head: seek_start > 0,
+                covered_from_ts: if seek_start > 0 {
+                    (lookback_cutoff - 3600.0).max(1.0)
+                } else {
+                    0.0
+                },
+                has_user_explicit: hdr_ue,
+                has_subagent_marker: hdr_sm,
                 ..TranscriptCacheEntry::default()
             };
             let mut full_inc = IncParseMeta::default();
             let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
-            let mut long_tail_buf: Vec<u8> = Vec::with_capacity(LONG_USER_KEEP_TAIL);
-            let mut consumed_offset: u64 = 0;
-            let mut tail_ring: Vec<u8> = Vec::with_capacity(TAIL_SIG_LEN * 2);
+            let mut long_tail_ring = FixedTailRing::new(LONG_USER_KEEP_TAIL);
+            let mut consumed_offset: u64 = seek_start;
+            let mut tail_sig = StackTailSig::default();
+            let media_stat_floor = if now_ts > 0.0 {
+                (now_ts - 3600.0).max(0.0)
+            } else if lookback_cutoff > 0.0 {
+                (lookback_cutoff - 600.0).max(0.0)
+            } else {
+                0.0
+            };
 
             loop {
                 let (n, ended_nl, _trunc) = read_bounded_jsonl_line(
                     &mut reader,
                     &mut line_buf,
-                    &mut tail_ring,
-                    &mut long_tail_buf,
+                    &mut tail_sig,
+                    &mut long_tail_ring,
                     retain_cache,
                 );
                 if n == 0 {
@@ -1468,32 +2612,47 @@ fn parse_line_with_media_lookup(
                     if end > 0 && line_buf[end - 1] == b'\r' {
                         end -= 1;
                     }
-                    self.parse_line_into(&line_buf[..end], &mut full_entry, &mut full_inc, fallback_mtime);
+                    Self::parse_line_with_media_lookup_ex(
+                        &line_buf[..end],
+                        &mut full_entry,
+                        &mut full_inc,
+                        fallback_mtime,
+                        media_stat_floor,
+                        &mut |uri| self.get_local_media_size_cached(uri),
+                    );
                 } else {
                     let tr_strip = trim_ascii_whitespace(&line_buf);
                     if tr_strip.starts_with(b"{") && tr_strip.ends_with(b"}") {
-                        self.parse_line_into(tr_strip, &mut full_entry, &mut full_inc, fallback_mtime);
+                        Self::parse_line_with_media_lookup_ex(
+                            tr_strip,
+                            &mut full_entry,
+                            &mut full_inc,
+                            fallback_mtime,
+                            media_stat_floor,
+                            &mut |uri| self.get_local_media_size_cached(uri),
+                        );
                         consumed_offset = 0;
-                        tail_ring.clear();
+                        tail_sig.clear();
                     }
                 }
             }
 
-            full_entry.raw_steps.shrink_to_fit();
             full_entry.offset = consumed_offset;
-            full_entry.tail_sig = tail_ring;
+            full_entry.tail_sig = tail_sig.as_slice().to_vec();
             trim_tail_vec(&mut full_entry.error_events, MAX_TAIL_EVENTS);
             trim_tail_vec(&mut full_entry.user_input_snaps, MAX_TAIL_EVENTS);
-            new_cached = Some(CachedTranscript {
-                entry: Arc::new(full_entry),
-                inc: full_inc,
-            });
+            let seq = self.next_seq();
+            let mut ct = CompactTranscript::from_entry(full_entry, full_inc, seq, retain_cache);
+            if retain_cache {
+                ct.trim_for_steady_cache(now_ts);
+            }
+            final_compact = Some(ct);
         }
 
-        let final_cached = new_cached?;
-        let ret = Arc::clone(&final_cached.entry);
+        let ct = final_compact?;
+        let ret = Arc::new(ct.materialize_entry());
         if retain_cache {
-            self.cache.insert(cid.to_string(), final_cached);
+            self.cache.insert(cid.to_string(), ct);
             self.evict_transcript_cache_if_needed();
         }
         Some(ret)
@@ -1504,30 +2663,53 @@ fn parse_line_with_media_lookup(
     }
 
     /// Ultra-lightweight head+tail streaming reader for 15-day historical hourly step profiles.
-    /// Reads ONLY first 1024B + last 1024B of each JSONL line (zero multi-hundred-KB blob copy!),
-    /// never missing `input_tokens`/`cache_read_tokens` placed after `content`, while tracking
-    /// `CHECKPOINT`, `USER_INPUT` reverts, and 30s `ERROR_MESSAGE` retries.
+    /// Uses binary-search seek for files >2 MiB, checks first-step timestamp at head when `upper_hist_ts > 0`,
+    /// and reads ONLY first 1024B + last 1024B (ring buffer) of each JSONL line.
     pub fn read_history_steps_lightweight(
         tp: &Path,
         hist_cutoff: f64,
         upper_hist_ts: f64,
     ) -> Option<(Vec<RawStepSlot>, bool, bool)> {
-        let fh = open_file_sequential(tp).ok()?;
+        let mut fh = open_file_sequential(tp).ok()?;
+        let file_size = fh.metadata().ok().map(|m| m.len()).unwrap_or(0);
+        if file_size == 0 {
+            return None;
+        }
+        let seek_start = if hist_cutoff > 0.0 && file_size > SEEK_THRESHOLD_BYTES {
+            if upper_hist_ts > 0.0 {
+                if let Some(first_ts) = probe_first_planner_ts(&mut fh, file_size) {
+                    if first_ts >= upper_hist_ts {
+                        return None;
+                    }
+                }
+            }
+            binary_seek_cutoff_offset(&mut fh, file_size, (hist_cutoff - 3600.0).max(1.0))
+        } else {
+            0
+        };
+        let (mut has_ue, mut has_sm) = if seek_start > 0 {
+            probe_header_role_markers(&mut fh, file_size)
+        } else {
+            (false, false)
+        };
+        if fh.seek(SeekFrom::Start(seek_start)).is_err() {
+            return None;
+        }
+
         let mut reader = BufReader::with_capacity(256 * 1024, fh);
         let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut tail_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut tail_ring = FixedTailRing::new(1024);
+        let mut tail_linear: Vec<u8> = Vec::with_capacity(1024);
         let mut raw_steps: Vec<RawStepSlot> = Vec::new();
-        let mut has_ue = false;
-        let mut has_sm = false;
         let mut pending_cp = false;
         let mut pending_rev = false;
         let mut seen_planner_idx: Option<i64> = None;
         let mut last_error_ts: f64 = 0.0;
-        let mut first_pr_seen = false;
+        let mut first_pr_seen = seek_start > 0;
 
         loop {
             let (n, _ended_nl) =
-                read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_buf, 1024, 1024);
+                read_head_tail_jsonl_line(&mut reader, &mut line_buf, &mut tail_ring, 1024, 1024);
             if n == 0 {
                 break;
             }
@@ -1564,7 +2746,7 @@ fn parse_line_with_media_lookup(
                 }
                 Some("ERROR_MESSAGE") => {
                     if let Some(ets) = extract_json_str_fast(head_bytes, b"\"created_at\"")
-                        .and_then(parse_iso_timestamp)
+                        .and_then(parse_iso_ts_fast)
                     {
                         if ets > last_error_ts {
                             last_error_ts = ets;
@@ -1581,14 +2763,16 @@ fn parse_line_with_media_lookup(
                 }
             }
 
+            tail_linear.clear();
+            tail_ring.append_to(&mut tail_linear);
             let in_tok = extract_json_i64_fast(head_bytes, b"\"input_tokens\"")
-                .or_else(|| extract_json_i64_fast(&tail_buf, b"\"input_tokens\""));
+                .or_else(|| extract_json_i64_fast(&tail_linear, b"\"input_tokens\""));
             let Some(in_tok) = in_tok else {
                 continue;
             };
             let ts_v = extract_json_str_fast(head_bytes, b"\"created_at\"")
-                .or_else(|| extract_json_str_fast(&tail_buf, b"\"created_at\""))
-                .and_then(parse_iso_timestamp);
+                .or_else(|| extract_json_str_fast(&tail_linear, b"\"created_at\""))
+                .and_then(parse_iso_ts_fast);
             let Some(ts_v) = ts_v else {
                 pending_cp = false;
                 pending_rev = false;
@@ -1599,9 +2783,13 @@ fn parse_line_with_media_lookup(
                 if upper_hist_ts > 0.0 && ts_v >= upper_hist_ts {
                     return None;
                 }
+            } else if upper_hist_ts > 0.0 && ts_v >= upper_hist_ts + 60.0 {
+                // Stop reading multi-day files once we cross past the settled history upper bound
+                // (with +60s tolerance for minor timestamp jitter).
+                break;
             }
             let si_val = extract_json_i64_fast(head_bytes, b"\"step_index\"")
-                .or_else(|| extract_json_i64_fast(&tail_buf, b"\"step_index\""));
+                .or_else(|| extract_json_i64_fast(&tail_linear, b"\"step_index\""));
             if let Some(si) = si_val {
                 seen_planner_idx = Some(seen_planner_idx.map_or(si, |m| m.max(si)));
             }
@@ -1611,13 +2799,13 @@ fn parse_line_with_media_lookup(
                 continue;
             }
             let cr_tok = extract_json_i64_fast(head_bytes, b"\"cache_read_tokens\"")
-                .or_else(|| extract_json_i64_fast(&tail_buf, b"\"cache_read_tokens\""))
+                .or_else(|| extract_json_i64_fast(&tail_linear, b"\"cache_read_tokens\""))
                 .unwrap_or(0);
             let out_tok = extract_json_i64_fast(head_bytes, b"\"output_tokens\"")
-                .or_else(|| extract_json_i64_fast(&tail_buf, b"\"output_tokens\""))
+                .or_else(|| extract_json_i64_fast(&tail_linear, b"\"output_tokens\""))
                 .unwrap_or(0);
             let model_str = extract_json_str_fast(head_bytes, b"\"model\"")
-                .or_else(|| extract_json_str_fast(&tail_buf, b"\"model\""))
+                .or_else(|| extract_json_str_fast(&tail_linear, b"\"model\""))
                 .unwrap_or("")
                 .to_string();
             let is_err_retry =
@@ -1728,102 +2916,148 @@ fn parse_line_with_media_lookup(
         older_items.sort_by(|a, b| b.0.cmp(&a.0));
         older_items.truncate(max_older);
 
+        let hot_len = hot_items.len();
         let all_items: Vec<(i128, String, PathBuf, u64)> = hot_items
             .into_iter()
             .chain(older_items.into_iter())
             .collect();
 
-        // Process in deterministic batches (descending mtime order) to keep peak Private RAM < 20 MB while maximizing 4-core speed.
+        // Single dynamic LPT work-stealing pool (eliminates per-batch join barrier!) + ordered mtime-desc emission.
         let prof = std::env::var("AGY_PROFILE").is_ok();
         let mut prof_slow: Vec<(u128, u64, String)> = Vec::new();
         let mut cached_inserted = false;
-        let batch_sz = if retain_cache { 16 } else { 8 };
         let max_workers = 4usize;
-        for (chunk_idx, chunk) in all_items.chunks(batch_sz).enumerate() {
-            let base_idx = chunk_idx * batch_sz;
-            let mut slots: Vec<Option<Arc<TranscriptCacheEntry>>> = vec![None; chunk.len()];
-            let mut cold_jobs: Vec<(usize, i128, &str, &Path, u64)> = Vec::new();
-            for (local_i, (mtime_ns, cid, tp, size)) in chunk.iter().enumerate() {
-                if let Some(hit) = self.cache.get(cid) {
-                    if hit.entry.mtime_ns == *mtime_ns && hit.entry.size == *size {
-                        slots[local_i] = Some(Arc::clone(&hit.entry));
-                    } else if let Some(entry) = self.read_transcript_cached(
-                        cid,
-                        tp,
-                        Some((*mtime_ns, *size)),
-                        retain_cache,
-                    ) {
-                        slots[local_i] = Some(entry);
-                    }
-                } else {
-                    cold_jobs.push((local_i, *mtime_ns, cid.as_str(), tp.as_path(), *size));
-                }
-            }
 
-            if cold_jobs.len() >= 2 {
-                // Sort within batch by size desc so large files start immediately on worker threads
-                cold_jobs.sort_by(|a, b| b.4.cmp(&a.4));
-                let next_job = std::sync::atomic::AtomicUsize::new(0);
-                let n_workers = max_workers.min(cold_jobs.len());
-                let mut parsed_batches: Vec<Vec<(usize, CachedTranscript, u128, u64)>> =
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(n_workers);
-                        for _ in 0..n_workers {
-                            handles.push(s.spawn(|| {
-                                let mut local_out: Vec<(usize, CachedTranscript, u128, u64)> = Vec::new();
-                                loop {
-                                    let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if j >= cold_jobs.len() {
-                                        break;
-                                    }
-                                    let (local_i, mtime_ns, cid, tp, size) = cold_jobs[j];
-                                    let tf = if prof { Some(std::time::Instant::now()) } else { None };
-                                    if let Some(ct) = Self::parse_transcript_cold_standalone(
-                                        cid,
-                                        tp,
-                                        mtime_ns,
-                                        size,
-                                        retain_cache,
-                                    ) {
-                                        let ms = tf.map_or(0, |t| t.elapsed().as_millis());
-                                        local_out.push((local_i, ct, ms, size));
-                                    }
-                                }
-                                local_out
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or_default())
-                            .collect()
-                    });
-                for batch in parsed_batches.drain(..) {
-                    for (local_i, ct, ms, sz) in batch {
-                        if prof && ms >= 20 {
-                            prof_slow.push((ms, sz, ct.entry.cid.clone()));
-                        }
-                        let global_i = base_idx + local_i;
-                        slots[local_i] = Some(Arc::clone(&ct.entry));
-                        if retain_cache && global_i < TRANSCRIPT_CACHE_CAP {
-                            self.cache.insert(ct.entry.cid.clone(), ct);
-                            cached_inserted = true;
-                        }
+        let mut ready_map: BTreeMap<usize, Arc<TranscriptCacheEntry>> = BTreeMap::new();
+        let mut cold_jobs: Vec<(usize, i128, &str, &Path, u64, f64)> = Vec::new();
+
+        for (global_i, (mtime_ns, cid, tp, size)) in all_items.iter().enumerate() {
+            // In 30m hot-only pass (`max_older == 0`), seek hot files to `hot_since_ts` rather than
+            // a 7-day account-timeline lookback so 150-200MB files skip multi-day history (~100x faster).
+            let file_seek_cutoff = if global_i < hot_len
+                && max_older == 0
+                && lookback_cutoff > 0.0
+                && hot_since_ts > lookback_cutoff
+            {
+                hot_since_ts
+            } else {
+                lookback_cutoff
+            };
+            if let Some(hit) = self.cache.get(cid) {
+                let hit_covers = !hit.truncated_head
+                    || (file_seek_cutoff > 0.0
+                        && hit.covered_from_ts > 0.0
+                        && hit.covered_from_ts <= file_seek_cutoff);
+                if hit.mtime_ns == *mtime_ns && hit.size == *size && hit_covers {
+                    let seq = self.next_seq();
+                    if let Some(hm) = self.cache.get_mut(cid) {
+                        hm.last_access_seq = seq;
+                        ready_map.insert(global_i, Arc::new(hm.materialize_entry()));
                     }
+                } else if let Some(entry) = self.read_transcript_cached_ex(
+                    cid,
+                    tp,
+                    Some((*mtime_ns, *size)),
+                    retain_cache,
+                    file_seek_cutoff,
+                    now_ts,
+                ) {
+                    ready_map.insert(global_i, entry);
                 }
             } else {
-                for (local_i, mtime_ns, cid, tp, size) in cold_jobs {
-                    if let Some(entry) = self.read_transcript_cached(
-                        cid,
-                        tp,
-                        Some((mtime_ns, size)),
-                        retain_cache,
-                    ) {
-                        slots[local_i] = Some(entry);
+                cold_jobs.push((
+                    global_i,
+                    *mtime_ns,
+                    cid.as_str(),
+                    tp.as_path(),
+                    *size,
+                    file_seek_cutoff,
+                ));
+            }
+        }
+
+        if cold_jobs.len() >= 2 {
+            // Schedule largest files first within each 16-item recency window so hottest files finish first
+            // without any synchronization barrier between windows.
+            cold_jobs.sort_by(|a, b| (a.0 / 16).cmp(&(b.0 / 16)).then_with(|| b.4.cmp(&a.4)));
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let n_workers = max_workers.min(cold_jobs.len());
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, CompactTranscript, u128, u64)>(8);
+            let mut next_emit_idx = 0usize;
+            let mut cold_pending_indices: BTreeMap<usize, ()> =
+                cold_jobs.iter().map(|j| (j.0, ())).collect();
+
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let tx_w = tx.clone();
+                    let next_ref = &next_job;
+                    let jobs_ref = &cold_jobs;
+                    s.spawn(move || loop {
+                        let j = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if j >= jobs_ref.len() {
+                            break;
+                        }
+                        let (global_i, mtime_ns, cid, tp, size, file_seek_cutoff) = jobs_ref[j];
+                        let tf = if prof { Some(std::time::Instant::now()) } else { None };
+                        if let Some(ct) = Self::parse_transcript_cold_standalone(
+                            cid,
+                            tp,
+                            mtime_ns,
+                            size,
+                            retain_cache,
+                            file_seek_cutoff,
+                            now_ts,
+                        ) {
+                            let ms = tf.map_or(0, |t| t.elapsed().as_millis());
+                            if tx_w.send((global_i, ct, ms, size)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx);
+
+                while let Ok((global_i, mut ct, ms, sz)) = rx.recv() {
+                    cold_pending_indices.remove(&global_i);
+                    if prof && ms >= 20 {
+                        prof_slow.push((ms, sz, ct.cid.clone()));
+                    }
+                    let ent_arc = Arc::new(ct.materialize_entry());
+                    if retain_cache && global_i < TRANSCRIPT_CACHE_CAP {
+                        ct.last_access_seq = self.next_seq();
+                        self.cache.insert(ct.cid.clone(), ct);
+                        cached_inserted = true;
+                    }
+                    ready_map.insert(global_i, ent_arc);
+                    while next_emit_idx < all_items.len() {
+                        if let Some(ent) = ready_map.remove(&next_emit_idx) {
+                            on_entry(ent);
+                            next_emit_idx += 1;
+                        } else if !cold_pending_indices.contains_key(&next_emit_idx) {
+                            next_emit_idx += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
+            });
+            for (_, ent) in ready_map {
+                on_entry(ent);
             }
-
-            for ent in slots.into_iter().flatten() {
+        } else {
+            for (global_i, mtime_ns, cid, tp, size, file_seek_cutoff) in cold_jobs {
+                if let Some(entry) = self.read_transcript_cached_ex(
+                    cid,
+                    tp,
+                    Some((mtime_ns, size)),
+                    retain_cache,
+                    file_seek_cutoff,
+                    now_ts,
+                ) {
+                    ready_map.insert(global_i, entry);
+                }
+            }
+            for (_, ent) in ready_map {
                 on_entry(ent);
             }
         }
@@ -1841,7 +3075,7 @@ fn parse_line_with_media_lookup(
         }
     }
 
-    /// Read a single conversation transcript by exact CID or case-insensitive prefix (newest match).
+    /// Read a single conversation transcript in full (for detail view) without polluting the steady-state 6 MiB cache.
     pub fn read_single(&mut self, cid: &str) -> Option<Arc<TranscriptCacheEntry>> {
         let clean = cid.trim();
         if !is_safe_cid(clean) || !self.brain_dir.is_dir() {
@@ -1849,7 +3083,10 @@ fn parse_line_with_media_lookup(
         }
         let exact = transcript_path_for(&self.brain_dir, clean);
         if exact.is_file() {
-            return self.read_transcript_cached(clean, &exact, None, true);
+            let meta = fs::metadata(&exact).ok()?;
+            let mt = meta.modified().map(system_time_to_ns).unwrap_or(0);
+            let ct = Self::parse_transcript_cold_standalone(clean, &exact, mt, meta.len(), false, 0.0, 0.0)?;
+            return Some(Arc::new(ct.materialize_entry()));
         }
         let low = clean.to_ascii_lowercase();
         let Ok(read_dir) = fs::read_dir(&self.brain_dir) else {
@@ -1880,7 +3117,8 @@ fn parse_line_with_media_lookup(
             }
         }
         let (mt, resolved_cid, tp, sz) = best?;
-        self.read_transcript_cached(&resolved_cid, &tp, Some((mt, sz)), true)
+        let ct = Self::parse_transcript_cold_standalone(&resolved_cid, &tp, mt, sz, false, 0.0, 0.0)?;
+        Some(Arc::new(ct.materialize_entry()))
     }
 
     fn load_annotation_title_cached(&mut self, cid: &str) -> String {
@@ -2166,6 +3404,206 @@ mod tests {
         assert_eq!(e2.raw_steps[1].cache_read_tokens, 49000);
         assert!(e2.tail_sig.ends_with(b"\n"));
 
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn binary_seek_matches_full_parse_and_handles_oversized_lines() {
+        let td = env::temp_dir().join(format!("agy_transcript_seek_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let brain = td.join("brain");
+        let ann = td.join("annotations");
+        let cid = "cid_seek_large";
+        let logs = brain.join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&ann).unwrap();
+
+        let tp = logs.join("transcript.jsonl");
+        let mut buf = Vec::with_capacity(4 * 1024 * 1024);
+        buf.extend_from_slice(
+            b"{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":1,\"created_at\":\"2026-12-01T00:00:00Z\",\"content\":\"real start\"}\n",
+        );
+        // > 2.8 MiB of strictly monotonic old steps across 10 days (10 min interval per step)
+        let pad = "a".repeat(2048);
+        for i in 0..1400usize {
+            let day = 1 + (i / 144);
+            let total_min = (i % 144) * 10;
+            let hr = total_min / 60;
+            let min = total_min % 60;
+            buf.extend_from_slice(
+                format!(
+                    "{{\"type\":\"PLANNER_RESPONSE\",\"step_index\":{},\"created_at\":\"2026-12-{day:02}T{hr:02}:{min:02}:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":5000,\"cache_read_tokens\":40000,\"output_tokens\":200,\"content\":\"{pad}\"}}\n",
+                    i + 2
+                )
+                .as_bytes(),
+            );
+        }
+        // Oversized single TOOL_RESULT line (~150 KiB) straddling boundary
+        let giant = "z".repeat(150 * 1024);
+        buf.extend_from_slice(
+            format!(
+                "{{\"type\":\"TOOL_RESULT\",\"step_index\":1500,\"created_at\":\"2026-12-29T10:00:00Z\",\"content\":\"{giant}\"}}\n"
+            )
+            .as_bytes(),
+        );
+        buf.extend_from_slice(
+            b"{\"type\":\"CHECKPOINT\",\"step_index\":1501,\"created_at\":\"2026-12-29T11:00:00Z\"}\n",
+        );
+        buf.extend_from_slice(
+            b"{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":1502,\"created_at\":\"2026-12-29T12:00:00Z\",\"content\":\"recent real question\"}\n",
+        );
+        buf.extend_from_slice(
+            b"{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1503,\"created_at\":\"2026-12-29T12:00:10Z\",\"model\":\"gemini-helium-xhigh\",\"input_tokens\":2000,\"cache_read_tokens\":50000,\"output_tokens\":300}\n",
+        );
+        fs::write(&tp, &buf).unwrap();
+        let sz = buf.len() as u64;
+        assert!(sz > SEEK_THRESHOLD_BYTES);
+
+        let cutoff = parse_iso_ts_fast("2026-12-29T00:00:00Z").unwrap();
+        let now_ts = parse_iso_ts_fast("2026-12-29T12:01:00Z").unwrap();
+        let full_ct =
+            TranscriptScanner::parse_transcript_cold_standalone(cid, &tp, 1_700_000_000, sz, false, 0.0, now_ts)
+                .unwrap();
+        let seek_ct =
+            TranscriptScanner::parse_transcript_cold_standalone(cid, &tp, 1_700_000_000, sz, false, cutoff, now_ts)
+                .unwrap();
+        let full = full_ct.materialize_entry();
+        let seek = seek_ct.materialize_entry();
+
+        assert!(seek.base_offset > 0, "expected binary seek to skip early bytes");
+        assert!(seek.has_user_explicit);
+        let full_tail = full.raw_steps.last().unwrap();
+        let seek_tail = seek.raw_steps.last().unwrap();
+        assert_eq!(seek_tail.step_index, full_tail.step_index);
+        assert_eq!(seek_tail.cache_read_tokens, full_tail.cache_read_tokens);
+        assert_eq!(seek_tail.model, "gemini-helium-xhigh");
+        assert_eq!(seek.last_user_input_ts, full.last_user_input_ts);
+        let expected_u_ts = parse_iso_ts_fast("2026-12-29T12:00:00Z").unwrap();
+        assert!((seek.last_user_input_ts - expected_u_ts).abs() < 1e-3);
+
+        // Verify FixedTailRing on >100KB input
+        let mut ring = FixedTailRing::new(32);
+        let payload: Vec<u8> = (0..120_000usize).map(|i| b'a' + (i % 26) as u8).collect();
+        ring.push_slice(&payload[..50_000]);
+        ring.push_slice(&payload[50_000..]);
+        let mut got = Vec::new();
+        ring.append_to(&mut got);
+        assert_eq!(got, &payload[payload.len() - 32..]);
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn excludes_comm_core_and_external_envelopes_from_last_user_input_ts() {
+        let mut entry = TranscriptCacheEntry::default();
+        let mut inc = IncParseMeta::default();
+        let mut no_media = |_: &str| 0u64;
+
+        let real_line = br#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":1,"created_at":"2026-12-29T10:00:00Z","content":"help me check cache"}"#;
+        TranscriptScanner::parse_line_with_media_lookup(real_line, &mut entry, &mut inc, 0.0, &mut no_media);
+        let t_real = parse_iso_ts_fast("2026-12-29T10:00:00Z").unwrap();
+        assert!((entry.last_user_input_ts - t_real).abs() < 1e-3);
+        assert!(entry.has_user_explicit);
+
+        let fake_lines: &[&[u8]] = &[
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":2,\"created_at\":\"2026-12-29T10:01:00Z\",\"content\":\"由交流核心转送：ping\"}".as_bytes(),
+            br#"{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":3,"created_at":"2026-12-29T10:02:00Z","content":"[COMMUNICATION_CORE event]"}"#,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":4,\"created_at\":\"2026-12-29T10:03:00Z\",\"content\":\"这条消息来自「某伙伴」\"}".as_bytes(),
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":5,\"created_at\":\"2026-12-29T10:04:00Z\",\"content\":\"这条提醒来自外部定时器\"}".as_bytes(),
+        ];
+        for fl in fake_lines {
+            TranscriptScanner::parse_line_with_media_lookup(fl, &mut entry, &mut inc, 0.0, &mut no_media);
+        }
+        assert!((entry.last_user_input_ts - t_real).abs() < 1e-3, "fake envelope polluted last_user_input_ts!");
+    }
+
+    #[test]
+    fn compact_cache_cap_and_pure_freshness_obs() {
+        let mut scanner = TranscriptScanner::new(PathBuf::new(), PathBuf::new());
+        for i in 0..80usize {
+            let mut ct = CompactTranscript::default();
+            ct.cid = format!("c{i:03}");
+            ct.mtime_ns = i as i128;
+            ct.last_access_seq = i as u64;
+            scanner.cache.insert(ct.cid.clone(), ct);
+        }
+        scanner.evict_transcript_cache_if_needed();
+        assert!(scanner.cache.len() <= TRANSCRIPT_CACHE_CAP);
+        assert!(scanner.cache.contains_key("c079"));
+        assert!(!scanner.cache.contains_key("c000"));
+
+        let steps = vec![
+            RawStepSlot {
+                step_index: Some(1),
+                timestamp: 1000.0,
+                model: "gemini-4-neon-xhigh".into(),
+                input_tokens: 60_000,
+                cache_read_tokens: 0,
+                output_tokens: 300,
+                ..Default::default()
+            },
+            RawStepSlot {
+                step_index: Some(2),
+                timestamp: 1200.0,
+                model: "gemini-4-neon-xhigh".into(),
+                input_tokens: 4_000,
+                cache_read_tokens: 60_000,
+                output_tokens: 150,
+                ..Default::default()
+            },
+        ];
+        let mut obs = Vec::new();
+        extract_pure_freshness_obs_for_steps(&steps, 32_000, 900.0, &mut obs);
+        assert_eq!(obs.len(), 1);
+        assert!(obs[0].1.is_hit);
+        assert!((obs[0].1.gap_sec - 198.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn escaped_error_preview_allowlist_and_history_upper_bound_break() {
+        // 1. Escaped quotes in ERROR_MESSAGE content parsed without serde_json fallback
+        let err_line = br#"{"type":"ERROR_MESSAGE","created_at":"2026-12-29T10:00:00Z","content":"upstream \"503\"\\retry\nnow"}"#;
+        let snip = extract_json_str_escaped_prefix(err_line, b"\"content\"", 160).unwrap();
+        assert_eq!(snip, "upstream \"503\"\\retry\nnow");
+
+        // 2. Non-PLANNER_RESPONSE explicit tool types are allowlist-skipped even with `"media":[`
+        let mut entry = TranscriptCacheEntry::default();
+        let mut inc = IncParseMeta::default();
+        let mut stat_calls = 0usize;
+        let mut count_media = |_: &str| {
+            stat_calls += 1;
+            123u64
+        };
+        let tool_line = br#"{"type":"RUN_COMMAND","step_index":5,"created_at":"2026-12-29T10:00:00Z","media":[{"uri":"C:/fake/a.png"}]}"#;
+        TranscriptScanner::parse_line_with_media_lookup_ex(
+            tool_line,
+            &mut entry,
+            &mut inc,
+            0.0,
+            0.0,
+            &mut count_media,
+        );
+        assert_eq!(stat_calls, 0);
+        assert!(entry.active_media.is_empty());
+
+        // 3. read_history_steps_lightweight stops reading once past upper_hist_ts + 60s
+        let td = env::temp_dir().join(format!("agy_hist_break_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let tp = td.join("transcript.jsonl");
+        let lines = [
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"2026-12-28T10:00:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":40000,\"output_tokens\":100}",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"created_at\":\"2026-12-28T12:00:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":42000,\"output_tokens\":120}",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":3,\"created_at\":\"2026-12-29T00:05:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":44000,\"output_tokens\":130}",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":4,\"created_at\":\"2026-12-29T02:00:00Z\",\"model\":\"Neon\",\"input_tokens\":5000,\"cache_read_tokens\":46000,\"output_tokens\":140}",
+        ];
+        fs::write(&tp, lines.join("\n") + "\n").unwrap();
+        let hist_cut = parse_iso_ts_fast("2026-12-28T00:00:00Z").unwrap();
+        let upper_ts = parse_iso_ts_fast("2026-12-29T00:00:00Z").unwrap();
+        let (steps, _, _) = TranscriptScanner::read_history_steps_lightweight(&tp, hist_cut, upper_ts).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].step_index, Some(1));
+        assert_eq!(steps[1].step_index, Some(2));
         let _ = fs::remove_dir_all(&td);
     }
 }

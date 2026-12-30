@@ -72,6 +72,20 @@ def _serialize_conversation_summary(c: ConversationSummary, include_steps: bool 
         "ttft_avg_sec": round(c.ttft_avg_sec, 2) if c.ttft_avg_sec is not None else None,
         "ttft_max_sec": round(c.ttft_max_sec, 2) if c.ttft_max_sec is not None else None,
         "tps": round(c.tps, 2) if c.tps is not None else None,
+        "tps_avg10_n": int(getattr(c, "tps_avg10_n", 0) or 0),
+        "tps_spread_pct": (
+            round(float(getattr(c, "tps_spread_pct")), 1)
+            if getattr(c, "tps_spread_pct", None) is not None
+            else None
+        ),
+        "tps_regime_shift": bool(getattr(c, "tps_regime_shift", False)),
+        "hit_avg10": (
+            round(float(getattr(c, "hit_avg10")), 2)
+            if getattr(c, "hit_avg10", None) is not None
+            else None
+        ),
+        "hit_avg10_n": int(getattr(c, "hit_avg10_n", 0) or 0),
+        "last_user_input_ts": round(float(getattr(c, "last_user_input_ts", 0.0) or 0.0), 3),
         "speed_status": c.speed_status,
         "sustained_slow": bool(getattr(c, "sustained_slow", False)),
         "effective_slow_tps_th": round(float(getattr(c, "effective_slow_tps_th", 40.0)), 2),
@@ -83,6 +97,10 @@ def _serialize_conversation_summary(c: ConversationSummary, include_steps: bool 
         "scoped_wasted_cold_tokens": int(getattr(c, "scoped_wasted_cold_tokens", 0) or 0),
         "freshness_remaining_sec": c.freshness_remaining_sec,
         "freshness_window_sec": int(getattr(c, "freshness_window_sec", 210) or 210),
+        "freshness_rescue_sec": int(getattr(c, "freshness_rescue_sec", 90) or 90),
+        "freshness_expire_sec": int(getattr(c, "freshness_expire_sec", 0) or 0),
+        "freshness_hit_prob_pct": getattr(c, "freshness_hit_prob_pct", None),
+        "freshness_basis": str(getattr(c, "freshness_basis", "") or ""),
         "freshness_zone": str(getattr(c, "freshness_zone", "") or ""),
         "freshness_invalid_reason": c.freshness_invalid_reason,
     }
@@ -171,6 +189,7 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
             "duration_sec": round(float(ev.duration_sec), 2) if ev.duration_sec is not None else None,
             "is_heavy_media_timeout": bool(ev.is_heavy_media_timeout),
             "is_proxy_outage_timeout": bool(ev.is_proxy_outage_timeout),
+            "timeout_kind": str(getattr(ev, "timeout_kind", "inference_server") or "inference_server"),
             "culprit_cid": ev.culprit_cid,
         }
         for ev in recent_ev_flat
@@ -184,6 +203,10 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
             "context_tokens": fc.context_tokens,
             "freshness_remaining_sec": fc.freshness_remaining_sec,
             "freshness_window_sec": int(getattr(fc, "freshness_window_sec", 210) or 210),
+            "freshness_rescue_sec": int(getattr(fc, "freshness_rescue_sec", 90) or 90),
+            "freshness_expire_sec": int(getattr(fc, "freshness_expire_sec", 0) or 0),
+            "freshness_hit_prob_pct": getattr(fc, "freshness_hit_prob_pct", None),
+            "freshness_basis": str(getattr(fc, "freshness_basis", "") or ""),
             "freshness_zone": str(getattr(fc, "freshness_zone", "") or ""),
             "freshness_invalid_reason": fc.freshness_invalid_reason,
         }
@@ -222,6 +245,7 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
         "headline": snap.headline,
         "sub_headline": snap.sub_headline,
         "active_model": snap.active_model,
+        "primary_conversation_id": str(getattr(snap, "primary_conversation_id", "") or ""),
         "view": {
             "view_account": snap.view_account,
             "resolved_account": snap.resolved_account,
@@ -315,6 +339,12 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
                 "low_quota_tightened": bool(getattr(snap, "steps_low_quota_tightened", False)),
                 "high_deg_capped": bool(getattr(snap, "steps_high_deg_capped", False)),
                 "high_deg_ref_steps": int(getattr(snap, "steps_high_deg_ref_steps", 0) or 0),
+                "capacity_envelope": int(getattr(snap, "steps_capacity_envelope", 0) or 0),
+                "adaptive_basis": str(getattr(snap, "steps_adaptive_basis", "default") or "default"),
+                "throttle_belief_pct": int(getattr(snap, "steps_throttle_belief_pct", 0) or 0),
+                "ignored_deg_events": int(getattr(snap, "steps_ignored_deg_events", 0) or 0),
+                "refuted_deg_events": int(getattr(snap, "steps_refuted_deg_events", 0) or 0),
+                "rate_limited_hold": bool(getattr(snap, "steps_rate_limited_hold", False)),
                 "detail_lines": list(getattr(snap, "steps_detail_lines", ()) or ()),
             }
         )(
@@ -330,7 +360,14 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
             snap.peak_hour_label_24h if snap.rolling_24h_steps is not None else snap.peak_hour_label,
         ),
         "cache": {
+            "primary_conversation_id": str(getattr(snap, "primary_conversation_id", "") or ""),
             "primary_hit_rate": round(snap.primary_hit_rate, 2) if snap.primary_hit_rate is not None else None,
+            "primary_hit_avg10": (
+                round(float(getattr(snap, "primary_hit_avg10")), 2)
+                if getattr(snap, "primary_hit_avg10", None) is not None
+                else None
+            ),
+            "primary_hit_avg10_n": int(getattr(snap, "primary_hit_avg10_n", 0) or 0),
             "primary_hit_classification": snap.primary_hit_classification,
             "primary_hit_reason": snap.primary_hit_reason,
             "primary_hit_is_compact": getattr(snap, "primary_hit_is_compact", False),
@@ -346,13 +383,25 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
             "min_freshness_invalid_reason": snap.min_freshness_invalid_reason,
             "freshness_window_sec": snap.freshness_window_sec,
             "min_freshness_window_sec": int(getattr(snap, "min_freshness_window_sec", snap.freshness_window_sec) or snap.freshness_window_sec),
+            "min_freshness_rescue_sec": int(getattr(snap, "min_freshness_rescue_sec", 90) or 90),
+            "min_freshness_expire_sec": int(getattr(snap, "min_freshness_expire_sec", 0) or 0),
+            "min_freshness_hit_prob_pct": getattr(snap, "min_freshness_hit_prob_pct", None),
+            "min_freshness_basis": str(getattr(snap, "min_freshness_basis", "") or ""),
             "min_freshness_zone": str(getattr(snap, "min_freshness_zone", "") or ""),
             "expiring_soon_count": int(getattr(snap, "expiring_soon_count", 0) or 0),
             "large_freshness_list": large_freshness_json,
             "culprit_summary": getattr(snap, "cache_culprit_summary", ""),
         },
         "perf": {
+            "primary_conversation_id": str(getattr(snap, "primary_conversation_id", "") or ""),
             "tps": round(snap.primary_tps, 2) if snap.primary_tps is not None else None,
+            "tps_avg10_n": int(getattr(snap, "primary_tps_avg10_n", 0) or 0),
+            "tps_spread_pct": (
+                round(float(getattr(snap, "primary_tps_spread_pct")), 1)
+                if getattr(snap, "primary_tps_spread_pct", None) is not None
+                else None
+            ),
+            "tps_regime_shift": bool(getattr(snap, "primary_tps_regime_shift", False)),
             "ttft_sec": round(snap.primary_ttft, 2) if snap.primary_ttft is not None else None,
             "ttft_avg_sec": round(snap.primary_ttft_avg, 2) if snap.primary_ttft_avg is not None else None,
             "ttft_max_sec": round(snap.primary_ttft_max, 2) if snap.primary_ttft_max is not None else None,
@@ -399,6 +448,7 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
         "models_recent": [
             {
                 "model": m.model,
+                "model_key": str(getattr(m, "model_key", "") or ""),
                 "step_count": m.step_count,
                 "hit_count": m.hit_count,
                 "abnormal_miss_count": m.abnormal_miss_count,
@@ -415,6 +465,7 @@ def format_json_snapshot(snap: MonitorSnapshot) -> str:
                     else None
                 ),
                 "main_large_ctx_calibrated": bool(m.main_large_ctx_calibrated),
+                "main_fast_healthy_post_steps": int(getattr(m, "main_fast_healthy_post_steps", 0) or 0),
             }
             for m in snap.model_stats
         ],
@@ -507,7 +558,7 @@ def format_detail_text_report(report: ConversationDetailReport) -> str:
         f"步数概况: 总计 {report.total_steps} 步 (今日 {report.today_steps} 步) | 压缩 {report.compact_count} 次{rev_s}",
         f"请求体规模: 当前 {format_tokens(report.latest_context_tokens)} ({format_delta_tokens(report.latest_context_delta)}) | 峰值 {format_tokens(report.peak_context_tokens)}",
         f"缓存统计: 有效命中率 {hit_ratio}{tok_hit_part} (命中 {report.cache_hit_steps} / 异常掉缓存 {report.abnormal_miss_steps} / 正常冷启 {report.expected_cold_steps})",
-        f"速度统计: TTFT 均 {avg_t} / P95 {p95_t} / 峰 {max_t} | 平均吞吐 {avg_p}",
+        f"速度统计: TTFT 均 {avg_t} / P95 {p95_t} / 峰 {max_t} | 平均速度 {avg_p}",
     ]
     cur_mc = report.points[-1].active_media_count if report.points else 0
     cur_mb = report.points[-1].active_media_bytes if report.points else 0
@@ -571,8 +622,13 @@ def _format_hit_with_cold_badge(
 def format_text_summary(snap: MonitorSnapshot) -> str:
     """Build a clean, email-masked plain-text health summary for sharing or CLI output."""
     ts_str = datetime.datetime.fromtimestamp(snap.generated_at).strftime("%Y-%m-%d %H:%M:%S")
+    eff_primary_hit = (
+        getattr(snap, "primary_hit_avg10", None)
+        if getattr(snap, "primary_hit_avg10", None) is not None
+        else snap.primary_hit_rate
+    )
     hit_str = _format_hit_with_cold_badge(
-        snap.primary_hit_rate,
+        eff_primary_hit,
         snap.primary_hit_classification,
         getattr(snap, "primary_hit_reason", ""),
         is_compact=bool(getattr(snap, "primary_hit_is_compact", False)),
@@ -649,7 +705,7 @@ def format_text_summary(snap: MonitorSnapshot) -> str:
 
     lines.extend(
         [
-            f"实时性能: 缓存 {hit_str} | 吞吐 {tps_str} | TTFT {ttft_str}",
+            f"实时性能: 平均命中 {hit_str} | 平均速度 {tps_str} | TTFT {ttft_str}",
             f"步数统计: {steps_str}",
             f"底层日志 ({snap.log_scope_label} · {snap.history_range_label} / 今日): 503={snap.recent_503}/{snap.today_503} | 流超时={snap.recent_timeout}/{snap.today_timeout} | 403={snap.recent_403}/{snap.today_403} | 代理重试={snap.recent_retry}/{snap.today_retry}",
         ]

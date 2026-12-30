@@ -18,6 +18,7 @@ pub struct AntigravityPaths {
     pub cockpit_quota_db: PathBuf,
     pub cockpit_logs_dir: PathBuf,
     pub ledger_path: PathBuf,
+    pub freshness_stats_path: PathBuf,
     pub diag_log_path: PathBuf,
     pub vscdb_path: PathBuf,
     pub global_rules_path: PathBuf,
@@ -117,6 +118,7 @@ pub fn default_antigravity_paths(app_root: &Path) -> AntigravityPaths {
         cockpit_quota_db: cockpit_base.join("platform-quota-history-v1.sqlite"),
         cockpit_logs_dir: cockpit_base.join("logs"),
         ledger_path: app_root.join("account_ledger.json"),
+        freshness_stats_path: app_root.join("fresh_stats_v1.json"),
         diag_log_path: app_root.join("logs").join("monitor_diag.log"),
         vscdb_path: appdata
             .join("Antigravity")
